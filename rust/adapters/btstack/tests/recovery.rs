@@ -147,7 +147,7 @@ fn failed_le_connection_recovers_through_public_restart_and_preserves_bonds() {
                     slot: 1,
                     generation: 1,
                 },
-                saved,
+                saved.into(),
                 false,
                 None,
             )
@@ -167,7 +167,7 @@ fn failed_le_connection_recovers_through_public_restart_and_preserves_bonds() {
             slot: 0,
             generation: index as u64 + 1,
         };
-        radio.connect(link, peer, true, None).unwrap();
+        radio.connect(link, peer.into(), true, None).unwrap();
         let mark = trace.commands.len();
         pump(&mut radio, io, &mut trace);
         assert!(
@@ -192,7 +192,7 @@ fn failed_le_connection_recovers_through_public_restart_and_preserves_bonds() {
         // Disabled BLE survives the restart: no accept-list initiation.
         if index == 1 {
             let mark = trace.commands.len();
-            radio.reconnect(&[peer]).unwrap();
+            radio.reconnect(&[peer.into()]).unwrap();
             pump(&mut radio, io, &mut trace);
             assert!(
                 trace.commands[mark..]
@@ -244,7 +244,7 @@ fn failed_le_connection_recovers_through_public_restart_and_preserves_bonds() {
                 slot: 0,
                 generation: 3,
             },
-            peer,
+            peer.into(),
             true,
             None,
         )

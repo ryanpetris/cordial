@@ -153,17 +153,17 @@ fn quiet(radio: &mut Radio) {
 /// serialized from then on.
 pub fn page_during_le_creation() {
     let (mut radio, io) = start();
-    radio.connect(link(0), BLE, true, None).unwrap();
+    radio.connect(link(0), BLE.into(), true, None).unwrap();
     until(&mut radio, io, 0x200d);
     status(&mut radio, io, 0x200d, 0);
-    radio.connect(link(1), CLASSIC, false, None).unwrap();
+    radio.connect(link(1), CLASSIC.into(), false, None).unwrap();
     // One explicit connection per transport.
     assert_eq!(
-        radio.connect(link(2), OTHER_BLE, false, None),
+        radio.connect(link(2), OTHER_BLE.into(), false, None),
         Err(ErrorCode::Busy)
     );
     assert_eq!(
-        radio.connect(link(2), OTHER_CLASSIC, false, None),
+        radio.connect(link(2), OTHER_CLASSIC.into(), false, None),
         Err(ErrorCode::Busy)
     );
     until(&mut radio, io, 0x0405);
@@ -181,7 +181,7 @@ pub fn page_during_le_creation() {
     status(&mut radio, io, 0x0405, 0);
     // Serialized: the other transport waits for the page.
     assert_eq!(
-        radio.connect(link(2), OTHER_BLE, false, None),
+        radio.connect(link(2), OTHER_BLE.into(), false, None),
         Err(ErrorCode::Busy)
     );
     settle(&mut radio, io);
@@ -205,9 +205,9 @@ pub fn page_during_le_creation() {
 /// it, the LE attempt waits for the page instead of failing.
 pub fn le_creation_during_page() {
     let (mut radio, io) = start();
-    radio.connect(link(0), CLASSIC, false, None).unwrap();
+    radio.connect(link(0), CLASSIC.into(), false, None).unwrap();
     until(&mut radio, io, 0x0405);
-    radio.connect(link(1), BLE, true, None).unwrap();
+    radio.connect(link(1), BLE.into(), true, None).unwrap();
     // LE initiation waits until the controller acknowledges the page.
     settle(&mut radio, io);
     status(&mut radio, io, 0x0405, 0);
@@ -224,7 +224,7 @@ pub fn le_creation_during_page() {
 /// connection parameters, and waits for the page when the controller refuses.
 pub fn accept_list_during_page() {
     let (mut radio, io) = start();
-    radio.reconnect(&[BLE]).unwrap();
+    radio.reconnect(&[BLE.into()]).unwrap();
     let create = until(&mut radio, io, 0x200d);
     assert_eq!(create[4], 1, "initiator uses the accept list");
     assert_eq!(
@@ -239,7 +239,7 @@ pub fn accept_list_during_page() {
     );
     status(&mut radio, io, 0x200d, 0);
     // The page starts without cancelling accept-list initiation.
-    radio.connect(link(0), CLASSIC, false, None).unwrap();
+    radio.connect(link(0), CLASSIC.into(), false, None).unwrap();
     until(&mut radio, io, 0x0405);
     status(&mut radio, io, 0x0405, 0);
     settle(&mut radio, io);
@@ -247,11 +247,11 @@ pub fn accept_list_during_page() {
     page_failure(&mut radio, io, link(0), LIMITED_RESOURCES);
     quiet(&mut radio);
     // A refused accept-list initiation during a page does not fail the radio.
-    radio.connect(link(1), CLASSIC, false, None).unwrap();
+    radio.connect(link(1), CLASSIC.into(), false, None).unwrap();
     until(&mut radio, io, 0x0405);
     status(&mut radio, io, 0x0405, 0);
     // Changing the list restarts accept-list initiation during the page.
-    radio.reconnect(&[BLE, OTHER_BLE]).unwrap();
+    radio.reconnect(&[BLE.into(), OTHER_BLE.into()]).unwrap();
     until(&mut radio, io, 0x200e);
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
     radio.poll();
@@ -273,10 +273,10 @@ pub fn accept_list_during_page() {
 /// it, accept-list initiation is cancelled until the page ends.
 pub fn page_during_accept_list() {
     let (mut radio, io) = start();
-    radio.reconnect(&[BLE]).unwrap();
+    radio.reconnect(&[BLE.into()]).unwrap();
     until(&mut radio, io, 0x200d);
     status(&mut radio, io, 0x200d, 0);
-    radio.connect(link(0), CLASSIC, false, None).unwrap();
+    radio.connect(link(0), CLASSIC.into(), false, None).unwrap();
     until(&mut radio, io, 0x0405);
     status(&mut radio, io, 0x0405, COMMAND_DISALLOWED);
     quiet(&mut radio);
@@ -300,10 +300,10 @@ pub fn page_during_accept_list() {
 /// host's LE state cannot recover without its power cycle.
 pub fn failed_resync_restarts() {
     let (mut radio, io) = start();
-    radio.reconnect(&[BLE]).unwrap();
+    radio.reconnect(&[BLE.into()]).unwrap();
     until(&mut radio, io, 0x200d);
     status(&mut radio, io, 0x200d, 0);
-    radio.connect(link(0), CLASSIC, false, None).unwrap();
+    radio.connect(link(0), CLASSIC.into(), false, None).unwrap();
     until(&mut radio, io, 0x0405);
     status(&mut radio, io, 0x0405, COMMAND_DISALLOWED);
     quiet(&mut radio);
@@ -329,10 +329,10 @@ pub fn failed_resync_restarts() {
 /// fail harmlessly; the new link stays.
 pub fn resync_race_keeps_the_link() {
     let (mut radio, io) = start();
-    radio.connect(link(0), BLE, true, None).unwrap();
+    radio.connect(link(0), BLE.into(), true, None).unwrap();
     until(&mut radio, io, 0x200d);
     status(&mut radio, io, 0x200d, 0);
-    radio.connect(link(1), CLASSIC, false, None).unwrap();
+    radio.connect(link(1), CLASSIC.into(), false, None).unwrap();
     until(&mut radio, io, 0x0405);
     status(&mut radio, io, 0x0405, COMMAND_DISALLOWED);
     quiet(&mut radio);

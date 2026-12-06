@@ -242,9 +242,9 @@ class BoardConfigTests(unittest.TestCase):
 
     def test_bluetooth_limits_and_esp_controller_activities(self):
         from bluetooth_config import limits
-        for name, expected in (("pico_w", (2, 8)), ("pico2_w", (6, 14)),
-                               ("pimoroni_pico_plus2_w", (6, 14)),
-                               ("waveshare_rp2350b_plus_w", (6, 14)), ("esp32s3", (0, 8))):
+        for name, expected in (("pico_w", (2, 8, 5)), ("pico2_w", (6, 14, 5)),
+                               ("pimoroni_pico_plus2_w", (6, 14, 5)),
+                               ("waveshare_rp2350b_plus_w", (6, 14, 5)), ("esp32s3", (0, 8, 4))):
             path = config.ROOT / "boards" / f"{name}.json"
             board = config.load(path, "development")
             self.assertEqual(limits(board), expected)
@@ -254,7 +254,7 @@ class BoardConfigTests(unittest.TestCase):
                         config.generate(board | {"bluetooth_backend": backend}, out)
                         sdk = Path(out, "sdkconfig.defaults").read_text()
                         self.assertIn("CONFIG_BT_CTRL_BLE_MAX_ACT=10\n", sdk)
-                        for setting in ("BT_NIMBLE_MAX_CONNECTIONS=9", "BT_NIMBLE_MAX_BONDS=9"):
+                        for setting in ("BT_NIMBLE_MAX_CONNECTIONS=4", "BT_NIMBLE_MAX_BONDS=9"):
                             if backend == "esp-nimble":
                                 self.assertIn("CONFIG_" + setting + "\n", sdk)
                             else:

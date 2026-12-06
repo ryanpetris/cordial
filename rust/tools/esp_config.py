@@ -48,11 +48,11 @@ def generate(config, out):
 phy_init,data,phy,0xf000,0x1000
 factory,app,factory,0x10000,{config['storage_offset'] - 0x10000:#x}
 """)
-    _, ble_connections = limits(config)
+    _, ble_devices, ble_connections = limits(config)
     values = {
         "IDF_TARGET": "esp32s3", "BT_ENABLED": True, "BT_CONTROLLER_ENABLED": True,
         "CORDIAL_DEVELOPMENT": config["profile"] != "production",
-        "BT_CTRL_BLE_MAX_ACT": ble_connections + 2,
+        "BT_CTRL_BLE_MAX_ACT": ble_devices + 2,
         "ESP_CONSOLE_NONE": True, "ESP_CONSOLE_SECONDARY_NONE": True,
         "USJ_ENABLE_USB_SERIAL_JTAG": True, "LOG_DEFAULT_LEVEL_NONE": True,
         "BOOTLOADER_LOG_LEVEL_NONE": True,
@@ -73,8 +73,8 @@ factory,app,factory,0x10000,{config['storage_offset'] - 0x10000:#x}
                        # can query our services even while we are the central.
                        "BT_NIMBLE_ROLE_PERIPHERAL": True, "BT_NIMBLE_GATT_SERVER": True,
                        "BT_NIMBLE_ROLE_BROADCASTER": False,
-                       "BT_NIMBLE_MAX_CONNECTIONS": ble_connections + 1,
-                       "BT_NIMBLE_MAX_BONDS": ble_connections + 1,
+                       "BT_NIMBLE_MAX_CONNECTIONS": ble_connections,
+                       "BT_NIMBLE_MAX_BONDS": ble_devices + 1,
                        "BT_NIMBLE_NVS_PERSIST": False, "BT_NIMBLE_STATIC_TO_DYNAMIC": False})
     def encode(value):
         return ("y" if value else "n") if isinstance(value, bool) else json.dumps(value)

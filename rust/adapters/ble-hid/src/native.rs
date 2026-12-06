@@ -1,8 +1,8 @@
 //! Native hosts own GAP, security, ATT transactions, and bond persistence. This
 //! boundary carries owned results to the common HID-over-GATT profile owner.
 use alloc::{boxed::Box, vec::Vec};
-use cordial_core::devices::Peer;
 use cordial_core::model::{errors::ErrorCode as Error, link::PromptMethod};
+use cordial_core::{bluetooth::ConnectionPeer, devices::Peer};
 
 pub struct Data {
     pub length: u16,
@@ -109,9 +109,9 @@ pub trait Host {
     fn next_event(&mut self) -> Option<Event>;
     async fn changed(&self);
     fn scan(&mut self, id: u64, enabled: bool) -> Result<(), Error>;
-    fn reconnect(&mut self, peers: &[Peer]) -> Result<(), Error>;
+    fn reconnect(&mut self, peers: &[ConnectionPeer]) -> Result<(), Error>;
     fn incoming(&mut self, attempt: u32, token: Option<u32>) -> Result<(), Error>;
-    fn connect(&mut self, token: u32, peer: Peer, pairing: bool) -> Result<(), Error>;
+    fn connect(&mut self, token: u32, peer: ConnectionPeer, pairing: bool) -> Result<(), Error>;
     fn adopt(&mut self, token: u32) -> Result<(), Error>;
     /// Promote an adopted link before any subsequent admission commands.
     fn promote(&mut self, token: u32);

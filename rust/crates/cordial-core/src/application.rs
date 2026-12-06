@@ -29,13 +29,13 @@ use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
 use cordial_protocol::{self as p, event::Kind as Ev, request::Command, response::Result as R};
 
 use crate::{
-    bluetooth::{Bluetooth, Event},
+    bluetooth::{Bluetooth, ConnectionPeer, Event},
     control::Session,
     deferred::{self, Record},
     devices::{self, Backoff, Peer, Policies, Policy},
     interfaces::{self, Interface},
     link::LinkId,
-    manager::Manager,
+    manager::{Connection, Manager},
     model::{
         errors::ErrorCode as Error,
         identifiers::{ConnectionState, Transport},
@@ -94,6 +94,7 @@ struct Pair {
     candidate: u32,
     link: Option<LinkId>,
     address: Peer,
+    fast: bool,
     expected: Option<Peer>,
     /// A native bond to remove once the attempt's link has closed.
     cleanup: Option<Peer>,
@@ -186,6 +187,7 @@ struct PairingStart {
     candidate: u32,
     peer: Peer,
     address: Peer,
+    fast: bool,
     name: Box<str>,
 }
 
@@ -724,7 +726,7 @@ impl Application {
                             Some(self.manager.connection_count(t) as u32),
                             self.manager
                                 .storage_ready
-                                .then(|| self.manager.max_enabled(t) as u32)
+                                .then(|| self.manager.connection_limit(t) as u32)
                         ),
                     ],
                     enabled: Some(enabled.supports(t)),
@@ -2454,6 +2456,10 @@ impl Application {
             candidate: args.candidate,
             peer: c.peer,
             address: c.address,
+            fast: matches!(
+                c.kind,
+                DeviceKind::Mouse | DeviceKind::KeyboardMouse | DeviceKind::Gamepad
+            ),
             name: c.name.clone(),
         };
         if !self.manager.storage_ready || !self.manager.radio_ready {
@@ -2479,7 +2485,7 @@ impl Application {
     /// the saved device with the candidate's identity is found or every record has been read.
     async fn find_pairing_device<S: RecordStore, B: Bluetooth>(
         &mut self,
-        start: PairingStart,
+        mut start: PairingStart,
         mut scan: Records,
         store: &mut S,
         radio: &mut B,
@@ -2494,7 +2500,10 @@ impl Application {
                 Ok((policy, _)) if policy.peer == start.peer && policy.blocked => {
                     return self.fail(failure(Error::Blocked));
                 }
-                Ok((policy, _)) if policy.peer == start.peer => Some(Some(policy.id)),
+                Ok((policy, _)) if policy.peer == start.peer => {
+                    start.fast = policy.roles.fast_connection();
+                    Some(Some(policy.id))
+                }
                 Ok(_) | Err(crate::storage::Error::Missing | crate::storage::Error::Corrupt) => {
                     None
                 }
@@ -2527,6 +2536,21 @@ impl Application {
         }
 
         let slot = self.manager.peer(start.peer);
+        // The selected device's link and background setup can free a slot. Keep
+        // unrelated established input links intact.
+        let closes = |c: &Connection| (slot.is_some() && c.device == slot) || c.runtime.is_none();
+        if start.peer.transport == Transport::Ble
+            && self
+                .manager
+                .connections
+                .iter()
+                .flatten()
+                .filter(|c| c.peer.transport == Transport::Ble && !closes(c))
+                .count()
+                >= self.manager.connection_limit(Transport::Ble)
+        {
+            return self.fail(capacity(p::ErrorReason::Connections));
+        }
         match store.available().await {
             Ok(bytes) => self.manager.available_bytes = bytes,
             Err(_) => return self.fail(failure(Error::StorageFailed)),
@@ -2535,14 +2559,12 @@ impl Application {
             self.adapter_dirty = true;
             return self.fail(capacity(p::ErrorReason::Storage));
         }
-        // The selected device's link and background setup can free a slot. Keep
-        // unrelated established input links intact.
         let closing: Vec<LinkId> = self
             .manager
             .connections
             .iter()
             .flatten()
-            .filter(|c| (slot.is_some() && c.device == slot) || c.runtime.is_none())
+            .filter(|c| closes(c))
             .map(|c| c.id)
             .collect();
         if self.manager.connections.iter().all(Option::is_some) && closing.is_empty() {
@@ -2555,6 +2577,7 @@ impl Application {
             candidate: start.candidate,
             link: None,
             address: start.address,
+            fast: start.fast,
             expected: saved.is_some().then_some(start.peer),
             cleanup: None,
             deadline: now.saturating_add(PAIR_TIMEOUT_MS),
@@ -3899,6 +3922,13 @@ impl Application {
                     Err(error) => Err(error),
                 };
                 if saved.is_ok() {
+                    if let Some(d) = self
+                        .manager
+                        .find(*id)
+                        .and_then(|slot| self.manager.devices[slot].as_mut())
+                    {
+                        d.fast_connection = roles.fast_connection();
+                    }
                     self.manager.outputs.roles_changed(*id, roles.0);
                 }
                 if saved == Err(E::Missing) {
@@ -4231,7 +4261,8 @@ impl Application {
         if !pair.synced {
             return false;
         }
-        let (address, expected, deadline) = (pair.address, pair.expected, pair.deadline);
+        let (address, expected, deadline, fast) =
+            (pair.address, pair.expected, pair.deadline, pair.fast);
         // Free space is checked with every deferred save on flash.
         if self.save_for_admission(store, now).await.is_err() {
             self.stop_pairing(Error::RadioUnavailable, radio);
@@ -4242,7 +4273,14 @@ impl Application {
             .prepare_pair(address, expected, store, radio)
             .await
         {
-            Ok(()) => self.manager.pair(address, deadline, radio),
+            Ok(()) => self.manager.pair(
+                ConnectionPeer {
+                    peer: address,
+                    fast,
+                },
+                deadline,
+                radio,
+            ),
             Err(error) => Err(error),
         };
         match result {
@@ -5239,8 +5277,12 @@ impl Application {
             .iter()
             .filter_map(|device| {
                 let d = device.as_ref()?;
-                (available && d.peer.transport == Transport::Ble && d.admit_due(now))
-                    .then_some(d.peer)
+                (available && d.peer.transport == Transport::Ble && d.admit_due(now)).then_some(
+                    ConnectionPeer {
+                        peer: d.peer,
+                        fast: d.fast_connection,
+                    },
+                )
             })
             .collect();
         if self.manager.radio_ready

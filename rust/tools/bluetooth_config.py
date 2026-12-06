@@ -1,4 +1,4 @@
-"""Read normal Bluetooth connection allowances for ESP SDK configuration."""
+"""Read Classic, BLE device, and BLE connection limits."""
 import json
 from pathlib import Path
 

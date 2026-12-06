@@ -66,7 +66,7 @@ fn controller_support_allows_discovery_and_accept_list_initiation_together() {
         transport: Transport::Ble,
     };
     radio.scan(1, false, true).unwrap();
-    radio.reconnect(&[peer]).unwrap();
+    radio.reconnect(&[peer.into()]).unwrap();
     let (mut scanning, mut connecting) = (false, false);
     for sequence in 0..40 {
         radio.poll();

@@ -12,8 +12,8 @@
 | `AdapterHello` | 1024 decoded protobuf bytes (`ClientHello` is always empty) |
 | Pointer Sensor DPI choices | <= 6 per sensor |
 | Scan candidates | 32 per scan |
-| Normal connections / enabled devices | `CONNECTIONS.limit` / `DEVICES.limit` per transport (independent per transport) |
-| Pairing connection | 1 shared reserve overall, outside normal transport allowances |
+| Connections / enabled devices | `CONNECTIONS.limit` / `DEVICES.limit` per transport |
+| Pairing connection | 1 at a time, counted in the BLE connection limit or reserved separately for Classic |
 | Saved devices and profiles | Bounded by flash (`ERROR_CODE_STORAGE_FULL` when full) |
 | Loaded profiles | Shared by ID within `ProfileSupport.resources[MEMORY].limit` |
 | Profile layers per device | `ProfileSupport.resources[LAYERS].limit` |
@@ -28,19 +28,47 @@ HID report-map and forwarding limits are documented in [HID forwarding](hid-forw
 
 ### Bluetooth Capacity
 
-Each transport reports the same normal allowance in `DEVICES.limit` and `CONNECTIONS.limit` (Classic and BLE are independent; both exclude the shared pairing connection). Connecting and closing links occupy normal slots until freed.
+Each transport reports its enabled-device allowance in `DEVICES.limit` and its link allowance in `CONNECTIONS.limit`. `DEVICES.count` and both limits are omitted until storage is ready. Connecting and closing links occupy their slots until freed. BLE links count against the link allowance during pairing too, while Classic keeps a separate slot for pairing. At the BLE link limit, enabled BLE devices wait for a link to close before automatically reconnecting. At that limit, `ConnectDevice` for a disconnected BLE device returns `NO_CAPACITY` with reason `CONNECTIONS`, and a BLE pairing request returns the same error unless it closes a BLE link itself, as described in [Commands](commands.md).
 
 `rust/tools/bluetooth_config.rs` generates matching Rust and C pool sizes from `CORDIAL_CONFIG` and `rust/tools/bluetooth_limits.json` (defaulting to RP2350 allowances when `chip` is absent/unknown):
 
-| Board Preset | Normal Classic | Normal BLE | Runtime Slots (incl. Pairing) | Native Classic Bonds | Native BLE Bonds |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `pico_w` | 2 | 8 | 11 | 3 | 9 |
-| `pico2_w` | 6 | 14 | 21 | 7 | 15 |
-| `pimoroni_pico_plus2_w` | 6 | 14 | 21 | 7 | 15 |
-| `waveshare_rp2350b_plus_w` | 6 | 14 | 21 | 7 | 15 |
-| `esp32s3` | 0 | 8 | 9 | 0 | 9 |
+| Board Preset | Enabled Classic Devices and Normal Links | Enabled BLE Devices | Simultaneous BLE Links | Runtime Slots (incl. Pairing) | Native Classic Bonds | Native BLE Bonds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pico_w` | 2 | 8 | 5 | 8 | 3 | 9 |
+| `pico2_w` | 6 | 14 | 5 | 12 | 7 | 15 |
+| `pimoroni_pico_plus2_w` | 6 | 14 | 5 | 12 | 7 | 15 |
+| `waveshare_rp2350b_plus_w` | 6 | 14 | 5 | 12 | 7 | 15 |
+| `esp32s3` | 0 | 8 | 4 | 4 | 0 | 9 |
 
-Each supported transport reserves one extra native bond entry for pairing, while at most one pairing connection runs at a time. ESP32-S3 configures 10 controller activities for links and scanning. BLE requests a 7.5 ms connection interval.
+Each supported transport reserves one extra native bond entry for pairing, while at most one pairing connection runs at a time. ESP32-S3 configures 10 controller activities for links and scanning.
+
+#### BTstack
+
+BTstack opens BLE connections at 7.5 ms and never requests an interval change after a link opens. Pairing or re-encryption waits 300 ms when another BLE link is already open.
+
+When a connected device makes a valid request for an interval range over the Link Layer or L2CAP, BTstack offers the controller the two shortest requested intervals. A controller that accepts the update applies the longer of the two, 1.25 ms above the shortest. BTstack passes a single-interval request to the controller unchanged. In both cases, BTstack keeps the requested latency and supervision timeout. The controller can still refuse an update, and the link then keeps its timing.
+
+When the Pico controller rejects the command to start a background BLE connection because it has reached its connection limit, BTstack keeps the eligible peers and retries after 3 s or when a link closes, whichever comes first. When the controller rejects a direct connection attempt for the same reason, BTstack reports connection capacity and leaves existing links running.
+
+#### ESP32-S3 NimBLE
+
+ESP32-S3 NimBLE supports four simultaneous BLE links. Every initial interval reserves enough radio time for 30 ms links in the remaining slots. The adapter classifies a saved device from its saved HID input roles and a new pairing from its advertised input kinds. A link keeps that class until it reconnects, even if the adapter learns new input roles. Each class has a default interval:
+
+- A pointer or gamepad defaults to 7.5 ms only as the first or second link, when no other link uses 7.5 ms. Otherwise, it defaults to 15 ms when that fits, or to 30 ms.
+- Any other device, including one whose input roles are unknown, defaults to 15 ms when that fits and no other device in this class uses 15 ms or faster. Otherwise, it defaults to 30 ms.
+
+A direct connection opens at the device's default. An accept-list connection opens at the fastest default among the eligible peers. If the device that connects has a slower default and is the only BLE link, the adapter lengthens the link to that default. New connections wait at most 2 s for that lengthening to finish. If another BLE link is open instead, the device keeps the faster interval until it reconnects, unless it asks for a timing change. If a device outside the pointer and gamepad class keeps 7.5 ms this way, a pointer that joins later starts at 30 ms when 15 ms does not fit.
+
+After a resource refusal, a direct connection retries at once at the next longer interval and fails if 30 ms is refused. An automatic reconnect instead keeps current connections, retains the eligible peers, and retries at the next longer interval, staying at 30 ms. Its retries back off from 250 ms to at most 4 s. When a link closes or a link's interval increases, the adapter clears the longer retry interval and wakes the retry early. A change to the eligible list clears the longer retry interval without ending the current delay. Retry state lives in RAM.
+
+When a device asks for a timing change:
+
+- While the adapter is lengthening the only link, it rejects timing-change requests.
+- If the requested range includes the link's current interval, the adapter keeps that interval.
+- Otherwise, among 7.5 ms, 15 ms, and 30 ms, the adapter picks the interval that falls within the requested range, fits the same limits as a new link, and is closest to the link's current interval. If none fits, it rejects the request.
+- An accepted request keeps the device's requested latency and supervision timeout.
+
+The controller refuses timing changes to a 7.5 ms link while other links are open, even if the request changes only latency. After a timing change on any link, a link created later at 15 ms can be served on every other connection event, so its reports arrive in pairs about 30 ms apart. Links created at 7.5 ms or 30 ms are not affected.
 
 ## Errors
 

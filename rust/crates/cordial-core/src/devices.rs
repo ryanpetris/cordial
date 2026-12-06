@@ -60,19 +60,11 @@ pub const RAPID_DROPS_ADMITTED: u32 = 2;
 /// further rapid drop up to `RAPID_DROP_DELAY_MAX_MS`.
 pub const RAPID_DROP_DELAY_MS: u64 = 1000;
 pub const RAPID_DROP_DELAY_MAX_MS: u64 = 5000;
-/// Board connection allowances, plus one shared pairing slot.
+/// Board limits for enabled devices and occupied connection slots.
 mod capacity {
     include!(concat!(env!("OUT_DIR"), "/bluetooth.rs"));
 }
-pub use capacity::{ACTIVE_CONNECTIONS, BLE_CONNECTIONS, CLASSIC_CONNECTIONS};
-
-/// Normal connections admitted independently for each transport.
-pub const fn connection_limit(transport: Transport) -> usize {
-    match transport {
-        Transport::Classic => CLASSIC_CONNECTIONS,
-        Transport::Ble => BLE_CONNECTIONS,
-    }
-}
+pub use capacity::{ACTIVE_CONNECTIONS, BLE_CONNECTIONS, BLE_DEVICES, CLASSIC_CONNECTIONS};
 pub const SCAN_CANDIDATES: usize = 32;
 /// Saved devices returned by one listing page.
 pub const PAGE_SIZE: usize = 8;
@@ -134,6 +126,10 @@ pub struct SavedIntegration {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Roles(pub u8);
 impl Roles {
+    pub fn fast_connection(self) -> bool {
+        self.0 & (crate::hid::MOUSE | crate::outputs::GAMEPAD) != 0
+    }
+
     const SAVED: [(u8, saved::Role); 5] = [
         (crate::hid::KEYBOARD, saved::Role::Keyboard),
         (crate::hid::MOUSE, saved::Role::Mouse),
@@ -370,6 +366,7 @@ impl Live {
 pub struct Device {
     pub id: u64,
     pub peer: Peer,
+    pub fast_connection: bool,
     pub trusted: bool,
     pub hidpp_enabled: bool,
     /// The device's profile layers, applied in order.
@@ -403,6 +400,7 @@ impl Device {
         Self {
             id: policy.id,
             peer: policy.peer,
+            fast_connection: policy.roles.fast_connection(),
             trusted: policy.trusted,
             hidpp_enabled: policy.hidpp_enabled(),
             layers: policy.profiles.clone(),
@@ -425,6 +423,7 @@ impl Device {
     /// has been read keeps the new one; a connection that has not read it yet reads the saved
     /// policy, with its preferences, once it forwards input.
     pub fn update(&mut self, policy: &Policy) {
+        self.fast_connection = policy.roles.fast_connection();
         self.trusted = policy.trusted;
         self.hidpp_enabled = policy.hidpp_enabled();
         self.layers.clone_from(&policy.profiles);

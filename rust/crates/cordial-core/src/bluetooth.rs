@@ -9,6 +9,18 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 
+/// A peer and its interval class at connection setup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionPeer {
+    pub peer: Peer,
+    pub fast: bool,
+}
+impl From<Peer> for ConnectionPeer {
+    fn from(peer: Peer) -> Self {
+        Self { peer, fast: false }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Capabilities {
     pub classic: bool,
@@ -271,14 +283,14 @@ pub trait Bluetooth {
     }
     /// Replace the BLE peers eligible for controller accept-list reconnection.
     /// Connections are offered through Incoming and must still be admitted.
-    fn reconnect(&mut self, peers: &[Peer]) -> Result<(), Error>;
+    fn reconnect(&mut self, peers: &[ConnectionPeer]) -> Result<(), Error>;
     fn scan(&mut self, id: u64, classic: bool, ble: bool) -> Result<(), Error>;
     /// `layout` is the device's saved layout, never supplied when pairing. A
     /// backend that cannot use it discovers the device instead.
     fn connect(
         &mut self,
         link: LinkId,
-        peer: Peer,
+        peer: ConnectionPeer,
         pairing: bool,
         layout: Option<&Layout>,
     ) -> Result<(), Error>;

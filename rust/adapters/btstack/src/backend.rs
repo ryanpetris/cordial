@@ -4,8 +4,8 @@ use alloc::{boxed::Box, collections::VecDeque, format, vec::Vec};
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
     bluetooth::{
-        Bluetooth, Capabilities, ConnectionSecurity, DatabaseHash, Descriptor, Event, InputReport,
-        LAYOUT_SERVICES, Layout, LayoutReport, ReportMap, ReportType,
+        Bluetooth, Capabilities, ConnectionPeer, ConnectionSecurity, DatabaseHash, Descriptor,
+        Event, InputReport, LAYOUT_SERVICES, Layout, LayoutReport, ReportMap, ReportType,
     },
     devices::{Peer, display_name},
     hid,
@@ -713,8 +713,8 @@ impl<S: RecordStore + 'static> Bluetooth for Backend<S> {
             }) as usize
         }
     }
-    fn reconnect(&mut self, peers: &[Peer]) -> Result<(), Error> {
-        let peers: Vec<_> = peers.iter().copied().map(raw_peer).collect();
+    fn reconnect(&mut self, peers: &[ConnectionPeer]) -> Result<(), Error> {
+        let peers: Vec<_> = peers.iter().map(|p| raw_peer(p.peer)).collect();
         self.checked(|| unsafe { ffi::cordial_profiles_reconnect(peers.as_ptr(), peers.len()) })
     }
     fn set_transport(&mut self, transport: Transport, enabled: bool) -> Result<(), Error> {
@@ -736,10 +736,11 @@ impl<S: RecordStore + 'static> Bluetooth for Backend<S> {
     fn connect(
         &mut self,
         link: LinkId,
-        peer: Peer,
+        target: ConnectionPeer,
         pairing: bool,
         layout: Option<&Layout>,
     ) -> Result<(), Error> {
+        let peer = target.peer;
         if !self.enabled(peer.transport) {
             return Err(Error::UnsupportedTransport);
         }
@@ -920,7 +921,8 @@ impl<S: RecordStore + 'static> Bluetooth for Backend<S> {
     }
     async fn bonds(&mut self) -> Result<Vec<Peer>, Error> {
         self.healthy()?;
-        let mut peers = [ffi::Peer::default(); cordial_core::devices::ACTIVE_CONNECTIONS + 1];
+        use cordial_core::devices::{BLE_DEVICES, CLASSIC_CONNECTIONS};
+        let mut peers = [ffi::Peer::default(); CLASSIC_CONNECTIONS + BLE_DEVICES + 2];
         let count = unsafe { ffi::cordial_profiles_bonds(peers.as_mut_ptr(), peers.len() as u32) };
         self.healthy()?;
         if count < 0 {

@@ -9,7 +9,7 @@ use crate::model::{
     identifiers::{ConnectionState as State, HostPlatform, Transport},
 };
 use crate::{
-    bluetooth::{Bluetooth, Capabilities, ConnectionSecurity, Descriptor, Layout},
+    bluetooth::{Bluetooth, Capabilities, ConnectionPeer, ConnectionSecurity, Descriptor, Layout},
     devices::{
         ACTIVE_CONNECTIONS, AdapterPreference, Device, Live, Peer, Policies, Policy, Setup,
         Transports,
@@ -29,7 +29,7 @@ pub struct Connection {
     pub runtime: Option<Box<Link>>,
     pub security: Option<ConnectionSecurity>,
     pub closing: bool,
-    /// Pairing links do not consume a normal connection allowance.
+    /// A pairing link counts toward the BLE limit or uses the Classic pairing reserve.
     pub pairing: bool,
     pub error: Option<Error>,
     pub deadline: u64,
@@ -267,12 +267,14 @@ impl Manager {
             .filter(|s| s.transport == transport && s.enabled)
             .count()
     }
-    /// Occupied normal connection slots, including closing links until their slot is released.
+    /// Occupied connection slots, including BLE pairing and links still closing.
     pub fn connection_count(&self, transport: Transport) -> usize {
         self.connections
             .iter()
             .flatten()
-            .filter(|c| !c.pairing && c.peer.transport == transport)
+            .filter(|c| {
+                c.peer.transport == transport && (transport == Transport::Ble || !c.pairing)
+            })
             .count()
     }
     /// Publishes the USB owner's actual configuration. None means enumeration is unknown.
@@ -553,7 +555,7 @@ impl Manager {
                 .min(crate::devices::CLASSIC_CONNECTIONS + 1),
             radio
                 .bond_capacity(Transport::Ble)
-                .min(crate::devices::BLE_CONNECTIONS + 1),
+                .min(crate::devices::BLE_DEVICES + 1),
         ];
         let existing = profile_ids(store).await?;
         self.clear_interfaces(store, &existing).await;
@@ -810,13 +812,19 @@ impl Manager {
             }
         }
     }
-    /// Normal connection and enabled-device allowance, with a native bond reserved for pairing.
+    /// Enabled-device allowance, with a native bond reserved for pairing.
     pub fn max_enabled(&self, transport: Transport) -> usize {
         self.native_limits[kind(transport)].saturating_sub(1)
     }
-    /// Closing links keep their normal allowance until the backend releases the slot.
+    /// Link allowance reported in status, excluding the Classic pairing reserve.
+    pub fn connection_limit(&self, transport: Transport) -> usize {
+        match transport {
+            Transport::Classic => self.max_enabled(transport),
+            Transport::Ble => crate::devices::BLE_CONNECTIONS,
+        }
+    }
     pub fn connection_room(&self, transport: Transport) -> bool {
-        self.connection_count(transport) < self.max_enabled(transport)
+        self.connection_count(transport) < self.connection_limit(transport)
     }
     /// No room to save another device.
     /// Storage stops being ready after a failure.
@@ -888,7 +896,9 @@ impl Manager {
             .iter()
             .position(Option::is_none)
             .ok_or(Error::Capacity)?;
-        if device.is_some() && !self.connection_room(peer.transport) {
+        if (peer.transport == Transport::Ble || device.is_some())
+            && !self.connection_room(peer.transport)
+        {
             return Err(Error::Capacity);
         }
         self.generation = self.generation.checked_add(1).ok_or(Error::InternalError)?;
@@ -952,8 +962,11 @@ impl Manager {
         if d.state != State::Disconnected {
             return Err(Error::Busy);
         }
-        let peer = d.peer;
-        let id = self.allocate(peer, Some(device), deadline)?;
+        let peer = ConnectionPeer {
+            peer: d.peer,
+            fast: d.fast_connection,
+        };
+        let id = self.allocate(peer.peer, Some(device), deadline)?;
         if let Err(error) = radio.connect(id, peer, false, layout) {
             self.connections[id.slot as usize] = None;
             return Err(error);
@@ -964,7 +977,7 @@ impl Manager {
     }
     pub fn pair<B: Bluetooth>(
         &mut self,
-        peer: Peer,
+        peer: ConnectionPeer,
         deadline: u64,
         radio: &mut B,
     ) -> Result<LinkId, Error> {
@@ -974,10 +987,10 @@ impl Manager {
         if !self.radio_ready {
             return Err(Error::RadioUnavailable);
         }
-        if !self.capabilities(radio).supports(peer.transport) {
+        if !self.capabilities(radio).supports(peer.peer.transport) {
             return Err(Error::UnsupportedTransport);
         }
-        if self.native_limits[kind(peer.transport)] == 0 {
+        if self.native_limits[kind(peer.peer.transport)] == 0 {
             return Err(Error::UnsupportedTransport);
         }
         if self.storage_full() {
@@ -986,7 +999,7 @@ impl Manager {
         if self.connections.iter().flatten().any(|c| c.pairing) {
             return Err(Error::Busy);
         }
-        let id = self.allocate(peer, None, deadline)?;
+        let id = self.allocate(peer.peer, None, deadline)?;
         if let Err(error) = radio.connect(id, peer, true, None) {
             self.connections[id.slot as usize] = None;
             return Err(error);
@@ -1187,10 +1200,8 @@ impl Manager {
         self.available_bytes = store.available().await.map_err(|_| Error::StorageFailed)?;
         Ok(())
     }
-    /// Whether a new BLE link may start: one connection stays free for a
-    /// pairing, and BLE link setups run one at a time. A saved Classic device's
-    /// link setup, which includes any outgoing page, does not hold up BLE; a
-    /// pairing's setup and any closing link do.
+    /// Whether a new BLE link may start. BLE setups run one at a time.
+    /// Pairing setup and closing links hold up BLE, but saved Classic setup does not.
     pub fn ble_admission(&self) -> bool {
         let mut connections = self.connections.iter().flatten();
         self.connection_room(Transport::Ble)
@@ -1385,7 +1396,10 @@ impl Manager {
             }
             None => None,
         };
-        let slot = slot.filter(|_| self.connection_room(identity.transport));
+        let slot = slot.filter(|_| {
+            // The BLE pairing link already occupies a slot inside its transport limit.
+            identity.transport == Transport::Ble || self.connection_room(identity.transport)
+        });
         if let Some(slot) = slot {
             let d = self.devices[slot].as_mut().unwrap();
             d.update(&policy);

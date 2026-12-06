@@ -3,13 +3,21 @@ use std::{fs, path::Path, time::SystemTime};
 #[path = "../../../tools/bluetooth_config.rs"]
 mod bluetooth_config;
 
-fn assert_generated(output: &Path, config: Option<&Path>, expected: [usize; 3]) {
+fn assert_generated(output: &Path, config: Option<&Path>, expected: [usize; 4]) {
     bluetooth_config::generate(output, config).unwrap();
     let mut rust = String::new();
     let mut header = String::from("#pragma once\n");
-    for (name, value) in ["CLASSIC", "BLE", "ACTIVE"].into_iter().zip(expected) {
-        rust.push_str(&format!("pub const {name}_CONNECTIONS: usize = {value};\n"));
-        header.push_str(&format!("#define CORDIAL_{name}_CONNECTIONS {value}\n"));
+    for (name, value) in [
+        "CLASSIC_CONNECTIONS",
+        "BLE_DEVICES",
+        "BLE_CONNECTIONS",
+        "ACTIVE_CONNECTIONS",
+    ]
+    .into_iter()
+    .zip(expected)
+    {
+        rust.push_str(&format!("pub const {name}: usize = {value};\n"));
+        header.push_str(&format!("#define CORDIAL_{name} {value}\n"));
     }
     assert_eq!(
         fs::read_to_string(output.join("bluetooth.rs")).unwrap(),
@@ -32,30 +40,30 @@ fn generates_matching_rust_and_c_capacities() {
     fs::create_dir(&output).unwrap();
     let config = output.join("board.json");
 
-    assert_generated(&output, None, [6, 14, 21]);
-    assert_generated(&output, Some(Path::new("")), [6, 14, 21]);
+    assert_generated(&output, None, [6, 14, 5, 12]);
+    assert_generated(&output, Some(Path::new("")), [6, 14, 5, 12]);
     for (json, expected) in [
-        ("{}", [6, 14, 21]),
-        (r#"{"chip":"unknown"}"#, [6, 14, 21]),
-        (r#"{"chip":"rp2350"}"#, [6, 14, 21]),
-        (r#"{"chip":"rp2040"}"#, [2, 8, 11]),
-        (r#"{"chip":"esp32s3"}"#, [0, 8, 9]),
-        (r#"{"chip":null}"#, [6, 14, 21]),
-        (r#"{"chip":42}"#, [6, 14, 21]),
-        (r#"{"chip":false}"#, [6, 14, 21]),
-        (r#"{"chip":[]}"#, [6, 14, 21]),
-        (r#"{"chip":{}}"#, [6, 14, 21]),
+        ("{}", [6, 14, 5, 12]),
+        (r#"{"chip":"unknown"}"#, [6, 14, 5, 12]),
+        (r#"{"chip":"rp2350"}"#, [6, 14, 5, 12]),
+        (r#"{"chip":"rp2040"}"#, [2, 8, 5, 8]),
+        (r#"{"chip":"esp32s3"}"#, [0, 8, 4, 4]),
+        (r#"{"chip":null}"#, [6, 14, 5, 12]),
+        (r#"{"chip":42}"#, [6, 14, 5, 12]),
+        (r#"{"chip":false}"#, [6, 14, 5, 12]),
+        (r#"{"chip":[]}"#, [6, 14, 5, 12]),
+        (r#"{"chip":{}}"#, [6, 14, 5, 12]),
     ] {
         fs::write(&config, json).unwrap();
         assert_generated(&output, Some(&config), expected);
     }
     let boards = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boards");
     for (board, expected) in [
-        ("pico_w", [2, 8, 11]),
-        ("pico2_w", [6, 14, 21]),
-        ("pimoroni_pico_plus2_w", [6, 14, 21]),
-        ("waveshare_rp2350b_plus_w", [6, 14, 21]),
-        ("esp32s3", [0, 8, 9]),
+        ("pico_w", [2, 8, 5, 8]),
+        ("pico2_w", [6, 14, 5, 12]),
+        ("pimoroni_pico_plus2_w", [6, 14, 5, 12]),
+        ("waveshare_rp2350b_plus_w", [6, 14, 5, 12]),
+        ("esp32s3", [0, 8, 4, 4]),
     ] {
         assert_generated(
             &output,

@@ -75,7 +75,7 @@ fn selected_stack_initializes_through_public_profiles_and_record_callbacks() {
         random: false,
         transport: Transport::Ble,
     };
-    radio.connect(link, peer, true, None).unwrap();
+    radio.connect(link, peer.into(), true, None).unwrap();
     assert_eq!(
         radio.connect(
             LinkId {
@@ -85,7 +85,8 @@ fn selected_stack_initializes_through_public_profiles_and_record_callbacks() {
             Peer {
                 address: [2; 6],
                 ..peer
-            },
+            }
+            .into(),
             true,
             None
         ),
@@ -120,7 +121,7 @@ fn selected_stack_initializes_through_public_profiles_and_record_callbacks() {
                 generation: 2,
                 ..link
             },
-            peer,
+            peer.into(),
             true,
             None,
         )

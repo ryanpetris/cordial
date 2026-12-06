@@ -183,11 +183,11 @@ def package(config, sdk, elf, output, name, gcc, env):
         sdkconfig = dict(line.split("=", 1) for line in (sdk.parent / "sdkconfig").read_text().splitlines()
                          if line.startswith("CONFIG_"))
         from bluetooth_config import limits
-        _, ble = limits(config)
-        expected = {"CONFIG_BT_CTRL_BLE_MAX_ACT": ble + 2}
+        _, ble_devices, ble_connections = limits(config)
+        expected = {"CONFIG_BT_CTRL_BLE_MAX_ACT": ble_devices + 2}
         if config["bluetooth_backend"] == "esp-nimble":
-            expected.update(CONFIG_BT_NIMBLE_MAX_CONNECTIONS=ble + 1,
-                            CONFIG_BT_NIMBLE_MAX_BONDS=ble + 1)
+            expected.update(CONFIG_BT_NIMBLE_MAX_CONNECTIONS=ble_connections,
+                            CONFIG_BT_NIMBLE_MAX_BONDS=ble_devices + 1)
         for key, value in expected.items():
             if sdkconfig.get(key) != str(value):
                 raise ValueError(f"ESP Bluetooth capacity differs from board configuration: {key}")

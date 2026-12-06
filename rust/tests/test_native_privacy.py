@@ -79,7 +79,7 @@ int main(void) {
 
     def test_privacy_commands_wait_for_auto_completion_without_reordering_commands(self):
         cancel = self.native[self.native.index("static int cancel_auto("):
-                             self.native.index("static void resume_radio(void) {")]
+                             self.native.index("static void clear_auto_retry(")]
         process = self.native[self.native.index("static bool changes_privacy("):
                               self.native.index("static void synced(")]
         run_c(PREFIX + r'''

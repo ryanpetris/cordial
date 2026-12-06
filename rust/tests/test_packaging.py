@@ -269,7 +269,7 @@ class EspBuild(unittest.TestCase):
                     (sdk / "flasher_args.json").write_text(json.dumps({"flash_settings": selected}))
                     (sdk.parent / "sdkconfig").write_text(
                         "CONFIG_ESP_REV_MIN_FULL=0\nCONFIG_ESP_REV_MAX_FULL=99\n"
-                        "CONFIG_BT_CTRL_BLE_MAX_ACT=10\nCONFIG_BT_NIMBLE_MAX_CONNECTIONS=9\n"
+                        "CONFIG_BT_CTRL_BLE_MAX_ACT=10\nCONFIG_BT_NIMBLE_MAX_CONNECTIONS=4\n"
                         "CONFIG_BT_NIMBLE_MAX_BONDS=9\n" if sdk == current else
                         "CONFIG_ESP_REV_MIN_FULL=1\nCONFIG_ESP_REV_MAX_FULL=2\n")
                     (sdk / "bootloader/bootloader.bin").write_bytes(label + b" bootloader")

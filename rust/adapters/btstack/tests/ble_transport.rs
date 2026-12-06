@@ -97,7 +97,7 @@ fn disabled_ble_neither_scans_nor_initiates_nor_admits() {
     settle(&mut radio, io);
     assert!(matches!(radio.next_event(), Some(Event::Ready)));
     // BLE starts enabled: accept-list initiation runs.
-    radio.reconnect(&[BLE]).unwrap();
+    radio.reconnect(&[BLE.into()]).unwrap();
     until(&mut radio, io, 0x200d);
     status(&mut radio, io, 0x200d);
     // Disabled: accept-list initiation is cancelled and stays off.
@@ -114,10 +114,10 @@ fn disabled_ble_neither_scans_nor_initiates_nor_admits() {
         generation,
     };
     assert_eq!(
-        radio.connect(link(1), BLE, true, None),
+        radio.connect(link(1), BLE.into(), true, None),
         Err(ErrorCode::UnsupportedTransport)
     );
-    radio.reconnect(&[BLE]).unwrap();
+    radio.reconnect(&[BLE.into()]).unwrap();
     settle(&mut radio, io);
     // Enabled again: the kept list resumes.
     radio.set_transport(Transport::Ble, true).unwrap();
@@ -139,7 +139,7 @@ fn disabled_ble_neither_scans_nor_initiates_nor_admits() {
     radio.set_transport(Transport::Ble, true).unwrap();
     radio.reconnect(&[]).unwrap();
     settle(&mut radio, io);
-    radio.connect(link(2), BLE, true, None).unwrap();
+    radio.connect(link(2), BLE.into(), true, None).unwrap();
     until(&mut radio, io, 0x200d);
     status(&mut radio, io, 0x200d);
     radio.set_transport(Transport::Ble, false).unwrap();

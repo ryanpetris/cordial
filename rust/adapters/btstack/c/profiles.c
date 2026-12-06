@@ -15,7 +15,7 @@ cordial_connection cordial_connections[CORDIAL_LINKS];
 const uint16_t cordial_layout_report_capacity = CORDIAL_LAYOUT_REPORTS;
 static cordial_emit emit;
 static void *context;
-static btstack_packet_callback_registration_t hci_events, sm_events;
+static btstack_packet_callback_registration_t early_hci_events, hci_events, l2cap_events, sm_events;
 #ifdef ENABLE_CLASSIC
 static uint8_t classic_descriptors[(CORDIAL_CLASSIC_CONNECTIONS + 1) * CORDIAL_DESCRIPTOR_BYTES];
 static char pin[17];
@@ -29,9 +29,11 @@ static bool transport_enabled[2];
 typedef struct { uint32_t attempt; cordial_peer peer; uint16_t cid, handle, supervision_ms; uint64_t deadline; bool closing, offered; uint8_t auth_error; } cordial_incoming;
 static cordial_incoming incoming[CORDIAL_LINKS];
 static uint32_t next_attempt;
-static cordial_peer reconnect_peers[CORDIAL_BLE_CONNECTIONS];
+static cordial_peer reconnect_peers[CORDIAL_BLE_DEVICES];
 static size_t reconnect_count;
 static bool auto_active, auto_started, auto_cancel, auto_dirty, auto_consumed;
+#define AUTO_CAPACITY_BACKOFF_MS 3000
+static uint64_t auto_retry_at;
 // A cancelled accept-list Create Connection ends by then. The controller
 // answers a cancel itself, at once; no peer takes part. A host left waiting
 // for that answer cannot initiate again until its power cycle.
@@ -69,6 +71,13 @@ static bd_addr_t page_address;
 // 0x7D00 slots, which also applies when a peer turns supervision off.
 #define LE_SUPERVISION_MAX_MS 32000
 #define CLASSIC_SUPERVISION_DEFAULT_MS 20000
+#define BLE_SECURITY_DELAY_MS 300
+typedef struct {
+    btstack_timer_source_t timer;
+    hci_con_handle_t handle;
+    bool elapsed, reencrypt;
+} cordial_security_wait;
+static cordial_security_wait security_waits[CORDIAL_BLE_CONNECTIONS];
 // Input that arrives before a link's Connected event, keyed by connection
 // handle: records of value handle (zero for Classic), length, and bytes. The
 // oldest record is dropped when a new one does not fit.
@@ -95,6 +104,23 @@ static const hci_cmd_t read_supported_states = { HCI_OPCODE_HCI_LE_READ_SUPPORTE
 static const hci_cmd_t read_peer_rpa = { HCI_OPCODE_HCI_LE_READ_PEER_RESOLVABLE_ADDRESS, "1B" };
 static void packet_handler(uint8_t, uint16_t, uint8_t *, uint16_t);
 static void reject_incoming(unsigned i);
+static cordial_security_wait *security_wait_for(hci_con_handle_t handle) {
+    if (handle != HCI_CON_HANDLE_INVALID)
+        for (unsigned i = 0; i < CORDIAL_BLE_CONNECTIONS; ++i)
+            if (security_waits[i].handle == handle) return &security_waits[i];
+    return NULL;
+}
+static void cancel_security_wait(hci_con_handle_t handle) {
+    cordial_security_wait *wait = security_wait_for(handle);
+    if (wait) {
+        btstack_run_loop_remove_timer(&wait->timer);
+        wait->handle = HCI_CON_HANDLE_INVALID;
+    }
+}
+static uint8_t disconnect_handle(hci_con_handle_t handle) {
+    cancel_security_wait(handle);
+    return gap_disconnect(handle);
+}
 static bool incoming_pending(uint8_t transport) {
     for (unsigned i = 0; i < CORDIAL_LINKS; ++i)
         if ((incoming[i].attempt || incoming[i].closing) && incoming[i].peer.transport == transport) return true;
@@ -331,6 +357,7 @@ static void early_flush(cordial_connection *l) {
 }
 static void finish(cordial_connection *l) {
     if (!l || l->ended) return;
+    cancel_security_wait(l->handle);
     for (unsigned t = 0; t < 2; ++t) if (initiating[t] == l) initiating[t] = NULL;
     cordial_gatt_end(l);
     early_drop(l->handle);
@@ -363,7 +390,7 @@ void cordial_profiles_disconnect(cordial_link id) {
     l->closing = true;
     if (l->pairing) gap_set_bondable_mode(0);
     if (l->handle != HCI_CON_HANDLE_INVALID) {
-        if (gap_disconnect(l->handle) == ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER) finish(l);
+        if (disconnect_handle(l->handle) == ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER) finish(l);
         return;
     }
 #ifdef ENABLE_CLASSIC
@@ -387,14 +414,14 @@ void cordial_fail(cordial_connection *l, uint8_t error) {
     l->error = error;
     cordial_profiles_disconnect(l->id);
 }
-static unsigned normal_limit(uint8_t transport) {
+static unsigned connection_limit(uint8_t transport) {
     return transport == CORDIAL_CLASSIC ? CORDIAL_CLASSIC_CONNECTIONS : CORDIAL_BLE_CONNECTIONS;
 }
-static unsigned normal_links(uint8_t transport) {
+static unsigned connection_count(uint8_t transport) {
     unsigned count = 0;
     for (unsigned i = 0; i < CORDIAL_LINKS; ++i)
         count += cordial_connections[i].used && cordial_connections[i].peer.transport == transport
-            && !cordial_connections[i].pairing;
+            && (transport == CORDIAL_BLE || !cordial_connections[i].pairing);
     return count;
 }
 #ifdef ENABLE_CLASSIC
@@ -421,16 +448,16 @@ static int accept_classic(bd_addr_t address, hci_link_type_t type) {
     memcpy(peer.address, address, sizeof peer.address);
     cordial_connection *owned = by_peer(peer);
     if (owned) return !owned->closing;
-    return has_key(peer) && normal_links(CORDIAL_CLASSIC) + pending_classic(peer) < CORDIAL_CLASSIC_CONNECTIONS;
+    return has_key(peer) && connection_count(CORDIAL_CLASSIC) + pending_classic(peer) < CORDIAL_CLASSIC_CONNECTIONS;
 }
 #endif
 static cordial_connection *allocate(cordial_link id, cordial_peer peer, bool pairing) {
     if (!id.generation || id.slot >= CORDIAL_LINKS || cordial_by_id(id) || by_peer(peer)) return NULL;
-    unsigned count = normal_links(peer.transport);
+    unsigned count = connection_count(peer.transport);
 #ifdef ENABLE_CLASSIC
     if (peer.transport == CORDIAL_CLASSIC) count += pending_classic(peer);
 #endif
-    if (count >= normal_limit(peer.transport) + (unsigned)pairing) return NULL;
+    if (count >= connection_limit(peer.transport) + (pairing && peer.transport == CORDIAL_CLASSIC)) return NULL;
     if (pairing)
         for (unsigned i = 0; i < CORDIAL_LINKS; ++i)
             if (cordial_connections[i].used && cordial_connections[i].pairing) return NULL;
@@ -668,7 +695,7 @@ static void classic_verify(cordial_connection *l) {
 #endif
 
 static void security_ready(cordial_connection *l) {
-    if (!l || l->closing || l->security_requested) return;
+    if (!l || l->closing || l->security_requested || security_wait_for(l->handle)) return;
     irk_lookup_state_t state = sm_identity_resolving_state(l->handle);
     if (state != IRK_LOOKUP_SUCCEEDED && state != IRK_LOOKUP_FAILED) return;
     if (!l->pairing || l->adopted) {
@@ -682,18 +709,76 @@ static void security_ready(cordial_connection *l) {
         return;
     }
     // Committed keys live in the application store. Clear a resolved active
-    // entry so explicit pairing negotiates fresh keys; failure restores it.
+    // entry and cancel queued re-encryption so explicit pairing gets fresh keys.
     cordial_peer identity;
-    if (state == IRK_LOOKUP_SUCCEEDED && le_identity(sm_le_device_index(l->handle), &identity) && has_key(identity)) {
-        le_device_db_remove(sm_le_device_index(l->handle));
+    int index = sm_le_device_index(l->handle);
+    if (state == IRK_LOOKUP_SUCCEEDED && le_identity(index, &identity) && has_key(identity)) {
+        le_device_db_remove(index);
+        sm_connection_t *sm = &hci_connection_for_handle(l->handle)->sm_connection;
+        if (sm->sm_engine_state == SM_INITIATOR_PH4_HAS_LTK) sm->sm_engine_state = SM_INITIATOR_CONNECTED;
     }
     l->security_requested = true;
     sm_request_pairing(l->handle);
 }
+static void security_wait_elapsed(btstack_timer_source_t *timer) {
+    cordial_security_wait *wait = btstack_run_loop_get_timer_context(timer);
+    wait->elapsed = true;
+}
+static void start_security_wait(hci_con_handle_t handle) {
+    btstack_linked_list_iterator_t it;
+    hci_connections_get_iterator(&it);
+    while (btstack_linked_list_iterator_has_next(&it)) {
+        hci_connection_t *other = (hci_connection_t *)btstack_linked_list_iterator_next(&it);
+        if (other->con_handle == handle || other->state != OPEN || !hci_is_le_connection_type(other->address_type)) continue;
+        for (unsigned i = 0; i < CORDIAL_BLE_CONNECTIONS; ++i) {
+            cordial_security_wait *wait = &security_waits[i];
+            if (wait->handle != HCI_CON_HANDLE_INVALID) continue;
+            wait->handle = handle;
+            wait->elapsed = wait->reencrypt = false;
+            btstack_run_loop_set_timer_context(&wait->timer, wait);
+            btstack_run_loop_set_timer_handler(&wait->timer, security_wait_elapsed);
+            btstack_run_loop_set_timer(&wait->timer, BLE_SECURITY_DELAY_MS);
+            btstack_run_loop_add_timer(&wait->timer);
+            return;
+        }
+        return;
+    }
+}
+static void poll_security_waits(void) {
+    for (unsigned i = 0; i < CORDIAL_BLE_CONNECTIONS; ++i) {
+        cordial_security_wait *wait = &security_waits[i];
+        hci_con_handle_t handle = wait->handle;
+        if (handle == HCI_CON_HANDLE_INVALID || !wait->elapsed) continue;
+        hci_connection_t *native = hci_connection_for_handle(handle);
+        if (native && native->state == OPEN && native->sm_connection.sm_engine_state != SM_INITIATOR_CONNECTED) continue;
+        wait->handle = HCI_CON_HANDLE_INVALID;
+        if (!native || native->state != OPEN) continue;
+        cordial_connection *l = cordial_by_handle(handle);
+        if (wait->reencrypt && (!l || !l->pairing || l->adopted)) {
+            // Resume the saved LTK path, including Just Works bonds. The
+            // request wakes SM without changing this already queued state.
+            native->sm_connection.sm_engine_state = SM_INITIATOR_PH4_HAS_LTK;
+            sm_request_pairing(handle);
+        }
+        security_ready(l);
+    }
+}
 static void sm_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
     (void)channel;
     if (type != HCI_EVENT_PACKET || size < 4) return;
-    cordial_connection *l = cordial_by_handle(little_endian_read_16(packet, 2));
+    hci_con_handle_t handle = little_endian_read_16(packet, 2);
+    if (hci_event_packet_get_type(packet) == SM_EVENT_IDENTITY_RESOLVING_SUCCEEDED) {
+        cordial_security_wait *wait = security_wait_for(handle);
+        hci_connection_t *native = hci_connection_for_handle(handle);
+        // SM queues proactive encryption before notifying identity listeners.
+        // Keep the bond resolved but defer activating its encryption state.
+        if (native && (wait || native->state != OPEN) &&
+            native->sm_connection.sm_engine_state == SM_INITIATOR_PH4_HAS_LTK) {
+            native->sm_connection.sm_engine_state = SM_INITIATOR_CONNECTED;
+            if (wait) wait->reencrypt = true;
+        }
+    }
+    cordial_connection *l = cordial_by_handle(handle);
     if(!l) {
         if(size>=12 && hci_event_packet_get_type(packet)==SM_EVENT_REENCRYPTION_COMPLETE &&
            sm_event_reencryption_complete_get_status(packet))
@@ -813,6 +898,31 @@ static void rpa_complete(const uint8_t *packet, uint16_t size) {
     }
     rpa_reports[slot].used = false;
 }
+static void prefer_fast_interval(hci_con_handle_t handle, le_con_parameter_update_state_t state) {
+    hci_connection_t *native = hci_connection_for_handle(handle);
+    // BTstack stages a validated reply before dispatching the request event.
+    // A controller that accepts an offer applies the top of its range, and it
+    // can refuse a one-value offer on a sole link, so a range keeps its two
+    // shortest values.
+    if (native && native->le_con_parameter_update_state == state && native->le_conn_interval_max > native->le_conn_interval_min)
+        native->le_conn_interval_max = native->le_conn_interval_min + 1;
+}
+static void early_hci_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
+    (void)channel;
+    if (type != HCI_EVENT_PACKET || size < 3) return;
+    if (size >= 36 && packet[0] == HCI_EVENT_META_GAP && packet[2] == GAP_SUBEVENT_LE_CONNECTION_COMPLETE &&
+        !gap_subevent_le_connection_complete_get_status(packet) && gap_subevent_le_connection_complete_get_role(packet) == HCI_ROLE_MASTER) {
+        // Identity resolution can finish in SM's connection-complete handler.
+        start_security_wait(gap_subevent_le_connection_complete_get_connection_handle(packet));
+    } else if (size >= 13 && packet[0] == HCI_EVENT_LE_META && packet[2] == HCI_SUBEVENT_LE_REMOTE_CONNECTION_PARAMETER_REQUEST) {
+        prefer_fast_interval(hci_subevent_le_remote_connection_parameter_request_get_connection_handle(packet), CON_PARAMETER_UPDATE_REPLY);
+    }
+}
+static void l2cap_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
+    (void)channel;
+    if (type == HCI_EVENT_PACKET && size >= 12 && packet[0] == L2CAP_EVENT_CONNECTION_PARAMETER_UPDATE_REQUEST)
+        prefer_fast_interval(l2cap_event_connection_parameter_update_request_get_handle(packet), CON_PARAMETER_UPDATE_SEND_RESPONSE);
+}
 static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint16_t size) {
     (void)channel;
     if (type != HCI_EVENT_PACKET || size < 2) return;
@@ -897,6 +1007,10 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
         case HCI_EVENT_DISCONNECTION_COMPLETE:
             if (size >= 6) {
                 uint16_t handle = hci_event_disconnection_complete_get_connection_handle(packet);
+                if (!hci_event_disconnection_complete_get_status(packet)) {
+                    cancel_security_wait(handle);
+                    auto_retry_at = 0;
+                }
                 for (unsigned i = 0; i < CORDIAL_LINKS; ++i)
                     if (incoming[i].handle == handle && (incoming[i].attempt || incoming[i].closing)) {
                         incoming[i].attempt=0;incoming[i].closing=false;
@@ -945,7 +1059,7 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
                         offer_incoming(i);return;
                     }
                 }
-                gap_disconnect(handle);return;
+                disconnect_handle(handle);return;
             }
             l = initiating_started[CORDIAL_BLE] ? initiating[CORDIAL_BLE] : NULL;
             if (l && le_requeue && !l->closing &&
@@ -965,27 +1079,29 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
                 return;
             }
             if (!l || gap_subevent_le_connection_complete_get_role(packet) != HCI_ROLE_MASTER) {
-                gap_disconnect(gap_subevent_le_connection_complete_get_connection_handle(packet)); return;
+                disconnect_handle(gap_subevent_le_connection_complete_get_connection_handle(packet)); return;
             }
             l->handle = gap_subevent_le_connection_complete_get_connection_handle(packet);
             l->supervision_ms = gap_subevent_le_connection_complete_get_supervision_timeout(packet) * 10u;
             if (l->closing) reclose(l); else security_ready(l);
             break;
-        case HCI_EVENT_COMMAND_STATUS:
-            if(size>=6 && states_pending && states_sent &&
-               hci_event_command_status_get_command_opcode(packet)==read_supported_states.opcode &&
-               hci_event_command_status_get_status(packet)) {
+        case HCI_EVENT_COMMAND_STATUS: {
+            if (size < 6) return;
+            uint16_t opcode = hci_event_command_status_get_command_opcode(packet);
+            uint8_t status = hci_event_command_status_get_status(packet);
+            bool le_create = opcode == HCI_OPCODE_HCI_LE_CREATE_CONNECTION || opcode == HCI_OPCODE_HCI_LE_EXTENDED_CREATE_CONNECTION;
+            if(states_pending && states_sent && opcode==read_supported_states.opcode && status) {
                 states_pending=false;scan_and_connect=false;
                 if(!stopping) {ready=true;cordial_emit_event(NULL,(cordial_event){.kind=CORDIAL_READY});}
             }
-            if(size>=6 && auto_active &&
-               (hci_event_command_status_get_command_opcode(packet)==HCI_OPCODE_HCI_LE_CREATE_CONNECTION ||
-                hci_event_command_status_get_command_opcode(packet)==HCI_OPCODE_HCI_LE_EXTENDED_CREATE_CONNECTION)) {
-                uint8_t status=hci_event_command_status_get_status(packet);
+            if(auto_active && le_create) {
                 if(status) {
                     auto_active=auto_started=auto_cancel=false;
-                    // Retry after the page when the controller refuses both at once.
-                    if(!serialize_initiation && page_outstanding() && concurrency_refused(status))serialize_initiation=true;
+                    if(status==ERROR_CODE_CONNECTION_LIMIT_EXCEEDED)auto_retry_at=now_ms+AUTO_CAPACITY_BACKOFF_MS;
+                    else if(!serialize_initiation && page_outstanding() && concurrency_refused(status)) {
+                        // Retry after the page when the controller refuses both at once.
+                        serialize_initiation=true;
+                    }
                     else {
                         cordial_emit_event(NULL,(cordial_event){.kind=CORDIAL_FAILED,.code=CORDIAL_RADIO});
                         ready=false;
@@ -993,18 +1109,19 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
                 } else auto_started=true;
                 break;
             }
-            if (size >= 6 && hci_event_command_status_get_command_opcode(packet) == HCI_OPCODE_HCI_LE_CREATE_CONNECTION &&
-                initiating[CORDIAL_BLE] && initiating_started[CORDIAL_BLE]) {
+            if (opcode == HCI_OPCODE_HCI_LE_CREATE_CONNECTION && initiating[CORDIAL_BLE] && initiating_started[CORDIAL_BLE]) {
                 l = initiating[CORDIAL_BLE];
-                uint8_t status = hci_event_command_status_get_status(packet);
                 if (!status) le_acknowledged = true;
                 else if (!serialize_initiation && !l->closing && page_outstanding() && concurrency_refused(status)) {
                     serialize_initiation = true; initiating_started[CORDIAL_BLE] = false;
-                } else { l->error = CORDIAL_CONNECTION; finish(l); }
+                } else {
+                    l->error = status == ERROR_CODE_CONNECTION_LIMIT_EXCEEDED ? CORDIAL_CAPACITY : CORDIAL_CONNECTION;
+                    finish(l);
+                }
             }
 #ifdef ENABLE_CLASSIC
-            if (size >= 6 && hci_event_command_status_get_command_opcode(packet) == HCI_OPCODE_HCI_CREATE_CONNECTION) {
-                if (!hci_event_command_status_get_status(packet)) {
+            if (opcode == HCI_OPCODE_HCI_CREATE_CONNECTION) {
+                if (!status) {
                     page_acknowledged = page_outstanding();
                     if (page_acknowledged) {
                         page_live = true;
@@ -1015,6 +1132,7 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
             }
 #endif
             break;
+        }
 #ifdef ENABLE_CLASSIC
         case GAP_EVENT_INQUIRY_RESULT: {
             if (!scan_classic || !transport_enabled[CORDIAL_CLASSIC] || size < 27) return;
@@ -1102,7 +1220,7 @@ static void reject_incoming(unsigned i) {
 #ifdef ENABLE_CLASSIC
     if(incoming[i].peer.transport==CORDIAL_CLASSIC)hid_host_decline_connection(incoming[i].cid);
 #endif
-    uint8_t status=gap_disconnect(incoming[i].handle);
+    uint8_t status=disconnect_handle(incoming[i].handle);
     incoming[i].closing=incoming[i].peer.transport==CORDIAL_BLE && status!=ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER;
     if(incoming[i].peer.transport==CORDIAL_BLE && !incoming[i].closing)auto_consumed=false;
     incoming[i].deadline=now_ms+5000;
@@ -1118,7 +1236,7 @@ void cordial_profiles_stop(void) {
 #ifdef ENABLE_CLASSIC
     if (inquiry) { gap_inquiry_stop(); inquiry = false; }
 #endif
-    reconnect_count=0;
+    reconnect_count=0;auto_retry_at=0;
     for(unsigned i=0;i<CORDIAL_LINKS;i++)if(incoming[i].attempt)reject_incoming(i);
     ready = false; scan_classic = false; scan_ble = false;
     gap_set_bondable_mode(0);
@@ -1161,7 +1279,7 @@ static uint8_t begin_connect(cordial_connection *l) {
 }
 int cordial_profiles_reconnect(const cordial_peer *peers,size_t count) {
     if(!ready)return restarting || stopping ? CORDIAL_BUSY:CORDIAL_RADIO;
-    if(count>CORDIAL_BLE_CONNECTIONS)return CORDIAL_CAPACITY;
+    if(count>CORDIAL_BLE_DEVICES)return CORDIAL_CAPACITY;
     for(size_t i=0;i<count;i++) {
         if(peers[i].transport!=CORDIAL_BLE)return CORDIAL_TRANSPORT;
         if(peers[i].random>1)return CORDIAL_ARGUMENT;
@@ -1376,8 +1494,8 @@ static void resume_radio(void) {
         gap_start_scan();
         if(!scan_and_connect)return;
     }
-    if(!transport_enabled[CORDIAL_BLE] || exclusive || unacknowledged(CORDIAL_CLASSIC) || !reconnect_count || auto_consumed
-        || normal_links(CORDIAL_BLE) >= CORDIAL_BLE_CONNECTIONS)return;
+    if(!transport_enabled[CORDIAL_BLE] || exclusive || unacknowledged(CORDIAL_CLASSIC) || !reconnect_count || auto_consumed || now_ms < auto_retry_at
+        || connection_count(CORDIAL_BLE) >= CORDIAL_BLE_CONNECTIONS)return;
     if(!scan_ble)gap_stop_scan();
     if(auto_dirty) {
         if(gap_whitelist_clear())goto failed;
@@ -1477,6 +1595,7 @@ void cordial_profiles_poll(uint64_t now) {
 #endif
         early_flush(l);
     }
+    poll_security_waits();
     // Report the triggering link's own failure before invalidating other links.
     if (restart_notice && cordial_emit_event(NULL, (cordial_event){ .kind = CORDIAL_RESTARTING, .code = CORDIAL_RADIO }))
         restart_notice = false;
@@ -1510,6 +1629,8 @@ void cordial_profiles_init(void *ctx, cordial_emit callback) {
     memset(early,0,sizeof early);
     memset(incoming,0,sizeof incoming);next_attempt=0;reconnect_count=0;
     auto_active=auto_started=auto_cancel=auto_dirty=auto_consumed=false;
+    auto_retry_at=0;
+    for (unsigned i = 0; i < CORDIAL_BLE_CONNECTIONS; ++i) security_waits[i].handle = HCI_CON_HANDLE_INVALID;
     memset(rpa_reports, 0, sizeof rpa_reports); rpa_read = NVM_NUM_DEVICE_DB_ENTRIES;
     l2cap_init(); sm_init(); gatt_client_init();
     att_server_init(profile_data, NULL, NULL);
@@ -1541,7 +1662,9 @@ void cordial_profiles_init(void *ctx, cordial_emit callback) {
 #ifdef ENABLE_CLASSIC
     gap_register_classic_connection_filter(accept_classic);
 #endif
+    early_hci_events.callback = early_hci_handler; hci_add_event_handler_for_security_manager(&early_hci_events);
     hci_events.callback = packet_handler; hci_add_event_handler(&hci_events);
+    l2cap_events.callback = l2cap_handler; l2cap_add_event_handler(&l2cap_events);
     sm_events.callback = sm_handler; sm_add_event_handler(&sm_events);
 }
 int cordial_profiles_start(const uint8_t *address) {

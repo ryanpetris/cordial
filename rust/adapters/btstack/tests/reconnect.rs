@@ -75,7 +75,7 @@ fn accept_list_admits_any_advertiser_and_serializes_cancellation() {
         address: [2, 2, 3, 4, 5, 6],
         ..first
     };
-    radio.reconnect(&[first, second]).unwrap();
+    radio.reconnect(&[first.into(), second.into()]).unwrap();
     let mut added = Vec::new();
     // Pump real BTstack list programming and inspect the controller request.
     for sequence in 0..30 {
@@ -173,7 +173,7 @@ fn accept_list_admits_any_advertiser_and_serializes_cancellation() {
     radio.poll();
     receive(io, &ended);
     radio.poll();
-    radio.reconnect(&[second]).unwrap();
+    radio.reconnect(&[second.into()]).unwrap();
     let mut creates = 0;
     for sequence in 0..60 {
         radio.poll();
@@ -267,7 +267,8 @@ fn accept_list_admits_any_advertiser_and_serializes_cancellation() {
             ..first
         })
         .collect();
-    radio.reconnect(&replacement).unwrap();
+    let targets: Vec<_> = replacement.iter().copied().map(Into::into).collect();
+    radio.reconnect(&targets).unwrap();
     let mut additions = Vec::new();
     let mut replaced = false;
     for sequence in 0..100 {
@@ -306,7 +307,9 @@ fn accept_list_admits_any_advertiser_and_serializes_cancellation() {
         slot: 0,
         generation: 1,
     };
-    radio.connect(link, replacement[7], true, None).unwrap();
+    radio
+        .connect(link, replacement[7].into(), true, None)
+        .unwrap();
     io.finish_outbound(true);
     radio.poll();
     receive(io, &[0x0f, 4, 0, 1, 0x0d, 0x20]);

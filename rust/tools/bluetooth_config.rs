@@ -17,9 +17,9 @@ pub fn generate(output: &Path, config: Option<&Path>) -> Result<(), Box<dyn Erro
     let config = config
         .as_object()
         .ok_or("Bluetooth configuration must be a JSON object")?;
-    let limits: BTreeMap<String, [usize; 2]> =
+    let limits: BTreeMap<String, [usize; 3]> =
         serde_json::from_str(include_str!("bluetooth_limits.json"))?;
-    let [classic, ble] = *config
+    let [classic, ble_devices, ble_connections] = *config
         .get("chip")
         .and_then(serde_json::Value::as_str)
         .and_then(|chip| limits.get(chip))
@@ -28,8 +28,12 @@ pub fn generate(output: &Path, config: Option<&Path>) -> Result<(), Box<dyn Erro
     let mut header = String::from("#pragma once\n");
     for (name, value) in [
         ("CLASSIC_CONNECTIONS", classic),
-        ("BLE_CONNECTIONS", ble),
-        ("ACTIVE_CONNECTIONS", classic + ble + 1),
+        ("BLE_DEVICES", ble_devices),
+        ("BLE_CONNECTIONS", ble_connections),
+        (
+            "ACTIVE_CONNECTIONS",
+            classic + ble_connections + usize::from(classic != 0),
+        ),
     ] {
         rust.push_str(&format!("pub const {name}: usize = {value};\n"));
         header.push_str(&format!("#define CORDIAL_{name} {value}\n"));

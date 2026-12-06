@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 typedef struct { uint8_t address[6], random; } cordial_ble_peer;
+typedef struct { cordial_ble_peer peer; uint8_t fast; } cordial_ble_target;
 enum cordial_ble_kind {
     CORDIAL_BLE_READY=1, CORDIAL_BLE_FAILED, CORDIAL_BLE_FOUND, CORDIAL_BLE_CONNECTED, CORDIAL_BLE_SECURITY,
     CORDIAL_BLE_PROMPT, CORDIAL_BLE_DISCONNECTED, CORDIAL_BLE_SERVICE, CORDIAL_BLE_CHARACTERISTIC,
@@ -32,7 +33,7 @@ typedef struct {
     uint32_t token, request, number;
     cordial_ble_peer peer;
     uint16_t start, end, handle, length;
-    uint8_t kind, enabled, pairing, method, accept, response, descriptor;
+    uint8_t kind, enabled, pairing, method, accept, response, descriptor, fast;
     uint8_t data[512];
 } cordial_ble_command;
 int cordial_ble_start(cordial_ble_emit);

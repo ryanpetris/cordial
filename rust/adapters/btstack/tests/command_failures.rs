@@ -28,6 +28,9 @@ fn command(radio: &mut Backend<support::Store>, io: &Io, expected: u16, status: 
         u16::from_le_bytes([packet.data()[0], packet.data()[1]]),
         expected
     );
+    if expected == 0x200d {
+        assert_eq!(&packet.data()[16..20], &[6, 0, 6, 0]);
+    }
     io.finish_outbound(true);
     radio.poll();
     receive(
@@ -82,7 +85,7 @@ fn connection_command_failures_end_only_their_attempt() {
         slot: 0,
         generation: 1,
     };
-    radio.connect(id, classic, true, None).unwrap();
+    radio.connect(id, classic.into(), true, None).unwrap();
     // One explicit connection per transport is set up at a time.
     assert_eq!(
         radio.connect(
@@ -93,7 +96,8 @@ fn connection_command_failures_end_only_their_attempt() {
             Peer {
                 address: [9; 6],
                 ..classic
-            },
+            }
+            .into(),
             false,
             None
         ),
@@ -106,7 +110,7 @@ fn connection_command_failures_end_only_their_attempt() {
         slot: 0,
         generation: 2,
     };
-    radio.connect(next, ble, true, None).unwrap();
+    radio.connect(next, ble.into(), true, None).unwrap();
     assert_eq!(
         radio.connect(
             LinkId {
@@ -116,7 +120,8 @@ fn connection_command_failures_end_only_their_attempt() {
             Peer {
                 address: [9; 6],
                 ..ble
-            },
+            }
+            .into(),
             false,
             None
         ),
@@ -159,7 +164,7 @@ fn connection_command_failures_end_only_their_attempt() {
                 slot: 0,
                 generation: 3,
             },
-            ble,
+            ble.into(),
             true,
             None,
         )
@@ -182,7 +187,7 @@ fn connection_command_failures_end_only_their_attempt() {
                 slot: 0,
                 generation: 4,
             },
-            ble,
+            ble.into(),
             true,
             None,
         )
@@ -196,7 +201,7 @@ fn connection_command_failures_end_only_their_attempt() {
         io.finish_outbound(true);
         radio.poll();
         if opcode == 0x200d {
-            receive(io, &[0x0f, 4, 0, 1, 0x0d, 0x20]);
+            receive(io, &[0x0f, 4, 0x09, 1, 0x0d, 0x20]);
             radio.poll();
             retried = true;
             break;
@@ -205,4 +210,15 @@ fn connection_command_failures_end_only_their_attempt() {
         radio.poll();
     }
     assert!(retried);
+    assert!(matches!(
+        radio.next_event(),
+        Some(Event::Disconnected {
+            link: LinkId {
+                slot: 0,
+                generation: 4
+            },
+            error: Some(ErrorCode::Capacity),
+        })
+    ));
+    assert!(radio.next_event().is_none());
 }

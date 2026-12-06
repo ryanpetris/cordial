@@ -40,7 +40,8 @@ static int save(void *ctx,uint32_t tag,const uint8_t *in,uint32_t n){
     return -1;
 }
 static void del(void *ctx,uint32_t tag){(void)ctx;for(unsigned i=0;i<32;i++)if(records[i].tag==tag)memset(&records[i],0,sizeof(records[i]));}
-static uint32_t time_cb(void *ctx){(void)ctx;return 0;}
+static uint32_t clock_ms;
+static uint32_t time_cb(void *ctx){(void)ctx;return clock_ms;}
 static void wake_cb(void *ctx){(void)ctx;}
 static void fatal_cb(void *ctx){(void)ctx;abort();}
 static int can_send_cb(void *ctx){(void)ctx;return 0;}
@@ -230,7 +231,7 @@ static void capacity_boundaries(void) {
     unsigned slot = 0;
     for (unsigned transport = 0; transport < 2; ++transport) {
         unsigned capacity = cordial_bond_capacity(transport + 1);
-        assert(capacity == normal_limit(transport) + 1);
+        assert(capacity == (transport == CORDIAL_BLE ? CORDIAL_BLE_DEVICES : CORDIAL_CLASSIC_CONNECTIONS) + 1);
         for (unsigned i = 0; i < capacity; ++i) {
             uint8_t record[145] = {0};
             record[8] = transport + 1; record[10] = transport + 1; record[15] = i + 1;
@@ -242,7 +243,7 @@ static void capacity_boundaries(void) {
         uint8_t extra[145] = {0};
         extra[8] = transport + 1; extra[15] = 240;
         assert(cordial_bond_import(extra, transport ? 145 : 34) < 0);
-        for (unsigned i = 0; i < normal_limit(transport); ++i) {
+        for (unsigned i = 0; i < connection_limit(transport); ++i) {
             cordial_peer peer = {.transport = transport, .address = {transport + 1, 0, 0, 0, 0, i + 1}};
             cordial_connection *link = allocate((cordial_link){.slot=slot, .generation=1000+slot}, peer, false);
             assert(link); slot++;
@@ -258,29 +259,31 @@ static void capacity_boundaries(void) {
     memset(snapshot, 0xa5, sizeof snapshot);
     assert(cordial_profiles_bonds(snapshot, 1) == -CORDIAL_CAPACITY);
     for (unsigned i = 0; i < sizeof(cordial_peer); ++i) assert(((uint8_t *)&snapshot[1])[i] == 0xa5);
-    cordial_peer reconnect[CORDIAL_BLE_CONNECTIONS + 1];
-    for (unsigned i=0;i<CORDIAL_BLE_CONNECTIONS+1;++i)
+    cordial_peer reconnect[CORDIAL_BLE_DEVICES + 1];
+    for (unsigned i=0;i<CORDIAL_BLE_DEVICES+1;++i)
         reconnect[i]=(cordial_peer){.transport=CORDIAL_BLE,.address={2,0,0,0,0,i+1}};
-    assert(cordial_profiles_reconnect(reconnect, CORDIAL_BLE_CONNECTIONS)==CORDIAL_OK);
-    assert(cordial_profiles_reconnect(reconnect, CORDIAL_BLE_CONNECTIONS+1)==CORDIAL_CAPACITY);
+    assert(cordial_profiles_reconnect(reconnect, CORDIAL_BLE_DEVICES)==CORDIAL_OK);
+    assert(cordial_profiles_reconnect(reconnect, CORDIAL_BLE_DEVICES+1)==CORDIAL_CAPACITY);
     assert(!accept_classic((bd_addr_t){1,0,0,0,0,CORDIAL_CLASSIC_CONNECTIONS+1}, HCI_LINK_TYPE_ACL));
     cordial_peer candidate={.transport=CORDIAL_BLE,.address={241}};
     assert(slot==CORDIAL_LINKS-1);
-    cordial_connection *pair=allocate((cordial_link){.slot=slot,.generation=3000},candidate,true);
-    assert(pair && normal_links(CORDIAL_BLE)==CORDIAL_BLE_CONNECTIONS);
-    assert(!allocate((cordial_link){.slot=slot,.generation=3001},(cordial_peer){.transport=CORDIAL_CLASSIC,.address={242}},true));
+    assert(!allocate((cordial_link){.slot=slot,.generation=3000},candidate,true));
+    cordial_connection *pair=allocate((cordial_link){.slot=slot,.generation=3001},
+        (cordial_peer){.transport=CORDIAL_CLASSIC,.address={242}},true);
+    assert(pair && connection_count(CORDIAL_CLASSIC)==CORDIAL_CLASSIC_CONNECTIONS);
     memset(cordial_connections, 0, sizeof cordial_connections);
     cordial_bond_clear();
 }
 
-static void pairing_preserves_normal_capacity(void) {
+static void pairing_and_teardown_account_for_capacity(void) {
     reconnect_count = 0;
     for (unsigned transport = 0; transport < 2; ++transport) {
         memset(cordial_connections, 0, sizeof cordial_connections);
         memset(incoming, 0, sizeof incoming);
         cordial_bond_clear();
         ready = true;
-        unsigned limit = normal_limit(transport);
+        unsigned limit = connection_limit(transport);
+        bool ble = transport == CORDIAL_BLE;
         for (unsigned i = 0; i < limit - 1; ++i)
             assert(allocate((cordial_link){.slot=i, .generation=4000+i},
                 (cordial_peer){.transport=transport, .address={1,0,0,0,0,i+1}}, false));
@@ -290,20 +293,16 @@ static void pairing_preserves_normal_capacity(void) {
         assert(!allocate((cordial_link){.slot=limit, .generation=5001},
             (cordial_peer){.transport=1-transport, .address={3}}, true));
         cordial_peer last = {.transport=transport, .address={4}};
-        if (transport == CORDIAL_BLE) {
+        cordial_connection *normal = allocate((cordial_link){.slot=limit, .generation=5002}, last, false);
+        assert((normal == NULL) == ble);
+        if (ble) {
             reconnect_peers[0] = last; reconnect_count = 1;
             auto_dirty = true; auto_consumed = false;
-            resume_radio();
-            assert(ready && auto_active);
-            assert(!gap_connect_cancel()); auto_active = false;
+            resume_radio(); resume_radio();
+            assert(ready && !auto_active);
+            normal = &cordial_connections[limit - 2];
         }
-        cordial_connection *normal = allocate((cordial_link){.slot=limit, .generation=5002}, last, false);
-        assert(normal && normal_links(transport) == limit);
-        if (transport == CORDIAL_BLE) {
-            resume_radio();
-            assert(!auto_active);
-            reconnect_count = 0;
-        }
+        assert(connection_count(transport) == limit);
         cordial_peer extra = {.transport=transport, .address={5}};
         cordial_link extra_id = {.slot=limit+1, .generation=5003};
         assert(!allocate(extra_id, extra, false));
@@ -311,7 +310,13 @@ static void pairing_preserves_normal_capacity(void) {
         assert(normal->used && normal->closing && !allocate(extra_id, extra, false));
         cordial_profiles_poll(now_ms);
         assert(!normal->used);
-        // A saved non-resident bond retains the reserve through physical teardown.
+        if (ble) {
+            cordial_profiles_poll(now_ms);
+            assert(ready && auto_active);
+            assert(!gap_connect_cancel()); auto_active = false;
+            reconnect_count = 0;
+        }
+        // A saved non-resident bond holds its slot through physical teardown.
         uint8_t record[145] = {0};
         record[8] = transport + 1;
         memcpy(record + 10, peer.address, 6);
@@ -319,7 +324,7 @@ static void pairing_preserves_normal_capacity(void) {
         assert(cordial_bond_import(record, transport ? 145 : 34) >= 0);
         pair->bonded = true;
         assert(cordial_profiles_adopt(pair->id) == CORDIAL_OK);
-        assert(pair->adopted && pair->pairing && normal_links(transport) == limit - 1);
+        assert(pair->adopted && pair->pairing && connection_count(transport) == limit - 1);
         cordial_profiles_disconnect(pair->id);
         if (transport == CORDIAL_CLASSIC) {
             memcpy(record + 10, extra.address, 6);
@@ -327,7 +332,7 @@ static void pairing_preserves_normal_capacity(void) {
             assert(accept_classic(extra.address, HCI_LINK_TYPE_ACL));
         }
         normal = allocate(extra_id, extra, false);
-        assert(normal && normal_links(transport) == limit);
+        assert(normal && connection_count(transport) == limit);
         assert(!allocate((cordial_link){.slot=limit+2,.generation=5004}, last, false));
         if (transport == CORDIAL_CLASSIC) {
             memcpy(record + 10, last.address, 6);
@@ -335,15 +340,17 @@ static void pairing_preserves_normal_capacity(void) {
             assert(!accept_classic(last.address, HCI_LINK_TYPE_ACL));
         }
         cordial_profiles_poll(now_ms);
-        assert(!pair->used && has_key(peer) && normal_links(transport) == limit);
+        assert(!pair->used && has_key(peer) && connection_count(transport) == limit - ble);
         cordial_profiles_disconnect(normal->id);
         cordial_profiles_poll(now_ms);
-        // Only promotion transfers an adopted link to the normal allowance.
+        if (ble)
+            assert(allocate((cordial_link){.slot=limit-2, .generation=5006}, last, false));
+        // Promotion transfers an adopted Classic link to the normal allowance.
         pair = allocate((cordial_link){.slot=limit-1,.generation=5005}, peer, true);
         assert(pair); pair->bonded = true;
         assert(cordial_profiles_adopt(pair->id) == CORDIAL_OK);
         cordial_profiles_promote(pair->id);
-        assert(!pair->pairing && pair->adopted && normal_links(transport) == limit);
+        assert(!pair->pairing && pair->adopted && connection_count(transport) == limit);
         cordial_profiles_disconnect(pair->id);
         assert(!allocate(extra_id, extra, false));
         cordial_profiles_poll(now_ms);
@@ -385,6 +392,266 @@ static void pending_classic_reserves_normal_capacity(void) {
     use_test_hci_connections = false;
     memset(cordial_connections, 0, sizeof cordial_connections);
     cordial_bond_clear();
+}
+
+static void command_status(uint16_t opcode, uint8_t status) {
+    uint8_t event[] = {HCI_EVENT_COMMAND_STATUS, 4, status, 1, 0, 0};
+    little_endian_store_16(event, 4, opcode);
+    if (opcode == HCI_OPCODE_HCI_LE_EXTENDED_CREATE_CONNECTION) {
+        // The accept-list handler accepts both opcodes. The native build sends only the legacy form.
+        assert(!gap_connect_cancel());
+        packet_handler(HCI_EVENT_PACKET, 0, event, sizeof event);
+    } else {
+        cordial_runtime_receive(HCI_EVENT_PACKET, event, sizeof event);
+    }
+}
+static void disconnected(hci_con_handle_t handle) {
+    uint8_t event[] = {HCI_EVENT_DISCONNECTION_COMPLETE, 4, 0, 0, 0, ERROR_CODE_REMOTE_USER_TERMINATED_CONNECTION};
+    little_endian_store_16(event, 3, handle);
+    cordial_runtime_receive(HCI_EVENT_PACKET, event, sizeof event);
+}
+static void tick(uint32_t ms) {
+    clock_ms += ms;
+    cordial_runtime_poll();
+    cordial_profiles_poll(clock_ms);
+}
+static void controller_connection_limit(void) {
+    clock_ms = (uint32_t)now_ms;
+    cordial_peer saved = {.transport=CORDIAL_BLE, .address={1}};
+    cordial_peer other = {.transport=CORDIAL_BLE, .address={2}};
+    cordial_link held_id = {.slot=0, .generation=7000};
+    cordial_link refused_id = {.slot=1, .generation=7001};
+    cordial_connection *held = allocate(held_id, other, false);
+    assert(held);
+    held->handle = 0x41;
+    ready = true;
+    const uint16_t opcodes[] = {HCI_OPCODE_HCI_LE_CREATE_CONNECTION, HCI_OPCODE_HCI_LE_EXTENDED_CREATE_CONNECTION};
+    for (unsigned i = 0; i < 2; ++i) {
+        cordial_connection *attempt = allocate(refused_id, saved, i == 0);
+        assert(attempt);
+        initiating[CORDIAL_BLE] = attempt;
+        initiating_started[CORDIAL_BLE] = true;
+        command_status(HCI_OPCODE_HCI_LE_CREATE_CONNECTION, ERROR_CODE_CONNECTION_LIMIT_EXCEEDED);
+        cordial_profiles_poll(now_ms);
+        assert(last_event.kind == CORDIAL_DISCONNECTED && last_event.code == CORDIAL_CAPACITY);
+        assert(!initiating[CORDIAL_BLE] && !attempt->used && !held->closing && ready);
+    }
+    assert(!cordial_profiles_reconnect(&saved, 1));
+    for (unsigned i = 0; i < 2; ++i) {
+        resume_radio();
+        assert(auto_active);
+        last_event.kind = 0;
+        command_status(opcodes[i], ERROR_CODE_CONNECTION_LIMIT_EXCEEDED);
+        resume_radio();
+        assert(!auto_active && ready && !last_event.kind && !held->closing);
+        assert(!cordial_profiles_reconnect(i ? &saved : &other, 1));
+        resume_radio();
+        assert(!auto_active && !last_event.kind);
+        if (i == 0) {
+            tick(AUTO_CAPACITY_BACKOFF_MS - 1);
+            assert(!auto_active && !last_event.kind);
+            tick(1);
+            assert(auto_active && !last_event.kind);
+        } else {
+            disconnected(0x42); // A different ACL can free a shared controller slot.
+            tick(0);
+            assert(auto_active && !last_event.kind);
+        }
+    }
+    command_status(HCI_OPCODE_HCI_LE_CREATE_CONNECTION, ERROR_CODE_UNSPECIFIED_ERROR);
+    assert(!ready && last_event.kind == CORDIAL_FAILED && last_event.code == CORDIAL_RADIO);
+    assert(!gap_connect_cancel());
+    reconnect_count = 0;
+    disconnected(held->handle);
+    cordial_profiles_poll(now_ms);
+}
+static hci_connection_t *le_complete(cordial_peer peer, hci_con_handle_t handle) {
+    uint8_t event[21] = {HCI_EVENT_LE_META, 19, HCI_SUBEVENT_LE_CONNECTION_COMPLETE};
+    little_endian_store_16(event, 4, handle);
+    event[7] = peer.random;
+    reverse_bd_addr(peer.address, event + 8);
+    event[14] = 6;
+    event[18] = 0x20;
+    cordial_runtime_receive(HCI_EVENT_PACKET, event, sizeof event);
+    hci_connection_t *native = hci_connection_for_handle(handle);
+    assert(native && native->state == OPEN && native->le_connection_interval == 6);
+    return native;
+}
+static void resolved_security(hci_connection_t *native, int index) {
+    sm_connection_t *sm = &native->sm_connection;
+    sm->sm_irk_lookup_state = index < 0 ? IRK_LOOKUP_FAILED : IRK_LOOKUP_SUCCEEDED;
+    sm->sm_le_db_index = index;
+    sm->sm_engine_state = index < 0 ? SM_INITIATOR_CONNECTED : SM_INITIATOR_PH4_HAS_LTK;
+    uint8_t event[20] = {index < 0 ? SM_EVENT_IDENTITY_RESOLVING_FAILED : SM_EVENT_IDENTITY_RESOLVING_SUCCEEDED, 18};
+    little_endian_store_16(event, 2, native->con_handle);
+    sm_handler(HCI_EVENT_PACKET, 0, event, sizeof event);
+}
+static void smp_request(hci_con_handle_t handle, bool pairing) {
+    uint8_t acl[] = {0, 0, 0, 0, 0, 0, L2CAP_CID_SECURITY_MANAGER_PROTOCOL, 0,
+        pairing ? SM_CODE_PAIRING_REQUEST : SM_CODE_SECURITY_REQUEST,
+        pairing ? IO_CAPABILITY_NO_INPUT_NO_OUTPUT : SM_AUTHREQ_BONDING, 0, SM_AUTHREQ_BONDING, 16, 7, 7};
+    uint16_t length = pairing ? 7 : 2;
+    little_endian_store_16(acl, 0, 0x2000 | handle);
+    little_endian_store_16(acl, 2, length + 4);
+    little_endian_store_16(acl, 4, length);
+    cordial_runtime_receive(HCI_ACL_DATA_PACKET, acl, length + 8);
+}
+static void peer_interval_requests(hci_connection_t *native) {
+    // Idle profile polling does not queue an interval change on either bearer.
+    tick(0);
+    assert(native->le_con_parameter_update_state == CON_PARAMETER_UPDATE_NONE);
+    uint8_t link_layer[] = {HCI_EVENT_LE_META, 11, HCI_SUBEVENT_LE_REMOTE_CONNECTION_PARAMETER_REQUEST,
+        0, 0, 8, 0, 16, 0, 2, 0, 40, 0};
+    little_endian_store_16(link_layer, 3, native->con_handle);
+    cordial_runtime_receive(HCI_EVENT_PACKET, link_layer, sizeof link_layer);
+    assert(native->le_con_parameter_update_state == CON_PARAMETER_UPDATE_REPLY);
+    assert(native->le_conn_interval_min == 8 && native->le_conn_interval_max == 9);
+    assert(native->le_conn_latency == 2 && native->le_supervision_timeout == 40);
+    // A one-value request is offered as it is.
+    link_layer[7] = 8;
+    cordial_runtime_receive(HCI_EVENT_PACKET, link_layer, sizeof link_layer);
+    assert(native->le_conn_interval_min == 8 && native->le_conn_interval_max == 8);
+    link_layer[5] = 1;
+    cordial_runtime_receive(HCI_EVENT_PACKET, link_layer, sizeof link_layer);
+    assert(native->le_con_parameter_update_state == CON_PARAMETER_UPDATE_NEGATIVE_REPLY);
+
+    uint8_t signaling[] = {0, 0, 16, 0, 12, 0, L2CAP_CID_SIGNALING_LE, 0,
+        0x12, 1, 8, 0, 12, 0, 20, 0, 3, 0, 60, 0};
+    little_endian_store_16(signaling, 0, 0x2000 | native->con_handle);
+    cordial_runtime_receive(HCI_ACL_DATA_PACKET, signaling, sizeof signaling);
+    assert(native->le_con_parameter_update_state == CON_PARAMETER_UPDATE_SEND_RESPONSE);
+    assert(native->le_conn_interval_min == 12 && native->le_conn_interval_max == 13);
+    assert(native->le_conn_latency == 3 && native->le_supervision_timeout == 60);
+    signaling[12] = 1;
+    cordial_runtime_receive(HCI_ACL_DATA_PACKET, signaling, sizeof signaling);
+    assert(native->le_con_parameter_update_state == CON_PARAMETER_UPDATE_DENY);
+    native->le_con_parameter_update_state = CON_PARAMETER_UPDATE_NONE;
+}
+static void le_pairing_discards_resolved_key(cordial_peer saved, bool delayed) {
+    sm_key_t irk = {1}, ltk = {2};
+    uint8_t rand[8] = {0};
+    int index = le_device_db_add(BD_ADDR_TYPE_LE_PUBLIC, saved.address, irk);
+    assert(index >= 0);
+    le_device_db_encryption_set(index, 0, rand, ltk, 16, 0, 0, 1);
+    cordial_peer private_peer = {.transport=CORDIAL_BLE, .random=1, .address={0x41,3,4}};
+    cordial_link id = {.slot=1, .generation=7120 + delayed};
+    assert(!cordial_profiles_connect(id, private_peer, true, NULL));
+    hci_connection_t *native = le_complete(private_peer, 0x42);
+    resolved_security(native, index);
+    cordial_connection *l = cordial_by_id(id);
+    assert(l);
+    if (delayed) {
+        tick(BLE_SECURITY_DELAY_MS - 1);
+        assert(has_key(saved) && !l->security_requested);
+        assert(native->sm_connection.sm_engine_state == SM_INITIATOR_CONNECTED);
+        tick(2);
+    }
+    assert(!has_key(saved) && l->security_requested && !l->authenticated && !l->profile);
+    assert(native->sm_connection.sm_engine_state == SM_INITIATOR_PH1_W2_SEND_PAIRING_REQUEST);
+    disconnected(native->con_handle);
+    tick(0);
+}
+static void le_security_delay(void) {
+    cordial_peer first = {.transport=CORDIAL_BLE, .address={31}};
+    cordial_peer joining = {.transport=CORDIAL_BLE, .address={32}};
+    const cordial_link first_id = {.slot=0,.generation=7100};
+    cordial_link joining_id = {.slot=1,.generation=7101};
+    ready = true;
+    assert(!cordial_profiles_connect(first_id, first, true, NULL));
+    hci_connection_t *held = le_complete(first, 0x41);
+    resolved_security(held, -1);
+    assert(!security_wait_for(held->con_handle) && cordial_by_id(first_id)->security_requested);
+    disconnected(held->con_handle);
+    tick(1);
+
+    sm_key_t irk = {1}, ltk = {2};
+    uint8_t rand[8] = {0};
+    int index = le_device_db_add(BD_ADDR_TYPE_LE_PUBLIC, first.address, irk);
+    le_device_db_encryption_set(index, 0, rand, ltk, 16, 0, 0, 1);
+    assert(!cordial_profiles_connect(first_id, first, false, NULL));
+    held = le_complete(first, 0x41);
+    resolved_security(held, index);
+    assert(held->sm_connection.sm_engine_state == SM_INITIATOR_PH4_HAS_LTK);
+    peer_interval_requests(held);
+
+    assert(!cordial_profiles_connect(joining_id, joining, true, NULL));
+    hci_connection_t *native = le_complete(joining, 0x42);
+    resolved_security(native, -1);
+    cordial_connection *l = cordial_by_id(joining_id);
+    assert(l && !l->security_requested);
+    smp_request(native->con_handle, false);
+    assert(native->sm_connection.sm_engine_state == SM_INITIATOR_CONNECTED);
+    tick(BLE_SECURITY_DELAY_MS - 1);
+    assert(!l->security_requested && !l->authenticated && !l->profile);
+    smp_request(native->con_handle, true);
+    assert(native->sm_connection.sm_engine_state == SM_GENERAL_SEND_PAIRING_FAILED);
+    tick(2);
+    cordial_security_wait *wait = security_wait_for(native->con_handle);
+    assert(wait && wait->elapsed && !l->security_requested);
+    // SM returns to Connected after it can send Pairing Failed.
+    native->sm_connection.sm_engine_state = SM_INITIATOR_CONNECTED;
+    tick(0);
+    assert(l->security_requested && !l->authenticated && !l->profile);
+    assert(native->sm_connection.sm_engine_state == SM_INITIATOR_PH1_W2_SEND_PAIRING_REQUEST);
+    disconnected(native->con_handle);
+    tick(0);
+
+    index = le_device_db_add(BD_ADDR_TYPE_LE_PUBLIC, joining.address, irk);
+    le_device_db_encryption_set(index, 0, rand, ltk, 16, 0, 0, 1);
+    for (unsigned path = 0; path < 4; ++path) {
+        ++joining_id.generation;
+        if (path) auto_active = true;
+        else assert(!cordial_profiles_connect(joining_id, joining, false, NULL));
+        native = le_complete(joining, 0x42);
+        resolved_security(native, index);
+        assert(native->sm_connection.sm_engine_state == SM_INITIATOR_CONNECTED);
+        if (path) {
+            assert(last_event.kind == CORDIAL_INCOMING);
+            assert(!cordial_profiles_incoming(last_event.number, &joining_id, NULL));
+            auto_consumed = false;
+        }
+        l = cordial_by_id(joining_id);
+        assert(l && !l->security_requested && !l->authenticated && !l->profile);
+        smp_request(native->con_handle, false);
+        tick(BLE_SECURITY_DELAY_MS - 1);
+        assert(native->sm_connection.sm_engine_state == SM_INITIATOR_CONNECTED);
+        if (path == 3) {
+            smp_request(native->con_handle, true);
+            assert(native->sm_connection.sm_engine_state == SM_GENERAL_SEND_PAIRING_FAILED);
+            disconnected(native->con_handle);
+            assert(!security_wait_for(0x42));
+            tick(2);
+            assert(!cordial_by_id(joining_id));
+            continue;
+        }
+        if (path == 2) {
+            cordial_profiles_disconnect(l->id);
+            assert(!security_wait_for(native->con_handle));
+        }
+        if (path == 0) {
+            smp_request(native->con_handle, true);
+            tick(2);
+            assert(native->sm_connection.sm_engine_state == SM_GENERAL_SEND_PAIRING_FAILED);
+            wait = security_wait_for(native->con_handle);
+            assert(wait && wait->elapsed && !l->security_requested);
+            native->sm_connection.sm_engine_state = SM_INITIATOR_CONNECTED;
+        }
+        tick(path == 0 ? 0 : 2);
+        assert(native->sm_connection.sm_engine_state == (path == 2 ? SM_INITIATOR_CONNECTED : SM_INITIATOR_PH4_HAS_LTK));
+        assert(!l->security_requested && !l->authenticated && !l->profile);
+        if (path == 1) {
+            assert(l->deadline > clock_ms);
+            l->deadline = clock_ms + 1;
+            tick(1);
+            assert(l->closing && l->error == CORDIAL_TIMEOUT);
+        }
+        disconnected(native->con_handle);
+        tick(0);
+    }
+    le_pairing_discards_resolved_key(joining, true);
+    disconnected(held->con_handle);
+    tick(0);
+    le_pairing_discards_resolved_key(joining, false);
 }
 
 int main(void){
@@ -495,7 +762,9 @@ int main(void){
     finish(retried);
     finish(other);
     capacity_boundaries();
-    pairing_preserves_normal_capacity();
+    pairing_and_teardown_account_for_capacity();
     pending_classic_reserves_normal_capacity();
+    controller_connection_limit();
+    le_security_delay();
     puts("Native profile callback regressions passed");
 }

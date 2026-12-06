@@ -312,9 +312,10 @@ message TransportSupport {
   // not zero; clients ignore unknown types and let the Dongle enforce its limits.
   // DEVICES counts saved devices enabled for this transport, even when the transport is disabled;
   // limit is its enabled allowance. count can exceed limit when saved preferences exceed the
-  // compiled capacity. CONNECTIONS counts occupied normal connection slots, including closing
-  // slots when admission still counts them; limit is their allowance.
-  // Both allowances are equal and exclude the additional pairing slot, as do both counts.
+  // compiled capacity. CONNECTIONS counts occupied link slots, including connecting and closing
+  // links until their slots are released. For Classic, the count and limit exclude the pairing
+  // reserve, and both resource limits are equal. For BLE, CONNECTIONS includes pairing links and
+  // has a limit independent of the enabled-device allowance.
   // Limits are independent across transports; enabling Classic does not lower the BLE limit.
   repeated ResourceCapacity resources = 3;
 }

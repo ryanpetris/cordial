@@ -7,8 +7,8 @@ use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
     bluetooth::{
-        Bluetooth, Capabilities, DatabaseHash, Descriptor, Event, InputReport, Layout,
-        LayoutReport, ReportMap, ReportType,
+        Bluetooth, Capabilities, ConnectionPeer, DatabaseHash, Descriptor, Event, InputReport,
+        Layout, LayoutReport, ReportMap, ReportType,
     },
     devices::Peer,
     hid,
@@ -176,9 +176,9 @@ pub struct Backend<H> {
     events: VecDeque<Event>,
     incoming: Option<(u32, Peer)>,
     /// The accept list the host currently holds.
-    reconnect: Vec<Peer>,
+    reconnect: Vec<ConnectionPeer>,
     /// The accept list the application last supplied.
-    wanted: Vec<Peer>,
+    wanted: Vec<ConnectionPeer>,
     /// BLE is enabled. The value survives host restarts.
     ble: bool,
     /// The host may be scanning at the application's request.
@@ -252,11 +252,12 @@ impl<H: Host> Backend<H> {
     fn open(
         &mut self,
         id: LinkId,
-        peer: Peer,
+        target: ConnectionPeer,
         pairing: bool,
         attempt: Option<u32>,
         layout: Option<&Layout>,
     ) -> Result<(), Error> {
+        let peer = target.peer;
         if !self.ready {
             return Err(Error::RadioUnavailable);
         }
@@ -301,7 +302,7 @@ impl<H: Host> Backend<H> {
         if let Some(attempt) = attempt {
             self.host.incoming(attempt, Some(token))?;
         } else {
-            self.host.connect(token, peer, pairing)?;
+            self.host.connect(token, target, pairing)?;
         }
         self.links[slot] = Some(Link {
             id,
@@ -342,7 +343,7 @@ impl<H: Host> Backend<H> {
     /// Gives the host the application's accept list while BLE is enabled, and
     /// an empty one while it is disabled.
     fn apply_reconnect(&mut self) -> Result<(), Error> {
-        let peers: &[Peer] = if self.ble { &self.wanted } else { &[] };
+        let peers: &[ConnectionPeer] = if self.ble { &self.wanted } else { &[] };
         if peers == self.reconnect.as_slice() {
             return Ok(());
         }
@@ -1279,7 +1280,7 @@ impl<H: Host> Bluetooth for Backend<H> {
         self.scanning = ble;
         Ok(())
     }
-    fn reconnect(&mut self, peers: &[Peer]) -> Result<(), Error> {
+    fn reconnect(&mut self, peers: &[ConnectionPeer]) -> Result<(), Error> {
         if peers != self.wanted {
             self.wanted = peers.to_vec();
         }
@@ -1299,7 +1300,7 @@ impl<H: Host> Bluetooth for Backend<H> {
     fn connect(
         &mut self,
         id: LinkId,
-        peer: Peer,
+        peer: ConnectionPeer,
         pairing: bool,
         layout: Option<&Layout>,
     ) -> Result<(), Error> {
@@ -1322,7 +1323,7 @@ impl<H: Host> Bluetooth for Backend<H> {
         }
         self.incoming = None;
         if let Some(id) = id {
-            if let Err(error) = self.open(id, peer, false, Some(attempt), layout) {
+            if let Err(error) = self.open(id, peer.into(), false, Some(attempt), layout) {
                 self.host.incoming(attempt, None)?;
                 return Err(error);
             }

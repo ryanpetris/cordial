@@ -115,7 +115,8 @@ pub fn pending_create(classic_page: bool) {
                 address: [1, 2, 3, 4, 5, 6],
                 random: false,
                 transport: Transport::Ble,
-            },
+            }
+            .into(),
             true,
             None,
         )
@@ -135,7 +136,8 @@ pub fn pending_create(classic_page: bool) {
                     address: CLASSIC,
                     random: false,
                     transport: Transport::Classic,
-                },
+                }
+                .into(),
                 false,
                 None,
             )

@@ -11,7 +11,7 @@ use super::{
     world::{AdapterView, Conn, Storage},
 };
 use crate::{commands, model, ui::text};
-use cordial_protocol::{ErrorCode, ResourceType};
+use cordial_protocol::{ErrorCode, ResourceType, Transport};
 use ratatui::text::Line;
 
 use crate::ui::app::adapter::*;
@@ -357,11 +357,23 @@ impl<F: Fleet> Model<F> {
                 b.fact("", label, look);
             }
         }
-        let enabled = model::enabled_transports(live);
+        let mut enabled = model::enabled_transports(live);
+        let full = model::storage_full(live);
+        if !full {
+            enabled.retain(|&t| {
+                t != Transport::Ble
+                    || live
+                        .transports
+                        .iter()
+                        .find(|s| s.transport == t as i32)
+                        .and_then(|s| model::resource(&s.resources, ResourceType::Connections))
+                        .and_then(|r| r.count.zip(r.limit))
+                        .is_none_or(|(count, limit)| count < limit)
+            });
+        }
         if !enabled.is_empty() {
             b.section("New Pairings");
             for t in enabled {
-                let full = model::storage_full(live);
                 let (value, look) = if full {
                     (words::STORAGE_FULL, warn())
                 } else {

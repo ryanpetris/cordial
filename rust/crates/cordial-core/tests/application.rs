@@ -14,7 +14,7 @@ use cordial_core::{
     application::{Application, Bootloader, Build},
     bluetooth::{Event, InputReport, Layout, LayoutReport, ReportMap, ReportType},
     compact::{Metadata, Preference},
-    devices::{Device as SavedDevice, Live, Peer, Policies, Policy},
+    devices::{Device as SavedDevice, Live, Peer, Policies, Policy, Roles},
     interfaces::Interface,
     link::ServiceId,
     settings::PreferenceStore,
@@ -497,7 +497,7 @@ fn status_reports_identity_transports_and_facts() {
                     cordial_core::wire::resource(
                         p::ResourceType::Devices,
                         Some(0),
-                        Some(cordial_core::devices::BLE_CONNECTIONS as u32)
+                        Some(cordial_core::devices::BLE_DEVICES as u32)
                     ),
                     cordial_core::wire::resource(
                         p::ResourceType::Connections,
@@ -1707,6 +1707,7 @@ fn ble_accept_list_waits_without_reserving_a_slot_or_a_session() {
     let mut other = t.saved(SAVED);
     other.id = 78;
     other.peer.address[0] ^= 1;
+    other.roles = Roles(cordial_core::hid::KEYBOARD | cordial_core::hid::MOUSE);
     let second = other.peer;
     block_on(cordial_core::bonds::commit(
         &mut t.store,
@@ -1722,6 +1723,7 @@ fn ble_accept_list_waits_without_reserving_a_slot_or_a_session() {
         t.now += 400_000;
         t.poll();
         assert_eq!(t.radio.reconnect, [first, second]);
+        assert_eq!(t.radio.reconnect_fast, [false, true]);
         assert!(t.radio.connects.is_empty());
         assert!(t.app.manager.connections.iter().all(Option::is_none));
         assert!(t.radio.scans.is_empty());
@@ -1736,6 +1738,169 @@ fn ble_accept_list_waits_without_reserving_a_slot_or_a_session() {
     assert!(t.radio.reconnect.is_empty(), "pause during HID setup");
     assert_eq!(t.store.records, saved);
     assert_eq!(t.app.serial.queued(), 0);
+}
+
+#[test]
+fn saved_ble_connect_uses_hid_roles_for_the_interval_class() {
+    for (roles, fast) in [
+        (0, false),
+        (cordial_core::hid::KEYBOARD, false),
+        (cordial_core::hid::MOUSE, true),
+        (cordial_core::outputs::GAMEPAD, true),
+    ] {
+        let mut t = Test::new(true);
+        let peer = saved_ble(&mut t);
+        let mut policy = t.saved(SAVED);
+        policy.roles = Roles(roles);
+        block_on(cordial_core::bonds::commit(
+            &mut t.store,
+            &policy,
+            &bond(SAVED.into(), peer),
+        ))
+        .unwrap();
+        t.entry(SAVED).update(&policy);
+        t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
+        assert_eq!(t.radio.connect_fast, [fast]);
+    }
+}
+
+#[test]
+fn ble_pairing_uses_the_candidate_kind_for_a_new_peer() {
+    for (kind, fast) in [
+        (DeviceKind::Unknown, false),
+        (DeviceKind::Keyboard, false),
+        (DeviceKind::Mouse, true),
+        (DeviceKind::KeyboardMouse, true),
+        (DeviceKind::Gamepad, true),
+    ] {
+        let mut t = Test::new(false);
+        let peer = Peer {
+            transport: Transport::Ble,
+            ..peer(2)
+        };
+        t.scan(&[p::Transport::Ble]);
+        t.event(Event::Found {
+            kind,
+            scan: t.radio.scans.last().unwrap().0,
+            peer,
+            address: Some(peer),
+            connectable: true,
+            name: "HID".into(),
+            rssi: None,
+        });
+        let candidate = t
+            .events()
+            .into_iter()
+            .find_map(|event| match event {
+                Ev::ScanFound(candidate) => Some(candidate.id),
+                _ => None,
+            })
+            .unwrap();
+        t.pair(candidate);
+        t.poll();
+        assert_eq!(t.radio.connect_fast, [fast]);
+    }
+}
+
+#[test]
+fn full_ble_capacity_refuses_new_pairing_but_allows_repairing_after_teardown() {
+    use cordial_core::devices::BLE_CONNECTIONS;
+
+    let mut t = Test::new(false);
+    let peers: Vec<_> = (1..=BLE_CONNECTIONS + 1)
+        .map(|n| {
+            let peer = Peer {
+                transport: Transport::Ble,
+                ..peer(n as u8)
+            };
+            let id = 76 + n as u64;
+            let policy = Policy::paired(id, peer, b"Keyboard");
+            block_on(cordial_core::bonds::commit(
+                &mut t.store,
+                &policy,
+                &bond(id, peer),
+            ))
+            .unwrap();
+            peer
+        })
+        .collect();
+    block_on(t.app.manager.fill(&mut t.store, &mut t.radio)).unwrap();
+    let mut links = Vec::new();
+    for (n, &peer) in peers[..BLE_CONNECTIONS].iter().enumerate() {
+        t.event(Event::Incoming {
+            attempt: n as u32 + 1,
+            peer,
+        });
+        let link = t.radio.incoming.last().unwrap().unwrap();
+        links.push(link);
+        t.event(Event::Connected {
+            link,
+            descriptors: descriptor(),
+            max_output: 255,
+            layout: None,
+        });
+    }
+    t.poll();
+    assert!(t.radio.reconnect.is_empty());
+    let waiting = peers[BLE_CONNECTIONS];
+    t.event(Event::Incoming {
+        attempt: 100,
+        peer: waiting,
+    });
+    assert_eq!(t.radio.incoming.last(), Some(&None));
+
+    let candidate = Peer {
+        transport: Transport::Ble,
+        ..peer(200)
+    };
+    let candidate = t.candidate(candidate, candidate);
+    let (connects, forgotten) = (t.radio.connects.len(), t.radio.forgotten.len());
+    let error = t.error(Command::StartPairing(p::StartPairing { candidate }));
+    assert_eq!(error.code, p::ErrorCode::NoCapacity as i32);
+    assert_eq!(error.reason, p::ErrorReason::Connections as i32);
+    assert_eq!(t.radio.connects.len(), connects);
+    assert_eq!(t.radio.forgotten.len(), forgotten);
+    assert!(t.radio.closes.is_empty());
+    assert!(t.saved(77 + BLE_CONNECTIONS as u32).enabled);
+    assert!(t.radio.bonds.contains(&waiting));
+
+    t.event(Event::Disconnected {
+        link: links[0],
+        error: None,
+    });
+    t.ok(Command::StopScan(p::StopScan {}));
+    t.poll();
+    assert!(t.radio.reconnect.contains(&waiting));
+    t.event(Event::Incoming {
+        attempt: 101,
+        peer: waiting,
+    });
+    let link = t.radio.incoming.last().unwrap().unwrap();
+    t.event(Event::Connected {
+        link,
+        descriptors: descriptor(),
+        max_output: 255,
+        layout: None,
+    });
+    t.settle();
+    let candidate = t.candidate(waiting, waiting);
+    let connects = t.radio.connects.len();
+    t.pair(candidate);
+    t.poll();
+    assert_eq!(t.radio.closes, [link]);
+    assert_eq!(t.radio.connects.len(), connects);
+    assert_eq!(
+        t.app.manager.connection_count(Transport::Ble),
+        BLE_CONNECTIONS
+    );
+
+    t.finish_disconnects();
+    assert_eq!(t.radio.connects.len(), connects + 1);
+    assert!(t.radio.connects.last().unwrap().1);
+    assert_eq!(
+        t.app.manager.connection_count(Transport::Ble),
+        BLE_CONNECTIONS
+    );
 }
 
 /// Moves the saved device to `peer`, in memory and in its saved record.

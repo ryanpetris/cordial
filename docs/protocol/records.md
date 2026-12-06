@@ -21,8 +21,8 @@ Each `ResourceCapacity` carries a `ResourceType` and independently optional `cou
 | --- | --- | --- | --- |
 | `Status.resources` | `INTERFACES` | USB interfaces currently exposed | Compiled USB interface maximum |
 | `Status.resources` | `STORAGE` | Best-effort mounted LittleFS bytes in use (includes overhead, excludes firmware/guard/E10) | Total bytes in mounted LittleFS |
-| `TransportSupport.resources` | `DEVICES` | Saved enabled devices for this transport (including while transport is disabled; excludes pairing) | Enabled-device allowance (`= CONNECTIONS.limit`) |
-| `TransportSupport.resources` | `CONNECTIONS` | Occupied normal slots including connecting/closing links (excludes pairing) | Normal connection allowance (`= DEVICES.limit`) |
+| `TransportSupport.resources` | `DEVICES` | Saved enabled devices for this transport, even while the transport is disabled | Enabled-device allowance |
+| `TransportSupport.resources` | `CONNECTIONS` | Occupied connection slots, including connecting, closing, and BLE pairing links | Simultaneous link allowance, excluding the Classic pairing reserve |
 | `OutputModeSupport.resources` | `SLOTS` | Enumerated USB pool size for this role/mode (omitted until known; `0`/`0` for Disabled) | Compiled maximum (<= 4 per gamepad mode) |
 | `ProfileSupport.resources` | `MEMORY` | Loaded profile bytes in RAM (shared by ID) | Board `profile_memory_budget` in bytes |
 | `ProfileSupport.resources` | `OUTPUTS` | Omitted | Maximum outputs per remap / held input |

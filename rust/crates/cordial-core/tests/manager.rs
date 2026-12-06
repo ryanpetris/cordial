@@ -4,7 +4,7 @@ use cordial_core::model::{
     identifiers::{ConnectionState, HostPlatform, Transport},
 };
 use cordial_core::{
-    bluetooth::{Capabilities, InputReport},
+    bluetooth::{Bluetooth, Capabilities, InputReport},
     devices::{AdapterPreference, Peer, Policies, Policy},
     interfaces::{Interface, InterfacePreference},
     link::ServiceId,
@@ -209,7 +209,7 @@ fn replacement_commit_preserves_policy_and_reboot_selects_new_bond() {
     block_on(manager.prepare_pair(peer(1), Some(peer(1)), &mut store, &mut radio)).unwrap();
     assert_eq!(policy(&mut store, 77), original);
     assert!(radio.bonds.is_empty());
-    let link = manager.pair(peer(1), 90_000, &mut radio).unwrap();
+    let link = manager.pair(peer(1).into(), 90_000, &mut radio).unwrap();
     radio.bonds.push(peer(1));
     let (id, slot, _) = block_on(manager.bonded(
         link,
@@ -290,7 +290,7 @@ fn additional_pairs_are_saved_disabled_and_enable_does_not_evict() {
     let mut ids = Vec::new();
     for n in 2..=9 {
         block_on(manager.prepare_pair(peer(n), None, &mut store, &mut radio)).unwrap();
-        let link = manager.pair(peer(n), 90_000, &mut radio).unwrap();
+        let link = manager.pair(peer(n).into(), 90_000, &mut radio).unwrap();
         radio.bonds.push(peer(n));
         let (id, slot, _) = block_on(manager.bonded(
             link,
@@ -350,7 +350,7 @@ fn ambiguous_device_commit_is_resolved_from_storage() {
         let (mut manager, mut store, mut radio) = setup();
         let original = policy(&mut store, 77);
         block_on(manager.prepare_pair(peer(1), Some(peer(1)), &mut store, &mut radio)).unwrap();
-        let link = manager.pair(peer(1), 90_000, &mut radio).unwrap();
+        let link = manager.pair(peer(1).into(), 90_000, &mut radio).unwrap();
         store.fail_save = Some((record_key(2, 77), committed));
         let result = block_on(manager.bonded(
             link,
@@ -435,7 +435,9 @@ fn changed_final_ble_identity_does_not_replace_the_provisional_owner() {
     };
     block_on(manager.prepare_pair(original.peer, Some(original.peer), &mut store, &mut radio))
         .unwrap();
-    let link = manager.pair(original.peer, 90_000, &mut radio).unwrap();
+    let link = manager
+        .pair(original.peer.into(), 90_000, &mut radio)
+        .unwrap();
     let (id, slot, _) = block_on(manager.bonded(
         link,
         final_peer,
@@ -553,7 +555,7 @@ fn deleting_highest_device_does_not_reuse_its_id() {
     let (mut manager, mut store, mut radio) = setup();
     block_on(manager.prepare_pair(peer(2), None, &mut store, &mut radio)).unwrap();
     let first = last_device(&store);
-    let link = manager.pair(peer(2), 90_000, &mut radio).unwrap();
+    let link = manager.pair(peer(2).into(), 90_000, &mut radio).unwrap();
     let (id, _, _) = block_on(manager.bonded(
         link,
         peer(2),
@@ -594,7 +596,7 @@ fn late_identity_cannot_take_over_an_existing_live_link() {
         ..peer(2)
     };
     block_on(manager.prepare_pair(candidate, None, &mut store, &mut radio)).unwrap();
-    let new = manager.pair(candidate, 90_000, &mut radio).unwrap();
+    let new = manager.pair(candidate.into(), 90_000, &mut radio).unwrap();
     // Use BLE: Classic identities cannot change after pairing.
     assert_eq!(
         block_on(manager.bonded(
@@ -1029,7 +1031,7 @@ fn renewed_pairing_preserves_output_preferences_without_counting_twice() {
     })
     .unwrap();
     block_on(manager.prepare_pair(peer(1), Some(peer(1)), &mut store, &mut radio)).unwrap();
-    let link = manager.pair(peer(1), 90_000, &mut radio).unwrap();
+    let link = manager.pair(peer(1).into(), 90_000, &mut radio).unwrap();
     block_on(manager.bonded(
         link,
         peer(1),
@@ -1605,13 +1607,13 @@ fn losing_a_connected_gamepad_record_releases_its_slot_and_pending_notifications
 }
 
 #[test]
-fn transport_allowances_are_independent_and_pairing_has_one_reserved_slot() {
-    use cordial_core::devices::{ACTIVE_CONNECTIONS, connection_limit};
+fn transport_allowances_are_independent_and_only_classic_has_a_pairing_reserve() {
+    use cordial_core::devices::ACTIVE_CONNECTIONS;
     for pairing_transport in [Transport::Classic, Transport::Ble] {
         let (mut manager, mut store, mut radio) = setup();
         block_on(Policies { store: &mut store }.remove(77)).unwrap();
         for transport in [Transport::Classic, Transport::Ble] {
-            for n in 1..=connection_limit(transport) + 1 {
+            for n in 1..=radio.bond_capacity(transport) {
                 let id = n as u64 + if transport == Transport::Ble { 100 } else { 0 };
                 add(
                     &mut store,
@@ -1627,7 +1629,6 @@ fn transport_allowances_are_independent_and_pairing_has_one_reserved_slot() {
         block_on(manager.load(&mut store, &mut radio)).unwrap();
         manager.radio_ready = true;
         for transport in [Transport::Classic, Transport::Ble] {
-            assert_eq!(manager.max_enabled(transport), connection_limit(transport));
             let ids: Vec<_> = manager
                 .devices
                 .iter()
@@ -1635,8 +1636,8 @@ fn transport_allowances_are_independent_and_pairing_has_one_reserved_slot() {
                 .filter(|d| d.peer.transport == transport)
                 .map(|d| d.id)
                 .collect();
-            assert_eq!(ids.len(), connection_limit(transport));
-            for id in ids {
+            assert_eq!(ids.len(), manager.max_enabled(transport));
+            for id in ids.into_iter().take(manager.connection_limit(transport)) {
                 let slot = manager.find(id).unwrap();
                 if transport == Transport::Ble {
                     assert!(manager.ble_admission());
@@ -1655,7 +1656,7 @@ fn transport_allowances_are_independent_and_pairing_has_one_reserved_slot() {
             }
             assert_eq!(
                 manager.connection_count(transport),
-                connection_limit(transport)
+                manager.connection_limit(transport)
             );
             assert!(!manager.connection_room(transport));
         }
@@ -1668,22 +1669,39 @@ fn transport_allowances_are_independent_and_pairing_has_one_reserved_slot() {
             transport: pairing_transport,
             ..peer(200)
         };
+        let freed = if pairing_transport == Transport::Ble {
+            assert_eq!(
+                manager.pair(pairing_peer.into(), 90_000, &mut radio),
+                Err(Error::Capacity)
+            );
+            let slot = manager
+                .find(100 + manager.connection_limit(Transport::Ble) as u64)
+                .unwrap();
+            let link = manager.link_for(slot).unwrap();
+            manager.disconnected(link, None, 1).unwrap();
+            Some(slot)
+        } else {
+            None
+        };
         block_on(manager.prepare_pair(pairing_peer, None, &mut store, &mut radio)).unwrap();
-        let pairing = manager.pair(pairing_peer, 90_000, &mut radio).unwrap();
+        let pairing = manager
+            .pair(pairing_peer.into(), 90_000, &mut radio)
+            .unwrap();
         assert_eq!(
             manager.connections.iter().flatten().count(),
-            ACTIVE_CONNECTIONS
+            ACTIVE_CONNECTIONS - usize::from(freed.is_some())
         );
         assert_eq!(
             manager.connection_count(pairing_transport),
-            connection_limit(pairing_transport)
+            manager.connection_limit(pairing_transport)
         );
         assert_eq!(
             manager.pair(
                 Peer {
                     transport: Transport::Ble,
                     ..peer(201)
-                },
+                }
+                .into(),
                 90_000,
                 &mut radio
             ),
@@ -1703,13 +1721,20 @@ fn transport_allowances_are_independent_and_pairing_has_one_reserved_slot() {
         assert!(manager.connection(pairing).unwrap().pairing);
         manager.close(pairing, None, &mut radio);
         assert_eq!(
-            manager.pair(pairing_peer, 90_000, &mut radio),
+            manager.pair(pairing_peer.into(), 90_000, &mut radio),
             Err(Error::Busy)
         );
         manager.disconnected(pairing, None, 1).unwrap();
+        if let Some(slot) = freed {
+            let link = manager
+                .connect(slot, false, 30_000, None, &mut radio)
+                .unwrap()
+                .unwrap();
+            manager.connected(link, descriptor(), 255, 1).unwrap();
+        }
 
         // Retiring a saved device frees an enabled entry, but its closing link still
-        // consumes a normal slot. Neither explicit nor incoming reconnection may use the reserve.
+        // consumes a slot. Neither explicit nor incoming reconnection can use it.
         for transport in [Transport::Classic, Transport::Ble] {
             let base = if transport == Transport::Ble { 100 } else { 0 };
             let slot = manager.find(base + 1).unwrap();
@@ -1718,10 +1743,10 @@ fn transport_allowances_are_independent_and_pairing_has_one_reserved_slot() {
             assert!(manager.connection(old).unwrap().closing);
             assert_eq!(
                 manager.connection_count(transport),
-                connection_limit(transport)
+                manager.connection_limit(transport)
             );
             block_on(manager.fill(&mut store, &mut radio)).unwrap();
-            let waiting = base + connection_limit(transport) as u64 + 1;
+            let waiting = base + manager.connection_limit(transport) as u64 + 1;
             let slot = manager.find(waiting).unwrap();
             let p = manager.devices[slot].as_ref().unwrap().peer;
             assert_eq!(
@@ -1737,7 +1762,7 @@ fn transport_allowances_are_independent_and_pairing_has_one_reserved_slot() {
             );
             assert_eq!(
                 manager.connection_count(transport),
-                connection_limit(transport) - 1
+                manager.connection_limit(transport) - 1
             );
             radio.reject_connect = None;
             let new = manager
@@ -1761,13 +1786,12 @@ fn unsupported_classic_has_no_enabled_or_connection_allowance() {
     assert!(!manager.connection_room(Transport::Classic));
     assert_eq!(
         manager.max_enabled(Transport::Ble),
-        cordial_core::devices::BLE_CONNECTIONS
+        cordial_core::devices::BLE_DEVICES
     );
 }
 
 #[test]
-fn saved_disabled_pair_keeps_reserve_until_disconnect_and_normal_admission_still_fits() {
-    use cordial_core::devices::connection_limit;
+fn saved_disabled_pair_holds_its_slot_until_disconnect() {
     for transport in [Transport::Classic, Transport::Ble] {
         for incoming in [false, true] {
             // BLE incoming is intentionally suspended during teardown.
@@ -1776,8 +1800,7 @@ fn saved_disabled_pair_keeps_reserve_until_disconnect_and_normal_admission_still
             }
             let (mut manager, mut store, mut radio) = setup();
             block_on(Policies { store: &mut store }.remove(77)).unwrap();
-            let limit = connection_limit(transport);
-            for n in 1..=limit {
+            for n in 1..radio.bond_capacity(transport) {
                 add(
                     &mut store,
                     n as u64,
@@ -1790,6 +1813,7 @@ fn saved_disabled_pair_keeps_reserve_until_disconnect_and_normal_admission_still
             }
             block_on(manager.load(&mut store, &mut radio)).unwrap();
             manager.radio_ready = true;
+            let limit = manager.connection_limit(transport);
             radio.native_links = Some(Vec::new());
             for n in 1..limit {
                 let slot = manager.find(n as u64).unwrap();
@@ -1804,7 +1828,7 @@ fn saved_disabled_pair_keeps_reserve_until_disconnect_and_normal_admission_still
                 ..peer(200)
             };
             block_on(manager.prepare_pair(candidate, None, &mut store, &mut radio)).unwrap();
-            let pairing = manager.pair(candidate, 90_000, &mut radio).unwrap();
+            let pairing = manager.pair(candidate.into(), 90_000, &mut radio).unwrap();
             let (saved, slot, _) = block_on(
                 manager.bonded(pairing, candidate, None, b"Extra", &mut store, &mut radio),
             )
@@ -1816,10 +1840,24 @@ fn saved_disabled_pair_keeps_reserve_until_disconnect_and_normal_admission_still
             manager.close(pairing, None, &mut radio);
             assert!(manager.connection(pairing).unwrap().closing);
             assert!(manager.connection(pairing).unwrap().pairing);
-            assert!(radio.native_room(transport));
-            assert!(manager.connection_room(transport));
             let slot = manager.find(limit as u64).unwrap();
             let waiting = manager.devices[slot].as_ref().unwrap().peer;
+            if transport == Transport::Ble {
+                assert!(!radio.native_room(transport));
+                assert!(!manager.connection_room(transport));
+                assert_eq!(
+                    manager.connect(slot, true, 30_000, None, &mut radio),
+                    Err(Error::Capacity)
+                );
+                radio
+                    .native_links
+                    .as_mut()
+                    .unwrap()
+                    .retain(|(id, _, _)| *id != pairing);
+                manager.disconnected(pairing, None, 1);
+            }
+            assert!(radio.native_room(transport));
+            assert!(manager.connection_room(transport));
             if incoming {
                 radio.incoming_peer = Some(waiting);
                 assert_eq!(
@@ -1852,12 +1890,14 @@ fn saved_disabled_pair_keeps_reserve_until_disconnect_and_normal_admission_still
             );
             assert_eq!(manager.incoming(2, extra, 1, None, &mut radio), Ok(None));
             assert!(!radio.native_room(transport));
-            radio
-                .native_links
-                .as_mut()
-                .unwrap()
-                .retain(|(id, _, _)| *id != pairing);
-            manager.disconnected(pairing, None, 2);
+            if transport == Transport::Classic {
+                radio
+                    .native_links
+                    .as_mut()
+                    .unwrap()
+                    .retain(|(id, _, _)| *id != pairing);
+                manager.disconnected(pairing, None, 2);
+            }
             assert!(!radio.native_room(transport));
             radio
                 .native_links
@@ -1880,12 +1920,37 @@ fn resident_promotion_follows_commit_and_failed_commit_keeps_reserve() {
         for commit in [false, true] {
             let (mut manager, mut store, mut radio) = setup();
             radio.native_links = Some(Vec::new());
+            let established = if transport == Transport::Ble {
+                manager.connection_limit(transport) - 1
+            } else {
+                0
+            };
+            for n in 1..=established {
+                add(
+                    &mut store,
+                    100 + n as u64,
+                    Peer {
+                        transport,
+                        ..peer(n as u8)
+                    },
+                    |_| {},
+                );
+            }
+            block_on(manager.fill(&mut store, &mut radio)).unwrap();
+            for n in 1..=established {
+                let slot = manager.find(100 + n as u64).unwrap();
+                let link = manager
+                    .connect(slot, true, 30_000, None, &mut radio)
+                    .unwrap()
+                    .unwrap();
+                manager.connected(link, descriptor(), 255, 0).unwrap();
+            }
             let candidate = Peer {
                 transport,
                 ..peer(200)
             };
             block_on(manager.prepare_pair(candidate, None, &mut store, &mut radio)).unwrap();
-            let pairing = manager.pair(candidate, 90_000, &mut radio).unwrap();
+            let pairing = manager.pair(candidate.into(), 90_000, &mut radio).unwrap();
             if !commit {
                 store.fail_save = Some((record_key(2, last_device(&store)), false));
             }
@@ -1908,18 +1973,28 @@ fn resident_promotion_follows_commit_and_failed_commit_keeps_reserve() {
                 assert!(radio.promoted.is_empty());
             }
             assert_eq!(radio.adopted, [pairing]);
-            assert_eq!(radio.native_links.as_ref().unwrap()[0].2, !commit);
+            assert_eq!(
+                radio.native_links.as_ref().unwrap().last().unwrap().2,
+                !commit
+            );
             assert_eq!(manager.connection(pairing).unwrap().pairing, !commit);
             manager.close(pairing, None, &mut radio);
-            assert_eq!(manager.connection_count(transport), usize::from(commit));
-            assert_eq!(radio.native_links.as_ref().unwrap()[0].2, !commit);
+            assert_eq!(
+                manager.connection_count(transport),
+                established + usize::from(transport == Transport::Ble || commit)
+            );
+            assert_eq!(
+                radio.native_links.as_ref().unwrap().last().unwrap().2,
+                !commit
+            );
             radio
                 .native_links
                 .as_mut()
                 .unwrap()
                 .retain(|(id, _, _)| *id != pairing);
             manager.disconnected(pairing, None, 1);
-            assert!(radio.native_links.as_ref().unwrap().is_empty());
+            assert_eq!(radio.native_links.as_ref().unwrap().len(), established);
+            assert_eq!(manager.connection_count(transport), established);
         }
     }
 }

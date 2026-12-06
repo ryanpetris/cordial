@@ -1,6 +1,7 @@
 //! Native GAP/GATT callbacks copy into a bounded queue. Only the application
 //! owner runs the common BLE HID profile; native tasks retain their own bonds.
 use cordial_ble_hid::native::{Data, Event, Host};
+use cordial_core::bluetooth::ConnectionPeer;
 use cordial_core::devices::{Peer, display_name};
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use embassy_sync::{
@@ -27,7 +28,7 @@ pub async fn changed() {
 // Identities only, not a mirror of opaque keys. Updated by native store owners
 // before Ready, after bonding, and after explicit removal.
 type BondIdentities = (
-    [ffi::cordial_ble_peer; cordial_core::devices::BLE_CONNECTIONS + 1],
+    [ffi::cordial_ble_peer; cordial_core::devices::BLE_DEVICES + 1],
     usize,
 );
 static BONDS: Mutex<Raw, RefCell<Option<BondIdentities>>> = Mutex::new(RefCell::new(None));
@@ -174,14 +175,14 @@ fn copy_event(e: &ffi::cordial_ble_event) -> Result<(), Error> {
         ffi::cordial_ble_kind_CORDIAL_BLE_BONDS => {
             let size = std::mem::size_of::<ffi::cordial_ble_peer>();
             if bytes.len() % size != 0
-                || bytes.len() / size > cordial_core::devices::BLE_CONNECTIONS + 1
+                || bytes.len() / size > cordial_core::devices::BLE_DEVICES + 1
             {
                 return Err(Error::StorageFailed);
             }
             let mut peers = [ffi::cordial_ble_peer {
                 address: [0; 6],
                 random: 0,
-            }; cordial_core::devices::BLE_CONNECTIONS + 1];
+            }; cordial_core::devices::BLE_DEVICES + 1];
             for (out, data) in peers.iter_mut().zip(bytes.chunks_exact(size)) {
                 *out = unsafe { std::ptr::read_unaligned(data.as_ptr().cast()) };
             }
@@ -286,19 +287,22 @@ impl Host for Native {
         c.enabled = u8::from(enabled);
         Self::submit(&c)
     }
-    fn reconnect(&mut self, peers: &[Peer]) -> Result<(), Error> {
+    fn reconnect(&mut self, peers: &[ConnectionPeer]) -> Result<(), Error> {
         if peers.len() > self.bond_capacity().saturating_sub(1) {
             return Err(Error::Capacity);
         }
         let mut c = Self::command(ffi::cordial_ble_command_kind_CORDIAL_BLE_RECONNECT, 0, 0);
-        for (i, peer) in peers.iter().enumerate() {
+        let data = c.data.get_mut(..peers.len() * 8).ok_or(Error::Capacity)?;
+        for (entry, target) in data.chunks_exact_mut(8).zip(peers) {
+            let peer = target.peer;
             if peer.transport != Transport::Ble {
                 return Err(Error::UnsupportedTransport);
             }
-            c.data[i * 7..i * 7 + 6].copy_from_slice(&peer.address);
-            c.data[i * 7 + 6] = u8::from(peer.random);
+            entry[..6].copy_from_slice(&peer.address);
+            entry[6] = u8::from(peer.random);
+            entry[7] = u8::from(target.fast);
         }
-        c.length = (peers.len() * 7) as u16;
+        c.length = data.len() as u16;
         Self::submit(&c).map_err(|e| if e == Error::Capacity { Error::Busy } else { e })
     }
     fn incoming(&mut self, attempt: u32, token: Option<u32>) -> Result<(), Error> {
@@ -310,9 +314,10 @@ impl Host for Native {
         c.number = attempt;
         Self::submit(&c)
     }
-    fn connect(&mut self, token: u32, peer: Peer, pairing: bool) -> Result<(), Error> {
+    fn connect(&mut self, token: u32, target: ConnectionPeer, pairing: bool) -> Result<(), Error> {
         let mut c = Self::command(ffi::cordial_ble_command_kind_CORDIAL_BLE_CONNECT, token, 0);
-        c.peer = native(peer);
+        c.peer = native(target.peer);
+        c.fast = u8::from(target.fast);
         c.pairing = u8::from(pairing);
         Self::submit(&c)
     }

@@ -80,7 +80,7 @@ fn storage_fault_disconnects_active_native_links_and_stays_unavailable() {
         transport: Transport::Classic,
     };
     common::enable_classic(&mut radio, io);
-    radio.connect(link, peer, true, None).unwrap();
+    radio.connect(link, peer.into(), true, None).unwrap();
     radio.poll();
     let create = take(io).unwrap();
     assert_eq!(&create.data()[..2], &[5, 4]);

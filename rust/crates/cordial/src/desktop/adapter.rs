@@ -504,7 +504,7 @@ pub fn transport_facts(view: &Report, t: Transport) -> Vec<Item> {
             "Connections",
             model::resource(resources, ResourceType::Connections),
         ));
-        // Pairing is limited by the adapter's storage, not by the transport.
+        // The Connections meter covers the link limit. Full storage has no meter of its own.
         if model::storage_full(view) {
             items.push(Item::fact("New Pairings", words::STORAGE_FULL).look(Look::Warning));
         }

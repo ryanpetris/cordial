@@ -5,8 +5,8 @@ use cordial_ble_hid::{
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
     bluetooth::{
-        Bluetooth, ConnectionSecurity, DatabaseHash, Descriptor, Event, Layout, LayoutReport,
-        ReportMap, ReportType,
+        Bluetooth, ConnectionPeer, ConnectionSecurity, DatabaseHash, Descriptor, Event, Layout,
+        LayoutReport, ReportMap, ReportType,
     },
     devices::Peer,
     link::{LinkId, ServiceId, WriteId},
@@ -44,7 +44,9 @@ struct State {
     responses: Vec<bool>,
     output_properties: Option<u8>,
     connects: usize,
+    connect_fast: bool,
     reconnect: Vec<Vec<Peer>>,
+    reconnect_fast: Vec<bool>,
     incoming: Vec<(u32, Option<u32>)>,
     reject_services: bool,
     information: bool,
@@ -119,11 +121,13 @@ impl Host for Mock {
         self.0.borrow_mut().log.push(("scan", u16::from(enabled)));
         Ok(())
     }
-    fn reconnect(&mut self, peers: &[Peer]) -> Result<(), Error> {
+    fn reconnect(&mut self, peers: &[ConnectionPeer]) -> Result<(), Error> {
         if self.queue_full() {
             return Err(Error::Busy);
         }
-        self.0.borrow_mut().reconnect.push(peers.to_vec());
+        let mut state = self.0.borrow_mut();
+        state.reconnect.push(peers.iter().map(|p| p.peer).collect());
+        state.reconnect_fast = peers.iter().map(|p| p.fast).collect();
         Ok(())
     }
     fn incoming(&mut self, attempt: u32, token: Option<u32>) -> Result<(), Error> {
@@ -132,14 +136,16 @@ impl Host for Mock {
         }
         self.0.borrow_mut().incoming.push((attempt, token));
         if let Some(token) = token {
-            self.connect(token, PEER, false)?;
+            self.connect(token, PEER.into(), false)?;
         }
         Ok(())
     }
-    fn connect(&mut self, token: u32, peer: Peer, pairing: bool) -> Result<(), Error> {
+    fn connect(&mut self, token: u32, target: ConnectionPeer, pairing: bool) -> Result<(), Error> {
+        let peer = target.peer;
         let mut s = self.0.borrow_mut();
         s.token = token;
         s.connects += 1;
+        s.connect_fast = target.fast;
         if pairing {
             s.bonds.push(peer);
         }
@@ -442,7 +448,7 @@ fn settle_information(backend: &mut Backend<Mock>) {
 #[test]
 fn pairing_waits_for_saved_policy_then_discovers_service_scoped_reports() {
     let (mut b, state) = setup(false);
-    b.connect(LINK, PEER, true, None).unwrap();
+    b.connect(LINK, PEER.into(), true, None).unwrap();
     block_on(b.poll());
     assert!(matches!(
         b.next_profile_event(),
@@ -500,7 +506,7 @@ fn pairing_waits_for_saved_policy_then_discovers_service_scoped_reports() {
 #[test]
 fn cancellation_removes_only_an_unadopted_new_bond() {
     let (mut b, state) = setup(false);
-    b.connect(LINK, PEER, true, None).unwrap();
+    b.connect(LINK, PEER.into(), true, None).unwrap();
     block_on(b.poll());
     assert!(matches!(
         b.next_profile_event(),
@@ -516,7 +522,7 @@ fn cancellation_removes_only_an_unadopted_new_bond() {
     assert_eq!(state.borrow().forgotten, [PEER]);
     let (mut b, state) = setup(true);
     assert_eq!(state.borrow().connects, 0);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     connected(&mut b);
     b.disconnect(LINK);
     block_on(b.poll());
@@ -526,7 +532,7 @@ fn cancellation_removes_only_an_unadopted_new_bond() {
 #[test]
 fn host_restart_retires_links_and_allows_reconnect_after_resync() {
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     connected(&mut b);
     let token = state.borrow().token;
     state.borrow_mut().events.extend([
@@ -545,18 +551,18 @@ fn host_restart_retires_links_and_allows_reconnect_after_resync() {
         b.next_profile_event(),
         Some(Event::Restarting(Error::ConnectionFailed))
     ));
-    assert!(b.connect(LINK, PEER, false, None).is_err());
+    assert!(b.connect(LINK, PEER.into(), false, None).is_err());
     state.borrow_mut().events.push_back(Raw::Ready);
     block_on(b.poll());
     assert!(matches!(b.next_profile_event(), Some(Event::Ready)));
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     connected(&mut b);
     assert!(state.borrow().forgotten.is_empty());
 }
 #[test]
 fn host_restart_cancels_a_connect_still_in_the_native_queue() {
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     // The host reset happens before the queued connect executes. Its resync
     // can precede the old command's Connected/Security callbacks.
     state.borrow_mut().events.push_front(Raw::Ready);
@@ -572,7 +578,7 @@ fn host_restart_cancels_a_connect_still_in_the_native_queue() {
         Some(Event::Disconnected { link: LINK, .. })
     ));
     assert!(b.next_profile_event().is_none());
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     connected(&mut b);
 }
 #[test]
@@ -580,7 +586,7 @@ fn descriptor_limit_applies_to_the_whole_fragmented_map() {
     for size in [512, 600, 2048, 2049] {
         let (mut b, state) = setup(true);
         state.borrow_mut().map_size = size;
-        b.connect(LINK, PEER, false, None).unwrap();
+        b.connect(LINK, PEER.into(), false, None).unwrap();
         block_on(b.poll());
         assert!(matches!(
             b.next_profile_event(),
@@ -603,7 +609,7 @@ fn descriptor_limit_applies_to_the_whole_fragmented_map() {
                 })
             ));
             state.borrow_mut().map_size = 0;
-            b.connect(LINK, PEER, false, None).unwrap();
+            b.connect(LINK, PEER.into(), false, None).unwrap();
             connected(&mut b);
         }
         assert!(b.next_profile_event().is_none());
@@ -622,7 +628,7 @@ fn cancelled_pairing_reconciles_identity_before_admission_and_preserves_existing
             address: [3; 6],
             ..PEER
         };
-        b.connect(LINK, candidate, true, None).unwrap();
+        b.connect(LINK, candidate.into(), true, None).unwrap();
         {
             let mut s = state.borrow_mut();
             s.bonds = vec![PEER, identity];
@@ -647,7 +653,8 @@ fn cancelled_pairing_reconciles_identity_before_admission_and_preserves_existing
                 Peer {
                     address: [4; 6],
                     ..PEER
-                },
+                }
+                .into(),
                 true,
                 None
             ),
@@ -665,7 +672,7 @@ fn cancelled_pairing_reconciles_identity_before_admission_and_preserves_existing
 #[test]
 fn failed_adoption_setup_keeps_new_bond_cleanup_active() {
     let (mut b, state) = setup(false);
-    b.connect(LINK, PEER, true, None).unwrap();
+    b.connect(LINK, PEER.into(), true, None).unwrap();
     block_on(b.poll());
     assert!(matches!(
         b.next_profile_event(),
@@ -686,7 +693,7 @@ fn failed_adoption_setup_keeps_new_bond_cleanup_active() {
 #[test]
 fn reused_slot_rejects_old_input_and_operation_results() {
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     connected(&mut b);
     let old = state.borrow().token;
     b.disconnect(LINK);
@@ -696,7 +703,7 @@ fn reused_slot_rejects_old_input_and_operation_results() {
         generation: 2,
         ..LINK
     };
-    b.connect(new, PEER, false, None).unwrap();
+    b.connect(new, PEER.into(), false, None).unwrap();
     block_on(b.poll());
     assert!(matches!(
         b.next_profile_event(),
@@ -724,7 +731,7 @@ fn reused_slot_rejects_old_input_and_operation_results() {
 #[test]
 fn live_security_updates_preserve_unknown_properties_without_repairing() {
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     connected(&mut b);
     let security = ConnectionSecurity {
         authenticated: Some(true),
@@ -761,7 +768,7 @@ fn pairing_security_waits_for_room_for_both_events() {
             rssi: -40,
         });
     }
-    b.connect(LINK, PEER, true, None).unwrap();
+    b.connect(LINK, PEER.into(), true, None).unwrap();
     block_on(b.poll());
     // Seven discovery events leave only one slot; defer the two-event pairing.
     assert_eq!(state.borrow().events.len(), 2);
@@ -782,9 +789,16 @@ fn pairing_security_waits_for_room_for_both_events() {
 #[test]
 fn accept_list_admission_uses_current_bond_and_never_queues_duplicate_updates() {
     let (mut backend, state) = setup(true);
-    backend.reconnect(&[PEER]).unwrap();
-    backend.reconnect(&[PEER]).unwrap();
+    backend.reconnect(&[PEER.into()]).unwrap();
+    backend.reconnect(&[PEER.into()]).unwrap();
     assert_eq!(state.borrow().reconnect.len(), 1);
+    let fast = ConnectionPeer {
+        peer: PEER,
+        fast: true,
+    };
+    backend.reconnect(&[fast]).unwrap();
+    assert_eq!(state.borrow().reconnect.len(), 2);
+    assert_eq!(state.borrow().reconnect_fast, [true]);
     state.borrow_mut().events.push_back(Raw::Incoming {
         attempt: 42,
         peer: PEER,
@@ -820,6 +834,23 @@ fn accept_list_admission_uses_current_bond_and_never_queues_duplicate_updates() 
 }
 
 #[test]
+fn direct_connect_passes_the_interval_class_to_the_host() {
+    let (mut backend, state) = setup(true);
+    backend
+        .connect(
+            LINK,
+            ConnectionPeer {
+                peer: PEER,
+                fast: true,
+            },
+            false,
+            None,
+        )
+        .unwrap();
+    assert!(state.borrow().connect_fast);
+}
+
+#[test]
 fn output_prefers_advertised_write_commands_and_falls_back_to_requests() {
     for (properties, length, response) in [
         (0x0c, 1, Some(false)),
@@ -830,7 +861,7 @@ fn output_prefers_advertised_write_commands_and_falls_back_to_requests() {
     ] {
         let (mut b, state) = setup(false);
         state.borrow_mut().output_properties = Some(properties);
-        b.connect(LINK, PEER, true, None).unwrap();
+        b.connect(LINK, PEER.into(), true, None).unwrap();
         block_on(b.poll());
         while b.next_profile_event().is_some() {}
         b.adopt(LINK).unwrap();
@@ -870,7 +901,7 @@ fn optional_information_discovers_subscribes_and_preserves_hid_on_failure() {
         let (mut b, state) = setup(true);
         state.borrow_mut().information = true;
         state.borrow_mut().fail_info_reads = fail;
-        b.connect(LINK, PEER, false, None).unwrap();
+        b.connect(LINK, PEER.into(), false, None).unwrap();
         block_on(b.poll());
         assert!(matches!(
             b.next_profile_event(),
@@ -966,7 +997,7 @@ impl ProfileEvents for Backend<Mock> {
 #[test]
 fn successful_discovery_without_bas_reports_zero_instances() {
     let (mut b, _) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     let mut zero = false;
     for _ in 0..20 {
         block_on(b.poll());
@@ -1060,7 +1091,7 @@ fn admitted_from_saved(b: &mut Backend<Mock>) {
 #[test]
 fn discovery_reports_the_complete_layout() {
     let (mut b, _) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     block_on(b.poll());
     assert!(matches!(
         b.next_profile_event(),
@@ -1082,7 +1113,8 @@ fn discovery_reports_the_complete_layout() {
 fn saved_layout_admits_at_security_and_rewrites_cccds_before_writes() {
     let (mut b, state) = setup(true);
     state.borrow_mut().hold = true;
-    b.connect(LINK, PEER, false, Some(&layout())).unwrap();
+    b.connect(LINK, PEER.into(), false, Some(&layout()))
+        .unwrap();
     // Input that arrives after encryption but before the host reports
     // security is delivered once the link is admitted.
     let token = state.borrow().token;
@@ -1139,7 +1171,8 @@ fn saved_layout_admits_at_security_and_rewrites_cccds_before_writes() {
 #[test]
 fn verification_switches_to_a_changed_layout_before_later_input() {
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, Some(&changed())).unwrap();
+    b.connect(LINK, PEER.into(), false, Some(&changed()))
+        .unwrap();
     admitted_from_saved(&mut b);
     let mut events = Vec::new();
     for n in 0..150u8 {
@@ -1196,7 +1229,8 @@ fn failed_verification_keeps_the_saved_layout() {
             1 => state.borrow_mut().services_error = Some(Error::Timeout),
             _ => state.borrow_mut().read_error = Some(12),
         }
-        b.connect(LINK, PEER, false, Some(&changed())).unwrap();
+        b.connect(LINK, PEER.into(), false, Some(&changed()))
+            .unwrap();
         admitted_from_saved(&mut b);
         for event in drain(&mut b) {
             assert!(matches!(event, Event::Information { .. }));
@@ -1213,7 +1247,8 @@ fn failed_verification_keeps_the_saved_layout() {
 fn cccd_failure_starts_verification_at_once() {
     let (mut b, state) = setup(true);
     state.borrow_mut().fail_subscribes = 1;
-    b.connect(LINK, PEER, false, Some(&layout())).unwrap();
+    b.connect(LINK, PEER.into(), false, Some(&layout()))
+        .unwrap();
     admitted_from_saved(&mut b);
     // The remaining CCCDs are still written before verification starts.
     assert_eq!(
@@ -1255,7 +1290,7 @@ fn unusable_saved_layouts_are_discovered_again() {
         uncompilable,
     ] {
         let (mut b, state) = setup(true);
-        b.connect(LINK, PEER, false, Some(&saved)).unwrap();
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
         block_on(b.poll());
         assert!(matches!(
             b.next_profile_event(),
@@ -1278,7 +1313,7 @@ fn unusable_saved_layouts_are_discovered_again() {
 #[test]
 fn early_notifications_wait_for_readiness_and_drop_the_oldest() {
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     for n in 0..9 {
         notify(&state, 15, &[n]);
     }
@@ -1305,7 +1340,7 @@ fn early_notifications_wait_for_readiness_and_drop_the_oldest() {
 #[test]
 fn incoming_connection_uses_the_saved_layout() {
     let (mut b, state) = setup(true);
-    b.reconnect(&[PEER]).unwrap();
+    b.reconnect(&[PEER.into()]).unwrap();
     state.borrow_mut().events.push_back(Raw::Incoming {
         attempt: 42,
         peer: PEER,
@@ -1324,7 +1359,8 @@ fn incoming_connection_uses_the_saved_layout() {
 fn verification_closes_a_link_whose_layout_is_unusable() {
     for malformed in [false, true] {
         let (mut b, state) = setup(true);
-        b.connect(LINK, PEER, false, Some(&changed())).unwrap();
+        b.connect(LINK, PEER.into(), false, Some(&changed()))
+            .unwrap();
         admitted_from_saved(&mut b);
         if malformed {
             state.borrow_mut().malformed = true;
@@ -1349,7 +1385,8 @@ fn verification_closes_a_link_whose_layout_is_unusable() {
 #[test]
 fn hid_writes_run_between_verification_steps() {
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, Some(&layout())).unwrap();
+    b.connect(LINK, PEER.into(), false, Some(&layout()))
+        .unwrap();
     admitted_from_saved(&mut b);
     let id = WriteId {
         link: LINK,
@@ -1398,7 +1435,7 @@ fn discovery_reads_the_database_hash() {
         let (mut b, state) = setup(true);
         state.borrow_mut().hash = hash;
         state.borrow_mut().short_hash = short;
-        b.connect(LINK, PEER, false, None).unwrap();
+        b.connect(LINK, PEER.into(), false, None).unwrap();
         block_on(b.poll());
         assert!(matches!(
             b.next_profile_event(),
@@ -1425,7 +1462,8 @@ fn discovery_reads_the_database_hash() {
 fn matching_hash_admits_the_saved_layout() {
     let (mut b, state) = setup(true);
     state.borrow_mut().hash = Some(HASH);
-    b.connect(LINK, PEER, false, Some(&hashed(HASH))).unwrap();
+    b.connect(LINK, PEER.into(), false, Some(&hashed(HASH)))
+        .unwrap();
     admitted_from_saved(&mut b);
     assert_eq!(
         state.borrow().log[..2],
@@ -1454,7 +1492,8 @@ fn changed_or_unreadable_hash_discovers_before_admission() {
         state.borrow_mut().hash = device;
         state.borrow_mut().hash_error = error;
         state.borrow_mut().short_hash = short;
-        b.connect(LINK, PEER, false, Some(&hashed(HASH))).unwrap();
+        b.connect(LINK, PEER.into(), false, Some(&hashed(HASH)))
+            .unwrap();
         block_on(b.poll());
         assert!(matches!(
             b.next_profile_event(),
@@ -1494,7 +1533,8 @@ fn verification_reports_a_changed_hash() {
     let (mut b, state) = setup(true);
     state.borrow_mut().hash = Some(HASH);
     // Without a saved hash the layout is admitted without a check.
-    b.connect(LINK, PEER, false, Some(&layout())).unwrap();
+    b.connect(LINK, PEER.into(), false, Some(&layout()))
+        .unwrap();
     admitted_from_saved(&mut b);
     assert_eq!(state.borrow().log[0], ("subscribe", 17));
     let events: Vec<_> = drain(&mut b)
@@ -1515,7 +1555,8 @@ fn hash_read_failures_that_reveal_nothing_never_drop_the_hash() {
         state.borrow_mut().hash = Some(HASH);
         state.borrow_mut().hash_error = (!rejected).then_some(error);
         state.borrow_mut().reject_hash = rejected;
-        b.connect(LINK, PEER, false, Some(&hashed(HASH))).unwrap();
+        b.connect(LINK, PEER.into(), false, Some(&hashed(HASH)))
+            .unwrap();
         block_on(b.poll());
         assert!(matches!(
             b.next_profile_event(),
@@ -1532,7 +1573,7 @@ fn hash_read_failures_that_reveal_nothing_never_drop_the_hash() {
     // Discovery fails like any other setup failure.
     let (mut b, state) = setup(true);
     state.borrow_mut().hash_error = Some(Error::Timeout);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     block_on(b.poll());
     assert!(matches!(
         b.next_profile_event(),
@@ -1548,7 +1589,8 @@ fn hash_read_failures_that_reveal_nothing_never_drop_the_hash() {
 
     // Verification is abandoned and the saved layout stays in use.
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, Some(&layout())).unwrap();
+    b.connect(LINK, PEER.into(), false, Some(&layout()))
+        .unwrap();
     admitted_from_saved(&mut b);
     state.borrow_mut().hash_error = Some(Error::Timeout);
     for event in drain(&mut b) {
@@ -1584,7 +1626,7 @@ fn failed_subscription_on_discovered_handles_closes_the_link() {
     // During discovery before admission.
     let (mut b, state) = setup(true);
     state.borrow_mut().fail_subscribes = 1;
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     block_on(b.poll());
     assert!(matches!(
         b.next_profile_event(),
@@ -1601,7 +1643,7 @@ fn failed_subscription_on_discovered_handles_closes_the_link() {
     // During verification, for an unchanged and for a changed layout.
     for saved in [layout(), changed()] {
         let (mut b, state) = setup(true);
-        b.connect(LINK, PEER, false, Some(&saved)).unwrap();
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
         admitted_from_saved(&mut b);
         assert!(b.can_write(LINK));
         state.borrow_mut().fail_subscribes = 1;
@@ -1615,7 +1657,8 @@ fn failed_saved_subscription_closes_when_verification_cannot_rewrite_it() {
     let (mut b, state) = setup(true);
     state.borrow_mut().fail_subscribes = 1;
     state.borrow_mut().services_error = Some(Error::Timeout);
-    b.connect(LINK, PEER, false, Some(&layout())).unwrap();
+    b.connect(LINK, PEER.into(), false, Some(&layout()))
+        .unwrap();
     admitted_from_saved(&mut b);
     closed_deaf(&mut b);
 }
@@ -1624,9 +1667,9 @@ fn failed_saved_subscription_closes_when_verification_cannot_rewrite_it() {
 fn disabled_ble_declines_every_connection_until_enabled() {
     let (mut b, state) = setup(true);
     b.set_transport(Transport::Classic, true).unwrap();
-    b.reconnect(&[PEER]).unwrap();
+    b.reconnect(&[PEER.into()]).unwrap();
     b.scan(1, false, true).unwrap();
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     connected(&mut b);
     state.borrow_mut().events.push_back(Raw::Incoming {
         attempt: 5,
@@ -1655,12 +1698,12 @@ fn disabled_ble_declines_every_connection_until_enabled() {
         generation: 2,
     };
     assert_eq!(
-        b.connect(other, PEER, false, None),
+        b.connect(other, PEER.into(), false, None),
         Err(Error::UnsupportedTransport)
     );
     assert_eq!(b.scan(1, false, true), Err(Error::UnsupportedTransport));
     b.scan(1, false, false).unwrap();
-    b.reconnect(&[PEER]).unwrap();
+    b.reconnect(&[PEER.into()]).unwrap();
     state.borrow_mut().events.push_back(Raw::Incoming {
         attempt: 6,
         peer: PEER,
@@ -1674,13 +1717,13 @@ fn disabled_ble_declines_every_connection_until_enabled() {
     b.set_transport(Transport::Ble, true).unwrap();
     assert_eq!(state.borrow().reconnect.last(), Some(&vec![PEER]));
     b.scan(1, false, true).unwrap();
-    b.connect(other, PEER, false, None).unwrap();
+    b.connect(other, PEER.into(), false, None).unwrap();
 }
 
 #[test]
 fn disabled_ble_survives_a_host_restart() {
     let (mut b, state) = setup(true);
-    b.reconnect(&[PEER]).unwrap();
+    b.reconnect(&[PEER.into()]).unwrap();
     b.set_transport(Transport::Ble, false).unwrap();
     state
         .borrow_mut()
@@ -1691,10 +1734,10 @@ fn disabled_ble_survives_a_host_restart() {
     assert!(matches!(b.next_profile_event(), Some(Event::Ready)));
     // The application reapplies its settings after Ready.
     b.set_transport(Transport::Ble, false).unwrap();
-    b.reconnect(&[PEER]).unwrap();
+    b.reconnect(&[PEER.into()]).unwrap();
     assert_eq!(state.borrow().reconnect, [vec![PEER], vec![]]);
     assert_eq!(
-        b.connect(LINK, PEER, false, None),
+        b.connect(LINK, PEER.into(), false, None),
         Err(Error::UnsupportedTransport)
     );
 
@@ -1711,7 +1754,7 @@ fn disabled_ble_survives_a_host_restart() {
         state.borrow().reconnect,
         [vec![PEER], vec![], vec![PEER], vec![PEER]]
     );
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
 }
 
 fn scans(state: &Rc<RefCell<State>>) -> Vec<u16> {
@@ -1726,9 +1769,9 @@ fn scans(state: &Rc<RefCell<State>>) -> Vec<u16> {
 #[test]
 fn transport_changes_finish_once_the_host_queue_drains() {
     let (mut b, state) = setup(true);
-    b.reconnect(&[PEER]).unwrap();
+    b.reconnect(&[PEER.into()]).unwrap();
     b.scan(1, false, true).unwrap();
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     connected(&mut b);
     state.borrow_mut().events.push_back(Raw::Incoming {
         attempt: 5,
@@ -1753,7 +1796,7 @@ fn transport_changes_finish_once_the_host_queue_drains() {
                 slot: 1,
                 generation: 2
             },
-            PEER,
+            PEER.into(),
             false,
             None
         ),
@@ -1796,14 +1839,15 @@ fn transport_changes_finish_once_the_host_queue_drains() {
     assert_eq!(state.borrow().reconnect.len(), 2);
     block_on(b.poll());
     assert_eq!(state.borrow().reconnect.last(), Some(&vec![PEER]));
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
 }
 
 #[test]
 fn reconnect_failures_during_encryption_keep_the_host_classification() {
     for error in [Error::ConnectionFailed, Error::AuthenticationFailed] {
         let (mut b, state) = setup(true);
-        b.connect(LINK, PEER, false, Some(&layout())).unwrap();
+        b.connect(LINK, PEER.into(), false, Some(&layout()))
+            .unwrap();
         {
             // The link drops before the host reports security.
             let mut s = state.borrow_mut();
@@ -1824,7 +1868,7 @@ fn reconnect_failures_during_encryption_keep_the_host_classification() {
 
     // Security the host reports without bonded encryption rejects the keys.
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     {
         let mut s = state.borrow_mut();
         for event in s.events.iter_mut() {
@@ -1847,7 +1891,7 @@ fn reconnect_failures_during_encryption_keep_the_host_classification() {
 fn a_disconnect_the_host_cannot_queue_is_retried() {
     // An explicit disconnect.
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     connected(&mut b);
     state.borrow_mut().full = 2;
     b.disconnect(LINK);
@@ -1869,7 +1913,7 @@ fn a_disconnect_the_host_cannot_queue_is_retried() {
 
     // A link the profile closes after an error.
     let (mut b, state) = setup(true);
-    b.connect(LINK, PEER, false, None).unwrap();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
     state.borrow_mut().full = 1;
     for event in state.borrow_mut().events.iter_mut() {
         if let Raw::Security { security, .. } = event {
@@ -1891,7 +1935,7 @@ fn a_disconnect_the_host_cannot_queue_is_retried() {
 #[test]
 fn adopted_reserve_accepts_encryption_but_rejects_pairing_and_keeps_bond_on_close() {
     let (mut backend, state) = setup(false);
-    backend.connect(LINK, PEER, true, None).unwrap();
+    backend.connect(LINK, PEER.into(), true, None).unwrap();
     block_on(backend.poll());
     while backend.next_profile_event().is_some() {}
     backend.adopt(LINK).unwrap();

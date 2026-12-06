@@ -97,6 +97,8 @@ Each supported board has two firmware archives per release:
 | Waveshare RP2350B-Plus-W | `waveshare_rp2350b_plus_w` | Classic and BLE; full feature set |
 | ESP32-S3 (4 MiB+ flash, native USB) | `esp32s3` | BLE only; no gamepad outputs |
 
+Pico boards keep up to five Bluetooth LE devices connected at once, and the ESP32-S3 keeps up to four. More devices can stay paired, and a paired device waiting for a free connection connects when another device disconnects. On the ESP32-S3, connected devices share radio time. A mouse or gamepad gets the fastest link (7.5 ms) when it is one of the first two devices to connect and no other device uses that link. Otherwise, it gets 15 ms or 30 ms. See [Limits and errors](protocol/limits-and-errors.md) for details.
+
 ### Storage Initialization and Upgrades
 
 On first boot, Cordial formats empty flash automatically. When upgrading firmware, Cordial preserves paired devices, preferences, and profiles, migrating supported older storage layouts automatically (with host assistance when needed). If firmware encounters newer, unsupported, or corrupt storage, it leaves the data intact rather than erasing it. Update Cordial if a newer firmware requires a newer storage format. See [On-board storage format](storage-format.md) for migration and recovery details.

@@ -118,7 +118,9 @@ pub fn stuck_page() {
     let (mut radio, io) = start();
     super::enable_classic(&mut radio, io);
     unsafe { gap_store_link_key_for_bd_addr(CLASSIC.address.as_ptr(), [0x5a; 16].as_ptr(), 4) };
-    radio.connect(link(0, 1), CLASSIC, false, None).unwrap();
+    radio
+        .connect(link(0, 1), CLASSIC.into(), false, None)
+        .unwrap();
     until(&mut radio, io, 0x0405);
     receive(io, &[0x0f, 4, 0, 1, 0x05, 0x04]);
     radio.poll();
@@ -127,7 +129,9 @@ pub fn stuck_page() {
     receive(io, &[0x0e, 10, 1, 0x08, 0x04, 0x02, 0, 0, 0, 0, 0, 0]);
     expire(&mut radio, io, link(0, 1));
     // The restarted host pages again.
-    radio.connect(link(0, 2), CLASSIC, false, None).unwrap();
+    radio
+        .connect(link(0, 2), CLASSIC.into(), false, None)
+        .unwrap();
     until(&mut radio, io, 0x0405);
 }
 fn restarted(radio: &mut Radio, io: &Io) {
@@ -144,7 +148,7 @@ fn restarted(radio: &mut Radio, io: &Io) {
 /// An LE cancel that never completes.
 pub fn stuck_le_cancel() {
     let (mut radio, io) = start();
-    radio.connect(link(1, 3), BLE, true, None).unwrap();
+    radio.connect(link(1, 3), BLE.into(), true, None).unwrap();
     until(&mut radio, io, 0x200d);
     receive(io, &[0x0f, 4, 0, 1, 0x0d, 0x20]);
     radio.poll();
@@ -152,13 +156,13 @@ pub fn stuck_le_cancel() {
     until(&mut radio, io, 0x200e);
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
     expire(&mut radio, io, link(1, 3));
-    radio.connect(link(1, 4), BLE, true, None).unwrap();
+    radio.connect(link(1, 4), BLE.into(), true, None).unwrap();
     until(&mut radio, io, 0x200d);
 }
 /// An accept-list initiation whose cancel never completes.
 pub fn stuck_accept_list_cancel() {
     let (mut radio, io) = start();
-    radio.reconnect(&[BLE]).unwrap();
+    radio.reconnect(&[BLE.into()]).unwrap();
     until(&mut radio, io, 0x200d);
     receive(io, &[0x0f, 4, 0, 1, 0x0d, 0x20]);
     radio.poll();
@@ -185,7 +189,7 @@ pub fn stuck_accept_list_cancel() {
     // The restarted host initiates again once BLE is enabled and the
     // application supplies its list, as it does after every Ready.
     radio.set_transport(Transport::Ble, true).unwrap();
-    radio.reconnect(&[BLE]).unwrap();
+    radio.reconnect(&[BLE.into()]).unwrap();
     until(&mut radio, io, 0x200d);
 }
 /// A page closed before the controller acknowledged it is cancelled once it
@@ -194,7 +198,9 @@ pub fn cancel_before_acknowledgement() {
     let (mut radio, io) = start();
     super::enable_classic(&mut radio, io);
     unsafe { gap_store_link_key_for_bd_addr(CLASSIC.address.as_ptr(), [0x5a; 16].as_ptr(), 4) };
-    radio.connect(link(0, 1), CLASSIC, false, None).unwrap();
+    radio
+        .connect(link(0, 1), CLASSIC.into(), false, None)
+        .unwrap();
     until(&mut radio, io, 0x0405);
     radio.disconnect(link(0, 1));
     radio.poll();

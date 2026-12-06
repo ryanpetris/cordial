@@ -1934,6 +1934,74 @@ fn adapter_storage_shows_what_is_known() {
 }
 
 #[test]
+fn adapter_pairing_rows_respect_ble_link_capacity() {
+    let mut st = first_adapter();
+    st.status.transports = [p::Transport::Ble, p::Transport::Classic]
+        .into_iter()
+        .map(|t| p::TransportSupport {
+            transport: t as i32,
+            enabled: Some(t == p::Transport::Ble),
+            resources: Vec::new(),
+        })
+        .collect();
+    let id = st.status.id.clone();
+    let name = st.status.name.clone();
+    let mut app = App::new(110, 40);
+    app.attach(vec![("test-adapter", st)]);
+    app.click(&name);
+    let slot = app.slot(&id);
+    let connections = |count| p::ResourceCapacity {
+        r#type: p::ResourceType::Connections as i32,
+        count,
+        limit: Some(5),
+    };
+
+    for (resources, available) in [
+        (vec![], true),
+        (vec![connections(None)], true),
+        (vec![connections(Some(4))], true),
+        (vec![connections(Some(5))], false),
+        (vec![connections(Some(6))], false),
+    ] {
+        app.edit(slot, |st| st.status.transports[0].resources = resources);
+        app.m.tick();
+        let screen = app.screen();
+        assert_eq!(screen.contains("New Pairings"), available, "{screen}");
+        assert_eq!(
+            fact_line(&screen, "Bluetooth LE").as_deref(),
+            available.then_some("Bluetooth LE Available"),
+            "{screen}"
+        );
+    }
+
+    app.edit(slot, |st| {
+        st.status.transports[1].enabled = Some(true);
+        st.status.transports[1].resources = vec![connections(Some(5))];
+    });
+    app.m.tick();
+    let screen = app.screen();
+    assert!(screen.contains("New Pairings"), "{screen}");
+    assert_eq!(fact_line(&screen, "Bluetooth LE"), None, "{screen}");
+    assert_eq!(
+        fact_line(&screen, "Bluetooth Classic").as_deref(),
+        Some("Bluetooth Classic Available"),
+        "{screen}"
+    );
+
+    app.edit(slot, |st| {
+        st.status.errors = vec![err(p::ErrorCode::StorageFull)]
+    });
+    app.m.tick();
+    let screen = app.screen();
+    for (label, row) in [
+        ("Bluetooth LE", "Bluetooth LE Storage Full"),
+        ("Bluetooth Classic", "Bluetooth Classic Storage Full"),
+    ] {
+        assert_eq!(fact_line(&screen, label).as_deref(), Some(row), "{screen}");
+    }
+}
+
+#[test]
 fn usb_errors_show_without_an_unknown_interface_count() {
     let mut st = first_adapter();
     st.status.resources = vec![p::ResourceCapacity {

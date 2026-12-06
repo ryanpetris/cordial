@@ -75,7 +75,7 @@ fn classic_starts_off_and_follows_the_setting() {
     };
     // Off: Classic is refused like an unsupported transport.
     assert_eq!(
-        radio.connect(link(1), CLASSIC, false, None),
+        radio.connect(link(1), CLASSIC.into(), false, None),
         Err(ErrorCode::UnsupportedTransport)
     );
     assert_eq!(
@@ -85,7 +85,7 @@ fn classic_starts_off_and_follows_the_setting() {
     assert!(pump(&mut radio, io).is_empty());
     // On: connectable, and pages start.
     common::enable_classic(&mut radio, io);
-    radio.connect(link(2), CLASSIC, false, None).unwrap();
+    radio.connect(link(2), CLASSIC.into(), false, None).unwrap();
     page(&mut radio, io);
     // Off during the page: not connectable at once, and the controller's page
     // is cancelled.
@@ -126,13 +126,13 @@ fn classic_starts_off_and_follows_the_setting() {
         Some(Event::Disconnected { link: ended, .. }) if ended == link(2)
     ));
     assert_eq!(
-        radio.connect(link(3), CLASSIC, false, None),
+        radio.connect(link(3), CLASSIC.into(), false, None),
         Err(ErrorCode::UnsupportedTransport)
     );
     assert!(pump(&mut radio, io).is_empty());
     // A page that succeeds after Classic is turned off is disconnected.
     common::enable_classic(&mut radio, io);
-    radio.connect(link(4), CLASSIC, false, None).unwrap();
+    radio.connect(link(4), CLASSIC.into(), false, None).unwrap();
     page(&mut radio, io);
     radio.set_transport(Transport::Classic, false).unwrap();
     assert_eq!(pump(&mut radio, io), [0]);

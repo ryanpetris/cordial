@@ -76,7 +76,7 @@ fn cancellation_removes_a_key_persisted_before_authentication_completes() {
         transport: Transport::Classic,
     };
     common::enable_classic(&mut radio, io);
-    radio.connect(link, peer, true, None).unwrap();
+    radio.connect(link, peer.into(), true, None).unwrap();
     radio.poll();
     let create = take(io).unwrap();
     eprintln!("Create opcode {:02x?}", &create.data()[..2]);

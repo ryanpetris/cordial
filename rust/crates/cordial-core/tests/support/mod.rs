@@ -1,6 +1,8 @@
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
-    bluetooth::{Bluetooth, Capabilities, Descriptor, Event, EventSource, Layout, ReportType},
+    bluetooth::{
+        Bluetooth, Capabilities, ConnectionPeer, Descriptor, Event, EventSource, Layout, ReportType,
+    },
     devices::{Peer, Policies, Policy},
     link::{LinkId, ServiceId, WriteId},
     manager::Manager,
@@ -196,6 +198,7 @@ impl RecordStore for Store {
 #[derive(Default)]
 pub struct Radio {
     pub reconnect: Vec<Peer>,
+    pub reconnect_fast: Vec<bool>,
     pub info_refreshes: Vec<LinkId>,
     pub reject_info_refresh: bool,
     pub scans: Vec<(u64, bool, bool)>,
@@ -216,6 +219,7 @@ pub struct Radio {
     pub reject_import: Option<Error>,
     pub reject_inventory: bool,
     pub addresses: Vec<Peer>,
+    pub connect_fast: Vec<bool>,
     pub forgotten: Vec<Peer>,
     pub incoming: Vec<Option<LinkId>>,
     pub reject_connect: Option<Error>,
@@ -231,17 +235,21 @@ impl Radio {
             .as_ref()
             .unwrap()
             .iter()
-            .filter(|(_, peer, pairing)| peer.transport == transport && !pairing)
+            .filter(|(_, peer, pairing)| {
+                peer.transport == transport && (transport == Transport::Ble || !pairing)
+            })
             .count()
-            < cordial_core::devices::connection_limit(transport)
+            < match transport {
+                Transport::Classic => cordial_core::devices::CLASSIC_CONNECTIONS,
+                Transport::Ble => cordial_core::devices::BLE_CONNECTIONS,
+            }
     }
     fn native_connect(&mut self, id: LinkId, peer: Peer, pairing: bool) -> Result<(), Error> {
         if let Some(links) = &self.native_links {
-            if if pairing {
-                links.iter().any(|(_, _, pair)| *pair)
-            } else {
-                !self.native_room(peer.transport)
-            } {
+            if (pairing && links.iter().any(|(_, _, pair)| *pair))
+                || ((!pairing || peer.transport == Transport::Ble)
+                    && !self.native_room(peer.transport))
+            {
                 return Err(Error::Capacity);
             }
             self.native_links
@@ -271,7 +279,10 @@ impl Bluetooth for Radio {
     }
     fn bond_capacity(&self, t: Transport) -> usize {
         if self.capabilities().supports(t) {
-            cordial_core::devices::connection_limit(t) + 1
+            1 + match t {
+                Transport::Classic => cordial_core::devices::CLASSIC_CONNECTIONS,
+                Transport::Ble => cordial_core::devices::BLE_DEVICES,
+            }
         } else {
             0
         }
@@ -290,8 +301,9 @@ impl Bluetooth for Radio {
         self.applied.push((transport, enabled));
         Ok(())
     }
-    fn reconnect(&mut self, peers: &[Peer]) -> Result<(), Error> {
-        self.reconnect = peers.to_vec();
+    fn reconnect(&mut self, peers: &[ConnectionPeer]) -> Result<(), Error> {
+        self.reconnect = peers.iter().map(|p| p.peer).collect();
+        self.reconnect_fast = peers.iter().map(|p| p.fast).collect();
         Ok(())
     }
     fn scan(&mut self, id: u64, classic: bool, ble: bool) -> Result<(), Error> {
@@ -304,15 +316,16 @@ impl Bluetooth for Radio {
     fn connect(
         &mut self,
         link: LinkId,
-        peer: Peer,
+        target: ConnectionPeer,
         pairing: bool,
         layout: Option<&Layout>,
     ) -> Result<(), Error> {
         if let Some(error) = self.reject_connect {
             return Err(error);
         }
-        self.native_connect(link, peer, pairing)?;
-        self.addresses.push(peer);
+        self.native_connect(link, target.peer, pairing)?;
+        self.addresses.push(target.peer);
+        self.connect_fast.push(target.fast);
         self.connects.push((link, pairing));
         self.layouts.push(layout.cloned());
         Ok(())
