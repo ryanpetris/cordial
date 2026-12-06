@@ -289,11 +289,11 @@ static bool incoming_armed;
 static cordial_ble_event last_disconnect;
 static bool scan_unresolved,armed,timer_error,lengthening_armed,host_locked;
 static uint16_t resident_intervals[32],last_interval;
-static bool manual, scanning, cancelling;
+static bool manual, scanning, cancelling, initiating=true;
 static int direct_error, updates, update_error;
 struct ble_gap_upd_params {uint16_t itvl_min,itvl_max,latency,supervision_timeout,min_ce_len,max_ce_len;};
 enum {BLE_GAP_EVENT_CONNECT,BLE_GAP_EVENT_DISCONNECT,BLE_GAP_EVENT_CONN_UPDATE,
-      BLE_GAP_EVENT_CONN_UPDATE_REQ,BLE_GAP_EVENT_L2CAP_UPDATE_REQ};
+      BLE_GAP_EVENT_CONN_UPDATE_REQ,BLE_GAP_EVENT_L2CAP_UPDATE_REQ,BLE_GAP_EVENT_REATTEMPT_COUNT};
 struct ble_gap_event {
     int type;
     struct {int status;uint16_t conn_handle;} connect,conn_update;
@@ -318,6 +318,7 @@ static cordial_ble_peer peer(ble_addr_t p) {cordial_ble_peer a={.random=p.type};
 static int stop_error;
 static int stop_scan(void){scanning=false;return stop_error;}
 static int start_scan(void){assert(!auto_active);scans++;scanning=true;return 0;}
+static int ble_gap_conn_active(void){return initiating;}
 static int ble_gap_conn_cancel(void){assert(auto_active && !cancelling);cancelling=!cancel_error;cancels++;return cancel_error;}
 static int ble_gap_wl_set(const ble_addr_t *peers,unsigned count){assert(count==2 && peers[0].val[0]==1 && peers[1].val[0]==2);programmed++;return 0;}
 static int ble_gap_connect(int own,const ble_addr_t *p,int timeout,const struct ble_gap_conn_params *params,
@@ -468,7 +469,7 @@ static void give_targets(bool enabled,bool first_fast,bool second_fast) {
 }
 static void give_list(bool enabled) {give_targets(enabled,false,false);}
 static void run_scheduled(void) {
-    assert(scheduled);scheduled=false;resume_radio();
+    assert(scheduled);scheduled=false;recover_auto();resume_radio();
 }
 static void assert_backoff(unsigned ms) {
     assert(auto_retry_pending && armed && expiry-now==ms && !auto_active);
@@ -483,6 +484,66 @@ static void expire_retry(void) {
     now=expiry;armed=false;auto_retry_expired(NULL);
     assert(!auto_retry_pending);
     run_scheduled();
+}
+static void notify_reattempt(void) {
+    struct ble_gap_event event={.type=BLE_GAP_EVENT_REATTEMPT_COUNT};
+    auto_gap(&event,(void *)(uintptr_t)auto_attempt);
+    assert(scheduled && auto_active);
+}
+static void lost_auto_reattempt_defers_retry(void) {
+    memset(links,0,sizeof links);memset(resident_intervals,0,sizeof resident_intervals);
+    links[0]=(link){.token=20,.connection=10,.interval=12};
+    resident_intervals[10]=12;
+    give_targets(true,true,false);
+    resume_radio();assert(auto_active && last_interval==6);
+    scheduled=false;
+    int starts=connects;
+    unsigned lost=disconnects;
+
+    notify_reattempt();run_scheduled();
+    assert(auto_active && !armed && connects==starts);
+
+    notify_reattempt();initiating=false;run_scheduled();
+    assert_backoff(250);
+    assert(links[0].token==20 && links[0].connection==10 && disconnects==lost);
+    initiating=true;expire_retry();
+    assert(auto_active && !manual && last_interval==6 && connects==starts+1);
+
+    notify_reattempt();initiating=false;resident_intervals[13]=12;run_scheduled();
+    assert(auto_active && !armed && connects==starts+1);
+    resident_intervals[13]=0;
+    struct ble_gap_event drop={.type=BLE_GAP_EVENT_DISCONNECT,.disconnect={.conn={.conn_handle=13}}};
+    auto_gap(&drop,(void *)(uintptr_t)(auto_attempt-1));run_scheduled();
+    assert_backoff(500);
+    assert(links[0].token==20 && links[0].connection==10 && disconnects==lost);
+    give_list(false);initiating=true;
+}
+static void reattempt_ends_pending_cancel(void) {
+    give_list(true);
+    for(int round=0;round<4;round++) {
+        bool direct=round&1,reissued=round&2;
+        resume_radio();assert(auto_active && !manual && !auto_retry_pending);
+        // The ACL exists before CONNECT, so the cancel finds no create.
+        initiating=false;resident_intervals[13]=12;
+        if(direct)links[1]=(link){.token=7,.connection=BLE_HS_CONN_HANDLE_NONE};
+        else scan_id=9;
+        cancel_error=BLE_HS_EALREADY;
+        scheduled=true;run_scheduled();
+        assert(auto_active && auto_cancel && !scanning && !links[1].started);
+        int sent=cancels,starts=connects,scanned=scans;
+        cancel_error=0;resident_intervals[13]=0;initiating=reissued;
+        notify_reattempt();run_scheduled();
+        if(reissued) {
+            assert(auto_active && auto_cancel && cancelling && cancels==sent+1);
+            cancelled();
+        } else assert(cancels==sent && auto_retry_pending && armed);
+        assert(!auto_active && !auto_cancel && !failures);
+        assert(scans==scanned+!direct && scanning==!direct && connects==starts+direct);
+        assert(!direct || (manual && links[1].started));
+        scan_id=0;stop_scan();memset(&links[1],0,sizeof links[1]);initiating=true;
+        if(!reissued)expire_retry();
+    }
+    give_list(false);
 }
 static void retry_preserves_residents(void) {
     assert(BLE_HS_HCI_ERR(BLE_ERR_CONN_REJ_RESOURCES)==525);
@@ -796,6 +857,8 @@ int main(void) {
     sole_link_lengthens_before_next_create();
     lengthening_waits_for_early_request_but_releases_on_deadline();
     peer_timing_requests();
+    lost_auto_reattempt_defers_retry();
+    reattempt_ends_pending_cancel();
 }
 ''')
 
@@ -964,6 +1027,7 @@ static int start_scan(void) {
 }
 static int ble_gap_conn_cancel(void) {assert(false);return 0;}
 static int ble_gap_conn_active(void) {return 0;}
+static void recover_auto(void) {assert(!auto_active);}
 static int ble_gap_wl_set(const ble_addr_t *p,unsigned count) {(void)p;(void)count;assert(false);return 0;}
 static int gap(void *event,void *arg) {(void)event;(void)arg;return 0;}
 static int auto_gap(void *event,void *arg) {(void)event;(void)arg;return 0;}

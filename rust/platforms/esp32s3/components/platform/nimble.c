@@ -251,11 +251,8 @@ static bool resource_refusal(int status) {
 static uint16_t longer_interval(uint16_t interval) {
     return interval==INTERVAL_FAST ? INTERVAL_MEDIUM:INTERVAL_SLOW;
 }
-static bool defer_auto(int status) {
-    if(!resource_refusal(status))return false;
-    if(!reconnect_count)return true;
-    if(auto_retry_pending)return true;
-    auto_retry_interval=longer_interval(auto_interval);
+static void delay_auto(void) {
+    if(!reconnect_count || auto_retry_pending)return;
     if(!auto_retry_delay_ms)auto_retry_delay_ms=250;
     else if(auto_retry_delay_ms<4000)auto_retry_delay_ms*=2;
     ble_npl_time_t ticks=ble_npl_time_ms_to_ticks32(auto_retry_delay_ms);
@@ -263,6 +260,11 @@ static bool defer_auto(int status) {
     // A disconnect or interval change can wake the retry even if the timer fails.
     ble_npl_callout_reset(&auto_retry,ticks);
     auto_retry_pending=true;
+}
+static bool defer_auto(int status) {
+    if(!resource_refusal(status))return false;
+    if(reconnect_count && !auto_retry_pending)auto_retry_interval=longer_interval(auto_interval);
+    delay_auto();
     return true;
 }
 static void wake_auto_retry(void) {
@@ -322,6 +324,20 @@ static int collect_handle(uint16_t handle,void *arg) {
     live_connections *live=arg;
     live->handles[live->count++]=handle;
     return live->count==MYNEWT_VAL(BLE_MAX_CONNECTIONS);
+}
+static void recover_auto(void) {
+    if(!auto_active || ble_gap_conn_active())return;
+    live_connections live={0};
+    // A central ACL can exist before NimBLE delivers CONNECT.
+    ble_hs_lock();
+    ble_gap_conn_foreach_handle(collect_handle,&live);
+    ble_hs_unlock();
+    for(unsigned i=0;i<live.count;i++)
+        if(!by_handle(live.handles[i]))return;
+    // NimBLE can drop the create without a completion if its reattempt fails.
+    // The reason is unknown, so the retry keeps its interval.
+    delay_auto();
+    auto_active=auto_cancel=false;
 }
 static interval_load connection_load(uint16_t exclude) {
     interval_load load={0};
@@ -553,6 +569,12 @@ static int timing_request(struct ble_gap_event *event,const link *direct) {
 }
 static int auto_gap(struct ble_gap_event *event,void *arg) {
     uint32_t attempt=(uint32_t)(uintptr_t)arg;
+    if(event->type==BLE_GAP_EVENT_REATTEMPT_COUNT) {
+        // NimBLE reissues the create after this callback returns. A pending
+        // cancellation ended with the old create.
+        if(attempt==auto_attempt && auto_active){auto_cancel=false;schedule_radio();}
+        return 0;
+    }
     if(event->type==BLE_GAP_EVENT_CONNECT && (attempt!=auto_attempt || !auto_active)) {
         if(!event->connect.status)ble_gap_terminate(event->connect.conn_handle,BLE_ERR_REM_USER_CONN_TERM);
         return 0;
@@ -922,14 +944,14 @@ static bool changes_privacy(const cordial_ble_command *c) {
 }
 static void process_commands(struct ble_npl_event *event) {
     (void)event;cordial_ble_command c;
+    recover_auto();
     while (xQueuePeek(commands,&c,0)==pdTRUE) {
         if(is_synced && changes_privacy(&c)) {
             int status=0;
             if(auto_active) {
                 status=cancel_auto();
                 if(!status) {
-                    // CONNECT retires the initiator before this queued command
-                    // runs; resume_radio cannot restart it in between.
+                    // Keep this command queued until the initiator retires.
                     return;
                 }
             } else if(ble_gap_conn_active())status=BLE_HS_EBUSY;

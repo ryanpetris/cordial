@@ -87,7 +87,7 @@ int main(void) {
 struct ble_npl_event {int unused;};
 union ble_store_key {struct {ble_addr_t peer_addr;} sec;};
 union ble_store_value {struct {bool irk_present;} sec;};
-static bool is_synced=true,auto_active,auto_cancel,initiating,live,equal,dirty,has_irk=true,stored=true;
+static bool is_synced=true,auto_active,auto_cancel,initiating,lost_create,live,equal,dirty,has_irk=true,stored=true;
 static int commands,cancel_error,cancels,resumes,executed,failed,last_status,read_error;
 static cordial_ble_command queue[8];static unsigned count,order[8];
 static int xQueuePeek(int q,cordial_ble_command *c,int wait) {
@@ -99,6 +99,7 @@ static int xQueueReceive(int q,cordial_ble_command *c,int wait) {
 }
 static int ble_gap_conn_cancel(void) {assert(auto_active);cancels++;return cancel_error;}
 static int ble_gap_conn_active(void) {return initiating;}
+static void recover_auto(void) {if(lost_create)auto_active=auto_cancel=false;}
 static int ble_gap_conn_find_by_addr(const ble_addr_t *p,struct ble_gap_conn_desc *d) {
     (void)p;(void)d;return live?0:BLE_HS_ENOENT;
 }
@@ -162,6 +163,9 @@ int main(void) {
     assert(!changes_privacy(&c));
     queue[0]=c;count=1;process_commands(NULL);
     assert(!count && cancels==cancelled && executed==8);
+    read_error=0;initiating=false;auto_active=auto_cancel=lost_create=true;
+    queue[0]=c;count=1;process_commands(NULL);
+    assert(!count && !auto_active && !auto_cancel && cancels==cancelled && executed==9);
 }
 ''')
 
