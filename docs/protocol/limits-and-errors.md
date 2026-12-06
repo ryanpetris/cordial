@@ -68,7 +68,7 @@ When a device asks for a timing change:
 - Otherwise, among 7.5 ms, 15 ms, and 30 ms, the adapter picks the interval that falls within the requested range, fits the same limits as a new link, and is closest to the link's current interval. If none fits, it rejects the request.
 - An accepted request keeps the device's requested latency and supervision timeout.
 
-The controller refuses timing changes to a 7.5 ms link while other links are open, even if the request changes only latency. After a timing change on any link, a link created later at 15 ms can be served on every other connection event, so its reports arrive in pairs about 30 ms apart. Links created at 7.5 ms or 30 ms are not affected.
+The controller refuses timing changes on a 7.5 ms link while another link is open, even if the request changes only latency. After a timing change on any link, a link that opens later at 15 ms may be served on only every other connection event, so its input reports arrive in pairs about 30 ms apart. This does not affect links that open at 7.5 ms or 30 ms.
 
 ## Errors
 
