@@ -99,7 +99,7 @@ static int xQueueReceive(int q,cordial_ble_command *c,int wait) {
 }
 static int ble_gap_conn_cancel(void) {assert(auto_active);cancels++;return cancel_error;}
 static int ble_gap_conn_active(void) {return initiating;}
-static void recover_auto(void) {if(lost_create)auto_active=auto_cancel=false;}
+static void recover_create(void) {if(lost_create)auto_active=auto_cancel=false;}
 static int ble_gap_conn_find_by_addr(const ble_addr_t *p,struct ble_gap_conn_desc *d) {
     (void)p;(void)d;return live?0:BLE_HS_ENOENT;
 }

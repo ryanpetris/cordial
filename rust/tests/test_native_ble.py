@@ -291,6 +291,7 @@ static bool scan_unresolved,armed,timer_error,lengthening_armed,host_locked;
 static uint16_t resident_intervals[32],last_interval;
 static bool manual, scanning, cancelling, initiating=true;
 static int direct_error, updates, update_error;
+static uint32_t direct_token=7;
 struct ble_gap_upd_params {uint16_t itvl_min,itvl_max,latency,supervision_timeout,min_ce_len,max_ce_len;};
 enum {BLE_GAP_EVENT_CONNECT,BLE_GAP_EVENT_DISCONNECT,BLE_GAP_EVENT_CONN_UPDATE,
       BLE_GAP_EVENT_CONN_UPDATE_REQ,BLE_GAP_EVENT_L2CAP_UPDATE_REQ,BLE_GAP_EVENT_REATTEMPT_COUNT};
@@ -325,7 +326,7 @@ static int ble_gap_connect(int own,const ble_addr_t *p,int timeout,const struct 
                            int (*cb)(struct ble_gap_event *,void *),void *arg){
     assert(!scanning && !cancelling && own==0 && params->itvl_min==params->itvl_max);
     assert(!params->latency && params->supervision_timeout==BLE_GAP_INITIAL_SUPERVISION_TIMEOUT);
-    if(p){assert(timeout==30000 && arg==(void *)(uintptr_t)7 && cb==gap);manual=true;}
+    if(p){assert(timeout==30000 && arg==(void *)(uintptr_t)direct_token && cb==gap);manual=true;}
     else {assert(timeout==BLE_HS_FOREVER && arg==(void *)(uintptr_t)auto_attempt && cb==auto_gap);manual=false;}
     last_interval=params->itvl_min;
     connects++;return manual ? direct_error:start_error;
@@ -394,7 +395,9 @@ static void set_scan(const cordial_ble_command *c) {
 ''' + scan + r'''
 }
 static int gap(struct ble_gap_event *event,void *arg) {
-    link *l=arg ? &links[0]:NULL;
+    link *l=NULL;
+    for(unsigned i=0;arg && i<MYNEWT_VAL(BLE_MAX_CONNECTIONS);i++)
+        if(links[i].token==(uint32_t)(uintptr_t)arg)l=&links[i];
     switch(event->type) {
 ''' + connect + callbacks + r'''
     case BLE_GAP_EVENT_CONN_UPDATE_REQ:
@@ -469,7 +472,7 @@ static void give_targets(bool enabled,bool first_fast,bool second_fast) {
 }
 static void give_list(bool enabled) {give_targets(enabled,false,false);}
 static void run_scheduled(void) {
-    assert(scheduled);scheduled=false;recover_auto();resume_radio();
+    assert(scheduled);scheduled=false;recover_create();resume_radio();
 }
 static void assert_backoff(unsigned ms) {
     assert(auto_retry_pending && armed && expiry-now==ms && !auto_active);
@@ -544,6 +547,50 @@ static void reattempt_ends_pending_cancel(void) {
         if(!reissued)expire_retry();
     }
     give_list(false);
+}
+static void lost_direct_create_restarts(void) {
+    memset(links,0,sizeof links);memset(resident_intervals,0,sizeof resident_intervals);
+    links[0]=(link){.token=7,.connection=BLE_HS_CONN_HANDLE_NONE,.create_interval=24};
+    resume_radio();assert(manual && links[0].started && last_interval==24);
+    scheduled=false;
+    int starts=connects;
+    unsigned lost=disconnects;
+    struct ble_gap_event event={.type=BLE_GAP_EVENT_REATTEMPT_COUNT};
+    struct ble_gap_event drop={.type=BLE_GAP_EVENT_DISCONNECT,.disconnect={.conn={.conn_handle=13}}};
+
+    // A create whose link has closed has nothing to restart.
+    gap(&event,(void *)(uintptr_t)8);assert(!scheduled);
+
+    // NimBLE reissued the create.
+    gap(&event,(void *)(uintptr_t)7);run_scheduled();
+    assert(links[0].started && connects==starts);
+
+    // The ACL has not reported CONNECT.
+    gap(&event,(void *)(uintptr_t)7);initiating=false;resident_intervals[13]=12;run_scheduled();
+    assert(links[0].started && connects==starts);
+
+    // Its early disconnect leaves no create.
+    resident_intervals[13]=0;manual=false;last_interval=0;
+    gap(&drop,(void *)(uintptr_t)7);run_scheduled();
+    assert(links[0].started && manual && last_interval==24 && connects==starts+1 && disconnects==lost);
+
+    // Every link that lost its create restarts, first link first.
+    links[1]=(link){.token=9,.connection=BLE_HS_CONN_HANDLE_NONE,.started=true};
+    gap(&event,(void *)(uintptr_t)7);run_scheduled();
+    assert(links[0].started && !links[1].started && connects==starts+2 && disconnects==lost);
+
+    // A closing link reports its disconnect instead.
+    links[0].closing=true;
+    gap(&event,(void *)(uintptr_t)7);direct_token=9;run_scheduled();
+    assert(!links[0].token && disconnects==lost+1);
+    assert(last_disconnect.token==7 && last_disconnect.code==CORDIAL_BLE_OK);
+    assert(links[1].started && connects==starts+3);
+
+    // A refused restart fails the link.
+    gap(&event,(void *)(uintptr_t)9);direct_error=BLE_HS_EALREADY;run_scheduled();
+    assert(connects==starts+4 && disconnects==lost+2 && !links[1].token);
+    assert(last_disconnect.token==9 && last_disconnect.code==CORDIAL_BLE_CONNECTION);
+    direct_error=0;direct_token=7;initiating=true;scheduled=false;
 }
 static void retry_preserves_residents(void) {
     assert(BLE_HS_HCI_ERR(BLE_ERR_CONN_REJ_RESOURCES)==525);
@@ -859,6 +906,7 @@ int main(void) {
     peer_timing_requests();
     lost_auto_reattempt_defers_retry();
     reattempt_ends_pending_cancel();
+    lost_direct_create_restarts();
 }
 ''')
 
@@ -1027,7 +1075,7 @@ static int start_scan(void) {
 }
 static int ble_gap_conn_cancel(void) {assert(false);return 0;}
 static int ble_gap_conn_active(void) {return 0;}
-static void recover_auto(void) {assert(!auto_active);}
+static void recover_create(void) {assert(!auto_active);}
 static int ble_gap_wl_set(const ble_addr_t *p,unsigned count) {(void)p;(void)count;assert(false);return 0;}
 static int gap(void *event,void *arg) {(void)event;(void)arg;return 0;}
 static int auto_gap(void *event,void *arg) {(void)event;(void)arg;return 0;}

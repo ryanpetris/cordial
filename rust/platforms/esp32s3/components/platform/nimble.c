@@ -325,8 +325,13 @@ static int collect_handle(uint16_t handle,void *arg) {
     live->handles[live->count++]=handle;
     return live->count==MYNEWT_VAL(BLE_MAX_CONNECTIONS);
 }
-static void recover_auto(void) {
-    if(!auto_active || ble_gap_conn_active())return;
+// NimBLE can drop a create without a completion if its reattempt fails, or
+// if a direct create's ACL closes before CONNECT.
+static void recover_create(void) {
+    bool direct=false;
+    for(unsigned i=0;i<MYNEWT_VAL(BLE_MAX_CONNECTIONS);i++)
+        direct|=links[i].started && links[i].connection==BLE_HS_CONN_HANDLE_NONE;
+    if((!auto_active && !direct) || ble_gap_conn_active())return;
     live_connections live={0};
     // A central ACL can exist before NimBLE delivers CONNECT.
     ble_hs_lock();
@@ -334,7 +339,14 @@ static void recover_auto(void) {
     ble_hs_unlock();
     for(unsigned i=0;i<live.count;i++)
         if(!by_handle(live.handles[i]))return;
-    // NimBLE can drop the create without a completion if its reattempt fails.
+    for(unsigned i=0;i<MYNEWT_VAL(BLE_MAX_CONNECTIONS);i++) {
+        link *l=&links[i];
+        if(!l->started || l->connection!=BLE_HS_CONN_HANDLE_NONE)continue;
+        // resume_radio reissues the create unless the link is closing.
+        l->started=false;
+        if(l->closing)fail(l,l->error);
+    }
+    if(!auto_active)return;
     // The reason is unknown, so the retry keeps its interval.
     delay_auto();
     auto_active=auto_cancel=false;
@@ -637,6 +649,10 @@ static int gap(struct ble_gap_event *event,void *arg) {
         }
         l->connection=event->connect.conn_handle;
         connected(l);schedule_radio();return 0;
+    case BLE_GAP_EVENT_REATTEMPT_COUNT:
+        // NimBLE reissues the create after this callback returns.
+        if(l)schedule_radio();
+        return 0;
     case BLE_GAP_EVENT_DISCONNECT: {
         if(incoming.handle==event->disconnect.conn.conn_handle) {
             incoming.attempt=0;incoming.handle=BLE_HS_CONN_HANDLE_NONE;auto_consumed=false;ble_npl_callout_stop(&incoming_timeout);
@@ -944,7 +960,7 @@ static bool changes_privacy(const cordial_ble_command *c) {
 }
 static void process_commands(struct ble_npl_event *event) {
     (void)event;cordial_ble_command c;
-    recover_auto();
+    recover_create();
     while (xQueuePeek(commands,&c,0)==pdTRUE) {
         if(is_synced && changes_privacy(&c)) {
             int status=0;
