@@ -10,6 +10,7 @@ use cordial_core::bluetooth::{Bluetooth, Event};
 use cordial_core::devices::Peer;
 use cordial_core::model::identifiers::Transport;
 use embassy_futures::block_on;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[allow(dead_code)]
 mod support {
     use std::vec::Vec;
@@ -18,9 +19,8 @@ mod support {
         "/../../crates/cordial-core/tests/support/mod.rs"
     ));
 }
-fn now() -> u64 {
-    0
-}
+static NOW: AtomicU64 = AtomicU64::new(0);
+
 fn fatal() -> ! {
     std::process::abort()
 }
@@ -34,7 +34,9 @@ fn accept_list_admits_any_advertiser_and_serializes_cancellation() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(State::new(storage, io, now, fatal).unwrap()));
+    let state = Box::leak(Box::new(
+        State::new(storage, io, || NOW.load(Relaxed), fatal).unwrap(),
+    ));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut ready = false;
@@ -87,6 +89,23 @@ fn accept_list_admits_any_advertiser_and_serializes_cancellation() {
         }
         if opcode == 0x200d {
             assert_eq!(packet.data()[7], 1, "initiator uses accept list");
+            io.finish_outbound(true);
+            NOW.store(1000, Relaxed);
+            radio.poll();
+            receive(io, &[0x0f, 4, 0x1f, 1, 0x0d, 0x20]);
+            for time in [1000, 1249] {
+                NOW.store(time, Relaxed);
+                radio.poll();
+                assert!(radio.next_event().is_none(), "accept-list refusal is local");
+                assert!(take(io).is_none(), "retry must wait 250 ms");
+            }
+            NOW.store(1250, Relaxed);
+            radio.poll();
+            let retry = take(io).expect("accept-list retry at 250 ms");
+            assert_eq!(retry.kind, 1);
+            assert_eq!(&retry.data()[..2], &[0x0d, 0x20]);
+            assert_eq!(retry.data()[7], 1);
+            assert!(radio.next_event().is_none());
             io.finish_outbound(true);
             radio.poll();
             // Cancel while Create status is still outstanding. Pairing waits.

@@ -6,6 +6,7 @@
 #include <string.h>
 #include "gap.h"
 #include "hci.h"
+#include "runtime.h"
 static btstack_linked_list_t test_hci_connections;
 static bool use_test_hci_connections;
 static void test_connection_iterator(btstack_linked_list_iterator_t *it) {
@@ -17,12 +18,25 @@ static void test_scan_parameters(uint8_t type, uint16_t interval, uint16_t windo
     scan_parameter_updates++;
     gap_set_scan_parameters(type, interval, window);
 }
+static unsigned power_ons, power_offs;
+static int power_on_result;
+static int test_power_control(HCI_POWER_MODE mode) {
+    if (mode == HCI_POWER_OFF) { ++power_offs; return 0; }
+    assert(mode == HCI_POWER_ON);
+    ++power_ons;
+    if (power_on_result) {
+        uint8_t event[] = {BTSTACK_EVENT_POWERON_FAILED, 0};
+        cordial_runtime_receive(HCI_EVENT_PACKET, event, sizeof event);
+    }
+    return power_on_result;
+}
 #define gap_set_scan_parameters test_scan_parameters
 #define hci_connections_get_iterator test_connection_iterator
+#define hci_power_control test_power_control
 #include "../c/profiles.c"
 #undef gap_set_scan_parameters
 #undef hci_connections_get_iterator
-#include "runtime.h"
+#undef hci_power_control
 static struct { uint32_t tag; unsigned len; uint8_t data[512]; } records[32];
 static int get(void *ctx,uint32_t tag,uint8_t *out,uint32_t n){
     (void)ctx;
@@ -415,6 +429,7 @@ static void tick(uint32_t ms) {
     cordial_runtime_poll();
     cordial_profiles_poll(clock_ms);
 }
+static hci_connection_t *le_complete(cordial_peer peer, hci_con_handle_t handle);
 static void controller_connection_limit(void) {
     clock_ms = (uint32_t)now_ms;
     cordial_peer saved = {.transport=CORDIAL_BLE, .address={1}};
@@ -458,12 +473,26 @@ static void controller_connection_limit(void) {
             assert(auto_active && !last_event.kind);
         }
     }
+    const uint32_t waits[] = {250, 500, 1000, 2000, 4000, 4000};
+    for (unsigned i = 0; i < sizeof waits / sizeof *waits; ++i) {
+        command_status(HCI_OPCODE_HCI_LE_CREATE_CONNECTION, ERROR_CODE_UNSPECIFIED_ERROR);
+        tick(waits[i] - 1);
+        assert(!auto_active && ready && !last_event.kind && held->used && !held->closing);
+        tick(1);
+        assert(auto_active && ready && !last_event.kind && held->used && !held->closing);
+    }
     command_status(HCI_OPCODE_HCI_LE_CREATE_CONNECTION, ERROR_CODE_UNSPECIFIED_ERROR);
-    assert(!ready && last_event.kind == CORDIAL_FAILED && last_event.code == CORDIAL_RADIO);
-    assert(!gap_connect_cancel());
-    reconnect_count = 0;
+    tick(17);
+    assert(!auto_active);
     disconnected(held->handle);
-    cordial_profiles_poll(now_ms);
+    tick(0);
+    assert(auto_active && auto_delay_ms == 4000);
+    le_complete(saved, 0x43);
+    assert(!auto_active && !auto_delay_ms && last_event.kind == CORDIAL_INCOMING);
+    assert(!cordial_profiles_incoming(last_event.number, NULL, NULL));
+    reconnect_count = 0;
+    disconnected(0x43);
+    tick(0);
 }
 static hci_connection_t *le_complete(cordial_peer peer, hci_con_handle_t handle) {
     uint8_t event[21] = {HCI_EVENT_LE_META, 19, HCI_SUBEVENT_LE_CONNECTION_COMPLETE};
@@ -654,6 +683,61 @@ static void le_security_delay(void) {
     le_pairing_discards_resolved_key(joining, false);
 }
 
+static void radio_restart_pacing(void) {
+    cordial_peer saved = {.transport=CORDIAL_BLE, .address={3}};
+    ready = true;
+    assert(!cordial_profiles_reconnect(&saved, 1));
+    assert(!gap_connect_with_whitelist());
+    tick(0);
+    assert(last_event.kind == CORDIAL_RESTARTING && last_event.code == CORDIAL_RADIO);
+    assert(!ready && !restarting && power_offs == 1 && power_ons == 1);
+    // The fake power cycle leaves BTstack's pending request in place.
+    assert(!gap_connect_cancel());
+
+    last_event.kind = 0;
+    restart();
+    tick(249);
+    assert(last_event.kind == CORDIAL_RESTARTING && restarting && power_offs == 2 && power_ons == 1);
+    assert(cordial_profiles_reconnect(&saved, 1) == CORDIAL_BUSY);
+    tick(1);
+    assert(!restarting && power_ons == 2);
+
+    cordial_connection *l = allocate((cordial_link){.slot=0, .generation=8000}, saved, false);
+    assert(l);
+    l->authenticated = l->profile = true;
+    cordial_ready(l);
+    assert(last_event.kind == CORDIAL_CONNECTED);
+    finish(l);
+    restart();
+    tick(0);
+    assert(last_event.kind == CORDIAL_RESTARTING && !restarting && power_offs == 3 && power_ons == 3);
+}
+
+static void power_on_retries(void) {
+    restart_delay_ms = 0;
+    last_event.kind = 0;
+    power_on_result = -1;
+    unsigned calls = power_ons + 1;
+    assert(cordial_profiles_start(NULL) == CORDIAL_RADIO);
+    assert(restarting && power_ons == calls && !last_event.kind);
+    const uint32_t waits[] = {250, 500, 1000, 2000, 4000, 4000};
+    for (unsigned i = 0; i < sizeof waits / sizeof *waits; ++i) {
+        tick(waits[i] - 1);
+        assert(restarting && power_ons == calls && !last_event.kind);
+        if (i == sizeof waits / sizeof *waits - 1) power_on_result = 0;
+        tick(1);
+        ++calls;
+        assert(restarting == (power_on_result != 0) && power_ons == calls && !last_event.kind && !auto_delay_ms);
+    }
+    power_on_result = -1;
+    assert(cordial_profiles_start(NULL) == CORDIAL_RADIO);
+    ++calls;
+    assert(restarting && power_ons == calls && !last_event.kind);
+    cordial_profiles_stop();
+    tick(4000);
+    assert(!restarting && power_ons == calls && !last_event.kind);
+}
+
 int main(void){
     cordial_runtime_callbacks cb={.time_ms=time_cb,.wake=wake_cb,.fatal=fatal_cb,.can_send=can_send_cb,.send=send_cb};
     btstack_tlv_t tlv={.get_tag=get,.store_tag=save,.delete_tag=del};
@@ -766,5 +850,7 @@ int main(void){
     pending_classic_reserves_normal_capacity();
     controller_connection_limit();
     le_security_delay();
+    radio_restart_pacing();
+    power_on_retries();
     puts("Native profile callback regressions passed");
 }

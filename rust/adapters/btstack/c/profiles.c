@@ -40,6 +40,8 @@ static uint64_t auto_retry_at;
 #define AUTO_CANCEL_TIMEOUT_MS 10000
 static uint64_t auto_cancel_deadline;
 static bool ready, scan_classic, scan_ble, inquiry, stopping, restarting, restart_notice;
+static uint32_t auto_delay_ms, restart_delay_ms;
+static uint64_t restart_at;
 static uint64_t scan_id, now_ms;
 static bool states_pending, states_sent, scan_and_connect;
 // One explicit connection per transport is set up at a time. A Classic page
@@ -159,9 +161,16 @@ static uint8_t security_error(uint8_t status) {
             return CORDIAL_CONNECTION;
     }
 }
+// Returns the wait for this failure and doubles the next one, 250 ms to 4 s.
+static uint32_t backoff(uint32_t *delay, uint32_t floor) {
+    uint32_t wait = btstack_max(*delay, floor);
+    *delay = wait ? btstack_min(wait * 2, 4000) : 250;
+    return wait;
+}
 static void restart(void) {
     if (stopping || restarting) return;
     cordial_profiles_stop();
+    restart_at = now_ms + backoff(&restart_delay_ms, 0);
     restarting = restart_notice = true;
 }
 
@@ -501,6 +510,7 @@ void cordial_ready(cordial_connection *l) {
         connected.length = l->report_count * sizeof *l->reports;
         if (l->hashed) connected.hash = l->hash;
     }
+    restart_delay_ms = 0;
     if (cordial_emit_event(l, connected)) early_flush(l);
 }
 static void bonded(cordial_connection *l) {
@@ -940,8 +950,6 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
         if (l && l->ready && !l->closing) (void)publish_security(l);
     }
     switch (hci_event_packet_get_type(packet)) {
-        case BTSTACK_EVENT_POWERON_FAILED:
-            ready = false; cordial_emit_event(NULL, (cordial_event){ .kind = CORDIAL_FAILED, .code = CORDIAL_RADIO }); break;
         case BTSTACK_EVENT_STATE:
             if (!stopping && size >= 3 && btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
 #ifdef ENABLE_CLASSIC
@@ -1047,6 +1055,7 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
                     return;
                 }
                 uint16_t handle=gap_subevent_le_connection_complete_get_connection_handle(packet);
+                auto_delay_ms=0;
                 auto_consumed=true;
                 peer.transport=CORDIAL_BLE;
                 peer.random=gap_subevent_le_connection_complete_get_peer_address_type(packet)&1;
@@ -1101,11 +1110,7 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
                     else if(!serialize_initiation && page_outstanding() && concurrency_refused(status)) {
                         // Retry after the page when the controller refuses both at once.
                         serialize_initiation=true;
-                    }
-                    else {
-                        cordial_emit_event(NULL,(cordial_event){.kind=CORDIAL_FAILED,.code=CORDIAL_RADIO});
-                        ready=false;
-                    }
+                    } else auto_retry_at=now_ms+backoff(&auto_delay_ms,250);
                 } else auto_started=true;
                 break;
             }
@@ -1511,7 +1516,7 @@ static void resume_radio(void) {
     if(gap_connect_with_whitelist())goto failed;
     auto_active=true;auto_started=auto_cancel=false;return;
 failed:
-    cordial_emit_event(NULL,(cordial_event){.kind=CORDIAL_FAILED,.code=CORDIAL_RADIO});ready=false;
+    restart();
 }
 void cordial_profiles_poll(uint64_t now) {
     now_ms = now;
@@ -1612,9 +1617,9 @@ void cordial_profiles_poll(uint64_t now) {
     if (hci_get_state() == HCI_STATE_OFF)
         for (unsigned i = 0; i < CORDIAL_LINKS; ++i)
             if (cordial_connections[i].used && cordial_connections[i].abandoned) finish(&cordial_connections[i]);
-    if (restarting && hci_get_state() == HCI_STATE_OFF) {
+    if (restarting && hci_get_state() == HCI_STATE_OFF && now >= restart_at) {
         restarting = false;
-        if (cordial_profiles_start(NULL)) cordial_emit_event(NULL, (cordial_event){ .kind = CORDIAL_FAILED, .code = CORDIAL_RADIO });
+        (void)cordial_profiles_start(NULL);
     }
 }
 void cordial_profiles_init(void *ctx, cordial_emit callback) {
@@ -1629,7 +1634,8 @@ void cordial_profiles_init(void *ctx, cordial_emit callback) {
     memset(early,0,sizeof early);
     memset(incoming,0,sizeof incoming);next_attempt=0;reconnect_count=0;
     auto_active=auto_started=auto_cancel=auto_dirty=auto_consumed=false;
-    auto_retry_at=0;
+    auto_retry_at=restart_at=0;
+    auto_delay_ms=restart_delay_ms=0;
     for (unsigned i = 0; i < CORDIAL_BLE_CONNECTIONS; ++i) security_waits[i].handle = HCI_CON_HANDLE_INVALID;
     memset(rpa_reports, 0, sizeof rpa_reports); rpa_read = NVM_NUM_DEVICE_DB_ENTRIES;
     l2cap_init(); sm_init(); gatt_client_init();
@@ -1673,5 +1679,10 @@ int cordial_profiles_start(const uint8_t *address) {
         memcpy(copy, address, sizeof copy);
         hci_set_bd_addr(copy);
     }
-    return hci_power_control(HCI_POWER_ON) ? CORDIAL_RADIO : CORDIAL_OK;
+    if (hci_power_control(HCI_POWER_ON)) {
+        restarting = true;
+        restart_at = now_ms + backoff(&restart_delay_ms, 250);
+        return CORDIAL_RADIO;
+    }
+    return CORDIAL_OK;
 }
