@@ -349,6 +349,9 @@ class BoardConfigTests(unittest.TestCase):
                 if backend == "esp-nimble":
                     self.assertIn("CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y\n", sdk)
                     self.assertIn("CONFIG_BT_NIMBLE_GATT_SERVER=y\n", sdk)
+                    self.assertIn("CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT=n\n", sdk)
+                else:
+                    self.assertNotIn("CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT", sdk)
                 for other in set(choices.values()) - {choice}:
                     self.assertIn(f"CONFIG_{other}=n\n", sdk)
                 self.assertEqual((out / "partitions.csv").read_text().splitlines()[1:],

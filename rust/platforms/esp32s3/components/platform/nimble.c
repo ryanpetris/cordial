@@ -28,6 +28,7 @@ void ble_gap_conn_foreach_handle(ble_gap_conn_foreach_handle_fn *,void *);
 _Static_assert(MYNEWT_VAL(BLE_GATTS),"HID peers require ATT server replies");
 
 _Static_assert(!MYNEWT_VAL(BLE_STATIC_TO_DYNAMIC),"custom IRK requires static NimBLE privacy state");
+_Static_assert(!MYNEWT_VAL(BLE_ENABLE_CONN_REATTEMPT),"Cordial owns connection retries");
 enum { SETTLE_IDLE, SETTLE_WAIT_PEER, SETTLE_RETRY, SETTLE_SUBMITTED };
 typedef struct {
     uint32_t token;
@@ -42,7 +43,7 @@ static link links[MYNEWT_VAL(BLE_MAX_CONNECTIONS)];
 static cordial_ble_emit emit;
 static QueueHandle_t commands;
 static struct ble_npl_event command_event;
-static uint64_t scan_id;
+static uint64_t scan_id, running_scan;
 static bool is_synced, scan_unresolved;
 static ble_addr_t reconnect_peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS) - 1];
 static bool reconnect_fast[sizeof reconnect_peers / sizeof *reconnect_peers];
@@ -54,11 +55,12 @@ static uint16_t auto_interval, auto_retry_interval;
 static struct ble_npl_callout incoming_timeout;
 static struct ble_npl_callout auto_retry;
 static struct ble_npl_callout lengthening_timer;
+static struct ble_npl_callout radio_wake, create_timeout;
 static ble_npl_time_t lengthening_deadline;
+static ble_npl_time_t create_deadline;
 static uint32_t auto_retry_deadline;
-static unsigned auto_retry_delay_ms;
-static bool auto_retry_pending;
-static void resume_radio(void);
+static unsigned auto_retry_delay_ms, radio_delay_ms;
+static bool auto_retry_pending, create_waiting;
 static void schedule_radio(void) { ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &command_event); }
 
 static void reject_incoming(void) {
@@ -105,6 +107,7 @@ static int stop_scan(void) {
         if (status) return status;
         scan_unresolved=false;
     }
+    running_scan=0;
     return 0;
 }
 // Remove controller privacy before deleting host keys, with no live target link.
@@ -124,15 +127,14 @@ static int unpair_view(const ble_addr_t *p) {
     return status;
 }
 static int start_scan(void) {
-    if (!scan_id || auto_active || ble_gap_disc_active()) return 0;
-    for(unsigned i=0;i<MYNEWT_VAL(BLE_MAX_CONNECTIONS);i++)
-        if(links[i].token && links[i].connection==BLE_HS_CONN_HANDLE_NONE) return 0;
+    if (ble_gap_disc_active()) return 0;
     int status=ble_hs_pvcy_set_resolve_enabled(0);
     if(status) return status;
     scan_unresolved=true;
     struct ble_gap_disc_params params={.itvl=0x60,.window=0x30,.filter_duplicates=1};
     status=ble_gap_disc(BLE_OWN_ADDR_PUBLIC,BLE_HS_FOREVER,&params,gap,NULL);
     if(status) (void)stop_scan();
+    else running_scan=scan_id;
     return status;
 }
 static ble_addr_t scan_identity(ble_addr_t raw) {
@@ -215,12 +217,14 @@ static uint8_t security_error(int status) {
 }
 static void fail(link *l,uint8_t code) {
     if (!l) return;
+    if(l->connection!=BLE_HS_CONN_HANDLE_NONE || l->started) {
+        // Keep the owner until GAP reports the end of the create or link.
+        l->error=code;l->closing=true;
+        if(l->connection!=BLE_HS_CONN_HANDLE_NONE)ble_gap_terminate(l->connection,BLE_ERR_REM_USER_CONN_TERM);
+        else (void)ble_gap_conn_cancel();
+        return;
+    }
     cordial_ble_event e={.kind=CORDIAL_BLE_DISCONNECTED,.token=l->token,.code=code};
-    if (l->connection!=BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(l->connection,BLE_ERR_REM_USER_CONN_TERM);
-    else if(l->started) ble_gap_conn_cancel();
-    // The physical disconnect callback retires an established link. Remember
-    // cancellation until then so late security events cannot admit it.
-    if (l->connection!=BLE_HS_CONN_HANDLE_NONE) { l->error=code;l->closing=true; return; }
     emit(&e); memset(l,0,sizeof(*l));
 }
 // GAP cancellation is asynchronous; auto_cancel tracks the pending completion.
@@ -238,10 +242,26 @@ static void clear_auto_retry(void) {
     auto_retry_delay_ms=0;
     auto_retry_interval=0;
 }
-static void radio_failed(void) {
-    clear_auto_retry();
-    cordial_ble_event e={.kind=CORDIAL_BLE_FAILED,.code=CORDIAL_BLE_RADIO};emit(&e);
-    scan_id=0;reconnect_count=0;
+static void wake_radio(struct ble_npl_event *event) {
+    (void)event;
+    schedule_radio();
+}
+static void create_timer_expired(struct ble_npl_event *event) {
+    if(ble_gap_conn_active()) {
+        ble_npl_callout_reset(&create_timeout,ble_npl_time_ms_to_ticks32(1000));
+        return;
+    }
+    wake_radio(event);
+}
+static void update_radio_wake(bool refused) {
+    if(!refused) {
+        if(radio_delay_ms)ble_npl_callout_stop(&radio_wake);
+        radio_delay_ms=0;
+        return;
+    }
+    if(!radio_delay_ms)radio_delay_ms=250;
+    else if(radio_delay_ms<4000)radio_delay_ms*=2;
+    ble_npl_callout_reset(&radio_wake,ble_npl_time_ms_to_ticks32(radio_delay_ms));
 }
 static bool resource_refusal(int status) {
     return status==BLE_HS_HCI_ERR(BLE_ERR_CONN_REJ_RESOURCES) ||
@@ -325,31 +345,63 @@ static int collect_handle(uint16_t handle,void *arg) {
     live->handles[live->count++]=handle;
     return live->count==MYNEWT_VAL(BLE_MAX_CONNECTIONS);
 }
-// NimBLE can drop a create without a completion if its reattempt fails, or
-// if a direct create's ACL closes before CONNECT.
-static void recover_create(void) {
-    bool direct=false;
+static link *started_link(void) {
     for(unsigned i=0;i<MYNEWT_VAL(BLE_MAX_CONNECTIONS);i++)
-        direct|=links[i].started && links[i].connection==BLE_HS_CONN_HANDLE_NONE;
-    if((!auto_active && !direct) || ble_gap_conn_active())return;
+        if(links[i].started && links[i].connection==BLE_HS_CONN_HANDLE_NONE)return &links[i];
+    return NULL;
+}
+static bool reconcile_create(void) {
+    if(!is_synced)return false;
+    link *direct=started_link();
+    bool owner=auto_active || direct, busy=ble_gap_conn_active();
+    bool waiting=false, refused=false;
+    if(busy && !owner) {
+        int status=ble_gap_conn_cancel();
+        refused=status && status!=BLE_HS_EALREADY && status!=BLE_HS_HCI_ERR(BLE_ERR_CMD_DISALLOWED);
+    }
     live_connections live={0};
     // A central ACL can exist before NimBLE delivers CONNECT.
     ble_hs_lock();
     ble_gap_conn_foreach_handle(collect_handle,&live);
     ble_hs_unlock();
-    for(unsigned i=0;i<live.count;i++)
-        if(!by_handle(live.handles[i]))return;
-    for(unsigned i=0;i<MYNEWT_VAL(BLE_MAX_CONNECTIONS);i++) {
-        link *l=&links[i];
-        if(!l->started || l->connection!=BLE_HS_CONN_HANDLE_NONE)continue;
-        // resume_radio reissues the create unless the link is closing.
-        l->started=false;
-        if(l->closing)fail(l,l->error);
+    for(unsigned i=0;i<live.count;i++) {
+        uint16_t handle=live.handles[i];
+        link *l=by_handle(handle);
+        if(handle==incoming.handle || (l && !l->closing))continue;
+        if(!l && owner && !busy) {
+            waiting=true;
+            // Bound feature exchange so a silent peer cannot hold the initiator.
+            if(!create_waiting) {
+                ble_npl_time_t ticks=ble_npl_time_ms_to_ticks32(5000);
+                create_deadline=ble_npl_time_get()+ticks;
+                ble_npl_callout_reset(&create_timeout,ticks);
+                create_waiting=true;
+            }
+            if((int32_t)(ble_npl_time_get()-create_deadline)<0) {
+                if(!ble_npl_callout_is_active(&create_timeout))
+                    ble_npl_callout_reset(&create_timeout,ble_npl_time_ms_to_ticks32(1000));
+                continue;
+            }
+            if(ble_npl_callout_is_active(&create_timeout))ble_npl_callout_stop(&create_timeout);
+        }
+        int status=ble_gap_terminate(handle,BLE_ERR_REM_USER_CONN_TERM);
+        refused|=status && status!=BLE_HS_EALREADY && status!=BLE_HS_ENOTCONN;
     }
-    if(!auto_active)return;
-    // The reason is unknown, so the retry keeps its interval.
-    delay_auto();
-    auto_active=auto_cancel=false;
+    if(!waiting && (create_waiting || (!busy && ble_npl_callout_is_active(&create_timeout)))) {
+        ble_npl_callout_stop(&create_timeout);
+        create_waiting=false;
+    }
+    if(busy || waiting)return refused;
+    if(direct) {
+        direct->started=false;
+        if(direct->closing)fail(direct,direct->error);
+    }
+    if(auto_active) {
+        // The reason is unknown, so the retry keeps its interval.
+        delay_auto();
+        auto_active=auto_cancel=false;
+    }
+    return refused;
 }
 static interval_load connection_load(uint16_t exclude) {
     interval_load load={0};
@@ -447,9 +499,10 @@ static void interval_updated(uint16_t handle,int status) {
     if(old && l->interval>old)retry_budget_changed();
 }
 
-static void resume_radio(void) {
-    if(!is_synced)return;
-    link *pending=NULL,*lengthening=NULL;
+static bool resume_radio(void) {
+    if(!is_synced)return false;
+    if((!scan_id || running_scan!=scan_id) && (ble_gap_disc_active() || scan_unresolved) && stop_scan())return true;
+    link *pending=started_link(),*lengthening=NULL;
     unsigned normal=0;
     bool pairing=false;
     for(unsigned i=0;i<MYNEWT_VAL(BLE_MAX_CONNECTIONS);i++) if(links[i].token) {
@@ -465,44 +518,32 @@ static void resume_radio(void) {
         if(!lengthening->settling)lengthening=NULL;
     }
     if(auto_active) {
-        if(!auto_cancel && (pending || scan_id || auto_dirty || !reconnect_count || auto_consumed)) {
-            if(cancel_auto())goto failed;
-        }
-        return;
+        if(pending || scan_id || auto_dirty || !reconnect_count)return cancel_auto()!=0;
+        return false;
     }
-    if(incoming.handle!=BLE_HS_CONN_HANDLE_NONE)return;
+    if(ble_gap_conn_active() || incoming.handle!=BLE_HS_CONN_HANDLE_NONE)return false;
     if(pending) {
-        if(pending->started || lengthening)return;
+        if(pending->started || lengthening)return false;
+        if(stop_scan())return true;
         ble_addr_t p=address(pending->peer);
         interval_load load=connection_load(BLE_HS_CONN_HANDLE_NONE);
         uint16_t desired=entitlement(load,pending->fast);
         bool fallback=pending->create_interval>desired;
         pending->create_interval=fallback ? pending->create_interval:desired;
         struct ble_gap_conn_params params=connection_params(pending->create_interval);
-        int status=stop_scan();
-        bool scan_blocked=status!=0;
-        if(!status)status=ble_gap_connect(BLE_OWN_ADDR_PUBLIC,&p,30000,&params,gap,(void *)(uintptr_t)pending->token);
+        int status=ble_gap_connect(BLE_OWN_ADDR_PUBLIC,&p,30000,&params,gap,(void *)(uintptr_t)pending->token);
         if(status) {
-            if(scan_blocked || !retry_direct(pending,status))fail(pending,CORDIAL_BLE_CONNECTION);
+            if(!retry_direct(pending,status))fail(pending,CORDIAL_BLE_CONNECTION);
             schedule_radio();
         }
         else pending->started=true;
-        return;
+        return false;
     }
-    if(scan_id) {
-        if(start_scan())goto failed;
-        return;
-    }
-    if(!reconnect_count || auto_consumed || normal+pairing>=MYNEWT_VAL(BLE_MAX_CONNECTIONS))return;
-    if(auto_retry_pending)return;
+    if(scan_id)return start_scan()!=0;
+    if(!reconnect_count || auto_consumed || normal+pairing>=MYNEWT_VAL(BLE_MAX_CONNECTIONS))return false;
+    if(auto_retry_pending)return false;
     // Finish the sole-link update before initiating a second link.
-    if(lengthening)return;
-    if(stop_scan())goto failed;
-    int status=ble_gap_wl_set(reconnect_peers,reconnect_count);
-    if(status)goto failed;
-    auto_dirty=false;
-    if(auto_attempt==UINT32_MAX)goto failed;
-    ++auto_attempt;
+    if(lengthening)return false;
     interval_load load=connection_load(BLE_HS_CONN_HANDLE_NONE);
     // A fast peer's entitlement is never slower than a normal peer's.
     bool fast=false;
@@ -510,14 +551,16 @@ static void resume_radio(void) {
     uint16_t desired=entitlement(load,fast);
     bool fallback=auto_retry_interval>desired;
     auto_interval=fallback ? auto_retry_interval:desired;
-    struct ble_gap_conn_params params=connection_params(auto_interval);
-    status=ble_gap_connect(BLE_OWN_ADDR_PUBLIC,NULL,BLE_HS_FOREVER,&params,auto_gap,(void *)(uintptr_t)auto_attempt);
-    if(defer_auto(status))return;
-    if(status)goto failed;
-    auto_active=true;
-    return;
-failed:
-    radio_failed();
+    int status=ble_gap_wl_set(reconnect_peers,reconnect_count);
+    if(!status) {
+        auto_dirty=false;
+        if(!++auto_attempt)++auto_attempt;
+        struct ble_gap_conn_params params=connection_params(auto_interval);
+        status=ble_gap_connect(BLE_OWN_ADDR_PUBLIC,NULL,BLE_HS_FOREVER,&params,auto_gap,(void *)(uintptr_t)auto_attempt);
+    }
+    if(!status)auto_active=true;
+    else if(!defer_auto(status))delay_auto();
+    return false;
 }
 static void security_ready(link *l) {
     if (!l || l->closing || !l->secure || !l->mtu_done) return;
@@ -581,22 +624,19 @@ static int timing_request(struct ble_gap_event *event,const link *direct) {
 }
 static int auto_gap(struct ble_gap_event *event,void *arg) {
     uint32_t attempt=(uint32_t)(uintptr_t)arg;
-    if(event->type==BLE_GAP_EVENT_REATTEMPT_COUNT) {
-        // NimBLE reissues the create after this callback returns. A pending
-        // cancellation ended with the old create.
-        if(attempt==auto_attempt && auto_active){auto_cancel=false;schedule_radio();}
-        return 0;
-    }
     if(event->type==BLE_GAP_EVENT_CONNECT && (attempt!=auto_attempt || !auto_active)) {
         if(!event->connect.status)ble_gap_terminate(event->connect.conn_handle,BLE_ERR_REM_USER_CONN_TERM);
+        schedule_radio();
         return 0;
     }
     // The ACL can disconnect during remote-version exchange, before NimBLE
     // reports CONNECT. Older accepted auto links retain their own callback ID.
     if(event->type==BLE_GAP_EVENT_DISCONNECT && attempt==auto_attempt && auto_active) {
-        auto_active=auto_cancel=false;
-        retry_budget_changed();
-        schedule_radio();
+        uint16_t handle=event->disconnect.conn.conn_handle;
+        if(handle!=incoming.handle && !by_handle(handle)) {
+            auto_active=auto_cancel=false;
+            delay_auto();
+        }
     }
     return gap(event,NULL);
 }
@@ -605,7 +645,7 @@ static int gap(struct ble_gap_event *event,void *arg) {
     switch (event->type) {
     case BLE_GAP_EVENT_DISC: {
         struct ble_hs_adv_fields fields;
-        if (!scan_id || !scan_unresolved || event->disc.addr.type>BLE_ADDR_RANDOM ||
+        if (!scan_id || running_scan!=scan_id || !scan_unresolved || event->disc.addr.type>BLE_ADDR_RANDOM ||
             ble_hs_adv_parse_fields(&fields,event->disc.data,event->disc.length_data)) return 0;
         cordial_ble_event e={.kind=CORDIAL_BLE_FOUND,.scan=scan_id,.peer=peer(scan_identity(event->disc.addr)),.address=peer(event->disc.addr),.rssi=event->disc.rssi,
             .code=event->disc.event_type==BLE_HCI_ADV_RPT_EVTYPE_ADV_IND || event->disc.event_type==BLE_HCI_ADV_RPT_EVTYPE_DIR_IND,
@@ -613,11 +653,6 @@ static int gap(struct ble_gap_event *event,void *arg) {
             .data=fields.name,.length=fields.name_len};emit(&e);return 0;
     }
     case BLE_GAP_EVENT_DISC_COMPLETE:
-        // Resolving-list updates stop discovery; NimBLE has released preemption
-        // before this callback. Resume only if scanning is still requested.
-        if(event->disc_complete.reason==BLE_HS_EPREEMPTED && start_scan()) {
-            cordial_ble_event e={.kind=CORDIAL_BLE_FAILED,.code=CORDIAL_BLE_RADIO};emit(&e);
-        }
         schedule_radio();return 0;
     case BLE_GAP_EVENT_CONNECT:
         if(!arg) {
@@ -626,39 +661,44 @@ static int gap(struct ble_gap_event *event,void *arg) {
             if(!event->connect.status) {
                 clear_auto_retry();
                 struct ble_gap_conn_desc desc;
-                if(!expected || incoming.attempt || next_attempt==UINT32_MAX ||
+                if(!expected || incoming.attempt ||
                    ble_gap_conn_find(event->connect.conn_handle,&desc)) {
                     ble_gap_terminate(event->connect.conn_handle,BLE_ERR_REM_USER_CONN_TERM);
                 } else {
-                    incoming.attempt=++next_attempt;incoming.handle=event->connect.conn_handle;
+                    if(!++next_attempt)++next_attempt;
+                    incoming.attempt=next_attempt;incoming.handle=event->connect.conn_handle;
                     incoming.fast=fast_reconnect_peer(&desc.peer_id_addr);
                     auto_consumed=true;
                     ble_npl_callout_reset(&incoming_timeout,ble_npl_time_ms_to_ticks32(5000));
                     cordial_ble_event e={.kind=CORDIAL_BLE_INCOMING,.number=incoming.attempt,.peer=peer(desc.peer_id_addr)};emit(&e);
                 }
-            } else defer_auto(event->connect.status);
+            } else if(!defer_auto(event->connect.status) && event->connect.status!=BLE_HS_EAPP &&
+                      event->connect.status!=BLE_HS_EPREEMPTED)delay_auto();
             // A completed initiation failure releases NimBLE's master state.
             // Keep waiting for eligible peers; host resets have reset_cb.
             schedule_radio();return 0;
         }
         if (!l) { if(!event->connect.status) ble_gap_terminate(event->connect.conn_handle,BLE_ERR_REM_USER_CONN_TERM);schedule_radio();return 0; }
+        l->started=false;
         if (event->connect.status) {
-            l->started=false;
-            if(!retry_direct(l,event->connect.status))fail(l,l->closing ? l->error:CORDIAL_BLE_CONNECTION);
+            if(l->closing)fail(l,l->error);
+            else if(event->connect.status!=BLE_HS_EPREEMPTED && !retry_direct(l,event->connect.status))
+                fail(l,CORDIAL_BLE_CONNECTION);
             schedule_radio();return 0;
         }
         l->connection=event->connect.conn_handle;
         connected(l);schedule_radio();return 0;
-    case BLE_GAP_EVENT_REATTEMPT_COUNT:
-        // NimBLE reissues the create after this callback returns.
-        if(l)schedule_radio();
-        return 0;
     case BLE_GAP_EVENT_DISCONNECT: {
+        schedule_radio();
+        if(l && l->started && l->connection==BLE_HS_CONN_HANDLE_NONE) {
+            l->started=false;
+            if(l->closing)fail(l,l->error);
+            return 0;
+        }
         if(incoming.handle==event->disconnect.conn.conn_handle) {
             incoming.attempt=0;incoming.handle=BLE_HS_CONN_HANDLE_NONE;auto_consumed=false;ble_npl_callout_stop(&incoming_timeout);
             retry_budget_changed();
         }
-        schedule_radio();
         l=by_handle(event->disconnect.conn.conn_handle);if (!l) return 0;
         finish_lengthening(l);
         retry_budget_changed();
@@ -792,9 +832,7 @@ static void command(const cordial_ble_command *c) {
         return;
     }
     if(c->kind==CORDIAL_BLE_RECONNECT) {
-        if(c->length/sizeof(cordial_ble_target)>sizeof reconnect_peers/sizeof *reconnect_peers || c->length%sizeof(cordial_ble_target)) {
-            cordial_ble_event e={.kind=CORDIAL_BLE_FAILED,.code=CORDIAL_BLE_CAPACITY};emit(&e);return;
-        }
+        if(c->length/sizeof(cordial_ble_target)>sizeof reconnect_peers/sizeof *reconnect_peers || c->length%sizeof(cordial_ble_target))return;
         reconnect_count=c->length/sizeof(cordial_ble_target);
         auto_retry_interval=0;
         if(!reconnect_count)clear_auto_retry();
@@ -825,7 +863,6 @@ static void command(const cordial_ble_command *c) {
     }
     if (c->kind==CORDIAL_BLE_SCAN) {
         scan_id=c->enabled ? c->scan:0;
-        if(stop_scan())radio_failed();
         return;
     }
     if(c->kind==CORDIAL_BLE_IMPORT || c->kind==CORDIAL_BLE_EXPORT) {
@@ -894,9 +931,7 @@ static void command(const cordial_ble_command *c) {
     if (!l || l->closing) { if(c->request) complete(c->request,BLE_HS_ENOTCONN);return; }
     if (c->kind==CORDIAL_BLE_ADOPT) { l->adopted=true;return; }
     if (c->kind==CORDIAL_BLE_DISCONNECT) {
-        l->closing=true;
-        if (l->connection==BLE_HS_CONN_HANDLE_NONE) { if (!l->started || ble_gap_conn_cancel()) fail(l,CORDIAL_BLE_OK); }
-        else ble_gap_terminate(l->connection,BLE_ERR_REM_USER_CONN_TERM);
+        fail(l,CORDIAL_BLE_OK);
         return;
     }
     if (c->kind==CORDIAL_BLE_REPLY) {
@@ -960,7 +995,7 @@ static bool changes_privacy(const cordial_ble_command *c) {
 }
 static void process_commands(struct ble_npl_event *event) {
     (void)event;cordial_ble_command c;
-    recover_create();
+    bool refused=reconcile_create();
     while (xQueuePeek(commands,&c,0)==pdTRUE) {
         if(is_synced && changes_privacy(&c)) {
             int status=0;
@@ -968,7 +1003,7 @@ static void process_commands(struct ble_npl_event *event) {
                 status=cancel_auto();
                 if(!status) {
                     // Keep this command queued until the initiator retires.
-                    return;
+                    goto wake;
                 }
             } else if(ble_gap_conn_active())status=BLE_HS_EBUSY;
             if(status) {
@@ -979,7 +1014,12 @@ static void process_commands(struct ble_npl_event *event) {
         xQueueReceive(commands,&c,0);
         command(&c);
     }
-    resume_radio();
+    refused|=resume_radio();
+wake:
+    update_radio_wake(refused);
+    // HCI can install an ACL without a GAP callback until feature exchange ends.
+    if(!ble_npl_callout_is_active(&create_timeout) && ble_gap_conn_active() && (auto_active || started_link()))
+        ble_npl_callout_reset(&create_timeout,ble_npl_time_ms_to_ticks32(1000));
 }
 static void synced(void) {
     int status=ble_hs_util_ensure_addr(0);
@@ -991,10 +1031,12 @@ static void synced(void) {
     emit(&e);
 }
 static void reset(int reason) {
-    (void)reason;is_synced=false;scan_id=0;scan_unresolved=false;
+    (void)reason;is_synced=false;scan_id=running_scan=0;scan_unresolved=false;
     reconnect_count=0;auto_active=auto_cancel=auto_dirty=auto_consumed=false;incoming.attempt=0;incoming.handle=BLE_HS_CONN_HANDLE_NONE;
     ble_npl_callout_stop(&incoming_timeout);
     ble_npl_callout_stop(&lengthening_timer);
+    ble_npl_callout_stop(&create_timeout);create_waiting=false;
+    update_radio_wake(false);
     clear_auto_retry();
     cordial_bonds_clear();
     bool stored=bonds(NULL);
@@ -1026,6 +1068,8 @@ int cordial_ble_start(cordial_ble_emit callback) {
     ble_npl_event_init(&command_event,process_commands,NULL);
     if(ble_npl_callout_init(&auto_retry,nimble_port_get_dflt_eventq(),auto_retry_expired,NULL))return CORDIAL_BLE_RADIO;
     if(ble_npl_callout_init(&lengthening_timer,nimble_port_get_dflt_eventq(),lengthening_expired,NULL))return CORDIAL_BLE_RADIO;
+    if(ble_npl_callout_init(&radio_wake,nimble_port_get_dflt_eventq(),wake_radio,NULL))return CORDIAL_BLE_RADIO;
+    if(ble_npl_callout_init(&create_timeout,nimble_port_get_dflt_eventq(),create_timer_expired,NULL))return CORDIAL_BLE_RADIO;
     ble_npl_callout_init(&incoming_timeout,nimble_port_get_dflt_eventq(),incoming_expired,NULL);
     ble_hs_cfg.sync_cb=synced;ble_hs_cfg.reset_cb=reset;ble_hs_cfg.store_status_cb=store_status;
     ble_hs_cfg.sm_io_cap=BLE_HS_IO_KEYBOARD_DISPLAY;ble_hs_cfg.sm_bonding=1;ble_hs_cfg.sm_sc=1;

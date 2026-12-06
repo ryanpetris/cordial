@@ -73,6 +73,7 @@ factory,app,factory,0x10000,{config['storage_offset'] - 0x10000:#x}
                        # can query our services even while we are the central.
                        "BT_NIMBLE_ROLE_PERIPHERAL": True, "BT_NIMBLE_GATT_SERVER": True,
                        "BT_NIMBLE_ROLE_BROADCASTER": False,
+                       "BT_NIMBLE_ENABLE_CONN_REATTEMPT": False,
                        "BT_NIMBLE_MAX_CONNECTIONS": ble_connections,
                        "BT_NIMBLE_MAX_BONDS": ble_devices + 1,
                        "BT_NIMBLE_NVS_PERSIST": False, "BT_NIMBLE_STATIC_TO_DYNAMIC": False})
