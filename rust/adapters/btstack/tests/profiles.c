@@ -62,7 +62,13 @@ static int can_send_cb(void *ctx){(void)ctx;return 0;}
 static int send_cb(void *ctx,uint8_t type,const uint8_t *data,uint16_t len){(void)ctx;(void)type;(void)data;(void)len;return 0;}
 static cordial_event last_event, previous_event;
 static bool reject_descriptor, reject_security;
-static int event_cb(void *ctx,const cordial_event *event){(void)ctx;previous_event=last_event;last_event=*event;return !((reject_descriptor && event->kind==CORDIAL_DESCRIPTOR) || (reject_security && event->kind==CORDIAL_SECURITY));}
+static unsigned disconnect_events;
+static int event_cb(void *ctx,const cordial_event *event){
+    (void)ctx;
+    previous_event=last_event;last_event=*event;
+    if(event->kind==CORDIAL_DISCONNECTED)++disconnect_events;
+    return !((reject_descriptor && event->kind==CORDIAL_DESCRIPTOR) || (reject_security && event->kind==CORDIAL_SECURITY));
+}
 static void scan_tokens_restart_duplicate_filtering(void) {
     ready=true;
     assert(cordial_profiles_scan(1,false,true)==CORDIAL_OK);
@@ -694,13 +700,56 @@ static void radio_restart_pacing(void) {
     // The fake power cycle leaves BTstack's pending request in place.
     assert(!gap_connect_cancel());
 
-    last_event.kind = 0;
-    restart();
-    tick(249);
+    ready = true;
+    cordial_link open_id = {.slot=0, .generation=8001};
+    cordial_link page_id = {.slot=1, .generation=8002};
+    cordial_peer open_peer = {.transport=CORDIAL_BLE, .address={34}};
+    cordial_peer page_peer = {.transport=CORDIAL_CLASSIC, .address={35}};
+    assert(!cordial_profiles_connect(open_id, open_peer, true, NULL));
+    le_complete(open_peer, 0x44);
+    cordial_connection *open = cordial_by_id(open_id);
+    cordial_connection *page = allocate(page_id, page_peer, false);
+    assert(open && open->handle == 0x44 && !open->closing && page);
+    page->cid = 0x73;
+    initiating[CORDIAL_CLASSIC] = page;
+    initiating_started[CORDIAL_CLASSIC] = page_acknowledged = page_live = true;
+    assert(!cordial_profiles_reconnect(&saved, 1));
+    resume_radio();
+    assert(auto_active && !auto_started);
+    incoming[2] = (cordial_incoming){.closing=true, .handle=0x45, .deadline=clock_ms+5000};
+
+    unsigned disconnects = disconnect_events;
+    hardware_error(0x01);
+    assert(open->abandoned && !open->ended && page->abandoned && !page->ended);
+    assert(!auto_active && !auto_started && !auto_cancel && !incoming[2].closing);
+    command_status(HCI_OPCODE_HCI_CREATE_CONNECTION, 0);
+    assert(!page_cancel && !page_live);
+    disconnected(0x44);
+    tick(0);
     assert(last_event.kind == CORDIAL_RESTARTING && restarting && power_offs == 2 && power_ons == 1);
+    assert(previous_event.kind == CORDIAL_DISCONNECTED && previous_event.link.generation == open_id.generation);
+    assert(disconnect_events == disconnects + 1 && page->ended);
     assert(cordial_profiles_reconnect(&saved, 1) == CORDIAL_BUSY);
+    tick(0);
+    assert(last_event.kind == CORDIAL_DISCONNECTED && last_event.link.generation == page_id.generation);
+    assert(disconnect_events == disconnects + 2 && !cordial_by_id(open_id) && !cordial_by_id(page_id));
+    assert(!gap_connect_cancel());
+
+    last_event.kind = 0;
+    tick(249);
+    uint64_t deadline = restart_at;
+    hardware_error(0x02);
+    tick(0);
+    assert(restarting && restart_at == deadline && !last_event.kind && power_offs == 2 && power_ons == 1);
     tick(1);
-    assert(!restarting && power_ons == 2);
+    assert(!restarting && power_ons == 2 && disconnect_events == disconnects + 2);
+
+    ready = true;
+    hardware_error(0x03);
+    tick(499);
+    assert(last_event.kind == CORDIAL_RESTARTING && restarting && power_offs == 3 && power_ons == 2);
+    tick(1);
+    assert(!restarting && power_ons == 3);
 
     cordial_connection *l = allocate((cordial_link){.slot=0, .generation=8000}, saved, false);
     assert(l);
@@ -710,7 +759,23 @@ static void radio_restart_pacing(void) {
     finish(l);
     restart();
     tick(0);
-    assert(last_event.kind == CORDIAL_RESTARTING && !restarting && power_offs == 3 && power_ons == 3);
+    assert(last_event.kind == CORDIAL_RESTARTING && !restarting && power_offs == 4 && power_ons == 4);
+
+    ready = true;
+    assert(!cordial_profiles_reconnect(&saved, 1));
+    resume_radio();
+    assert(auto_active && !auto_started);
+    cordial_profiles_stop();
+    tick(0);
+    assert(stopping && power_offs == 4);
+    last_event.kind = 0;
+    hardware_error(0x04);
+    tick(0);
+    assert(!stopping && !restarting && !last_event.kind && power_offs == 5 && power_ons == 4);
+    assert(!gap_connect_cancel());
+    hardware_error(0x05);
+    tick(4000);
+    assert(!restarting && !last_event.kind && power_offs == 5 && power_ons == 4);
 }
 
 static void power_on_retries(void) {

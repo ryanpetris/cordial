@@ -173,6 +173,23 @@ static void restart(void) {
     restart_at = now_ms + backoff(&restart_delay_ms, 0);
     restarting = restart_notice = true;
 }
+static void hardware_error(uint8_t error) {
+    (void)error;
+    HCI_STATE state = hci_get_state();
+    if (!ready && !stopping && !restarting && (state == HCI_STATE_OFF || state == HCI_STATE_HALTING)) return;
+    restart();
+    // BTstack retires the links on power-off even if the controller never answers.
+    // Clear initiation and cancellation flags so the drain does not wait and
+    // late replies cannot re-arm a cancel or restart a stopped radio.
+    auto_active = auto_started = auto_cancel = false;
+    le_resync = resync_sent = le_requeue = page_cancel = page_live = false;
+    initiating_started[CORDIAL_CLASSIC] = initiating_started[CORDIAL_BLE] = false;
+    for (unsigned i = 0; i < CORDIAL_LINKS; ++i) {
+        incoming[i].closing = false;
+        if (cordial_connections[i].used && !cordial_connections[i].ended)
+            cordial_connections[i].abandoned = true;
+    }
+}
 
 static bool peer_equal(cordial_peer a, cordial_peer b) {
     return a.transport == b.transport && a.random == b.random && !memcmp(a.address, b.address, 6);
@@ -1668,6 +1685,7 @@ void cordial_profiles_init(void *ctx, cordial_emit callback) {
 #ifdef ENABLE_CLASSIC
     gap_register_classic_connection_filter(accept_classic);
 #endif
+    hci_set_hardware_error_callback(hardware_error);
     early_hci_events.callback = early_hci_handler; hci_add_event_handler_for_security_manager(&early_hci_events);
     hci_events.callback = packet_handler; hci_add_event_handler(&hci_events);
     l2cap_events.callback = l2cap_handler; l2cap_add_event_handler(&l2cap_events);
