@@ -34,12 +34,12 @@ unsafe fn esp_random() -> u32 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
-mod platform {
-    pub unsafe fn cordial_esp_storage_capacity(
-        minimum: u32,
-        capacity: *mut u32,
-        addressable: *mut u32,
-    ) -> i32 {
+mod flash {
+    pub struct Capacity {
+        pub physical: u32,
+        pub addressable: u32,
+    }
+    pub fn capacity(minimum: u32) -> Result<Capacity, i32> {
         assert_eq!(minimum, super::board::MINIMUM_FLASH_BYTES);
         let detected = super::DETECTED
             .get()
@@ -50,13 +50,13 @@ mod platform {
             .max(detected)
             .max(minimum);
         super::DRIVER_SIZE.set(limit);
-        unsafe {
-            *capacity = detected;
-            *addressable = limit;
-        }
-        0
+        Ok(Capacity {
+            physical: detected,
+            addressable: limit,
+        })
     }
 }
+
 unsafe fn esp_partition_register_external(
     chip: *mut c_void,
     offset: usize,

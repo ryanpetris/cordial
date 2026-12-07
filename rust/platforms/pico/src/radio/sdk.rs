@@ -1,19 +1,96 @@
 use alloc::alloc::{alloc, dealloc};
 use cordial_btstack::transport::{Io, PACKET_BYTES, Packet};
-use core::alloc::Layout;
+use core::{
+    alloc::Layout,
+    ffi::{c_int, c_void},
+};
 use embassy_rp::{
     Peri,
     gpio::Pin,
+    pac,
     peripherals::{DMA_CH0, DMA_CH2, PIO0},
     pio::PioPin,
 };
 
+#[repr(C)]
+struct Cyw43 {
+    _private: [u8; 0],
+}
+
+// Match cyw43.h, cyw43_ll.h, cyw43_configport.h, and the SDK hardware headers.
 unsafe extern "C" {
-    fn cordial_radio_init(mac: *mut u8, fallback: *const u8, sys_hz: u32) -> i32;
-    fn cordial_radio_poll();
-    fn cordial_radio_led(pin: u32, value: bool) -> i32;
-    fn cyw43_bluetooth_hci_read(data: *mut u8, size: u32, len: *mut u32) -> i32;
-    fn cyw43_bluetooth_hci_write(data: *mut u8, size: usize) -> i32;
+    static mut cyw43_state: Cyw43;
+    static mut cyw43_poll: Option<unsafe extern "C" fn()>;
+    static mut cyw43_sleep: u32;
+    fn cyw43_init(state: *mut Cyw43);
+    fn cyw43_gpio_set(state: *mut Cyw43, pin: c_int, value: bool) -> c_int;
+    fn cyw43_bluetooth_hci_init() -> c_int;
+    fn cyw43_bluetooth_hci_read(data: *mut u8, size: u32, len: *mut u32) -> c_int;
+    fn cyw43_bluetooth_hci_write(data: *mut u8, size: usize) -> c_int;
+    fn busy_wait_us_32(us: u32);
+    fn busy_wait_us(us: u64);
+    fn cordial_radio_cached_mac() -> *const [u8; 6];
+    fn cordial_radio_reserve_resources(sys_hz: u32);
+}
+
+static mut FALLBACK_MAC: [u8; 6] = [0; 6];
+
+// Driver calls are synchronous on one cooperative executor. No driver
+// operation runs from an interrupt or the second core.
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_thread_enter() {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_thread_exit() {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_thread_lock_check() {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_post_poll_hook() {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_schedule_internal_poll_dispatch(_poll: Option<unsafe extern "C" fn()>) {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_bluetooth_hci_process() {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_delay_us(us: u32) {
+    unsafe { busy_wait_us_32(us) };
+}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_delay_ms(ms: u32) {
+    unsafe { busy_wait_us(u64::from(ms) * 1000) };
+}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_await_background_or_timeout_us(us: u32) {
+    unsafe { busy_wait_us_32(us) };
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn cyw43_hal_get_mac(_index: c_int, mac: *mut u8) {
+    // The driver already caches the OTP address. Reading it requires no bus command.
+    unsafe {
+        mac.cast::<[u8; 6]>()
+            .write(cordial_radio_cached_mac().read())
+    };
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn cyw43_hal_generate_laa_mac(_index: c_int, mac: *mut u8) {
+    unsafe { mac.cast::<[u8; 6]>().write(FALLBACK_MAC) };
+}
+
+// The radio firmware requires the WLAN transport, but the adapter has no IP
+// interface. These callbacks provide the driver's no-IP port.
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_cb_tcpip_init(_state: *mut Cyw43, _interface: c_int) {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_cb_tcpip_deinit(_state: *mut Cyw43, _interface: c_int) {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_cb_tcpip_set_link_up(_state: *mut Cyw43, _interface: c_int) {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_cb_tcpip_set_link_down(_state: *mut Cyw43, _interface: c_int) {}
+#[unsafe(no_mangle)]
+extern "C" fn cyw43_cb_process_ethernet(
+    _state: *mut c_void,
+    _interface: c_int,
+    _len: usize,
+    _data: *const u8,
+) {
 }
 
 // The SDK shared-bus downloader has temporary allocations. Keep them in the
@@ -51,12 +128,11 @@ impl Control {
     pub async fn led(&mut self, pin: u8, value: bool) {
         // Synchronous calls cannot overlap on the single-core executor.
         unsafe {
-            cordial_radio_led(pin.into(), value);
+            cyw43_gpio_set(&raw mut cyw43_state, pin.into(), value);
         }
     }
 }
 
-#[cfg(feature = "firmware")]
 pub async fn init(
     spawner: embassy_executor::Spawner,
     _pio: Peri<'static, PIO0>,
@@ -71,33 +147,53 @@ pub async fn init(
     io: &'static Io,
     unique: [u8; 8],
 ) -> Option<(Control, [u8; 6])> {
-    let mut mac = [0; 6];
-    // The consumed tokens reserve these resources for the C driver's lifetime.
-    let fallback = crate::services::fallback_wifi_address(unique);
-    if unsafe {
-        cordial_radio_init(
-            mac.as_mut_ptr(),
-            fallback.as_ptr(),
-            embassy_rp::clocks::clk_sys_freq(),
-        )
-    } != 0
-    {
-        return None;
-    }
+    // The consumed tokens reserve these resources for the driver's lifetime.
+    let mac = init_driver(crate::services::fallback_wifi_address(unique))?;
     spawner.spawn(transport_task(io).unwrap());
     Some((Control, mac))
+}
+
+fn init_driver(fallback: [u8; 6]) -> Option<[u8; 6]> {
+    unsafe {
+        FALLBACK_MAC = fallback;
+        cordial_radio_reserve_resources(embassy_rp::clocks::clk_sys_freq());
+        cyw43_init(&raw mut cyw43_state);
+        if cyw43_bluetooth_hci_init() != 0 {
+            return None;
+        }
+        Some(cordial_radio_cached_mac().read())
+    }
+}
+
+fn poll_driver(last_sleep: &mut u32) {
+    // Read the low word of the SDK's default microsecond timer.
+    #[cfg(feature = "rp2040")]
+    let now = pac::TIMER.timerawl().read();
+    #[cfg(not(feature = "rp2040"))]
+    let now = pac::TIMER0.timerawl().read();
+    unsafe {
+        if let Some(poll) = cyw43_poll {
+            // Match the upstream port's 50 ms sleep countdown while servicing
+            // the bus on every iteration of the radio task.
+            if now.wrapping_sub(*last_sleep) >= 50_000 {
+                cyw43_sleep = cyw43_sleep.saturating_sub(1);
+                *last_sleep = now;
+            }
+            poll();
+        }
+    }
 }
 
 // CYW43 requires a four-byte header and word-aligned, padded transfers.
 #[repr(align(4))]
 struct Buffer([u8; (PACKET_BYTES + 4).next_multiple_of(4)]);
 
-#[cfg(feature = "firmware")]
 #[embassy_executor::task]
 async fn transport_task(io: &'static Io) {
     use embassy_futures::select::{Either, select};
     use embassy_time::Timer;
     let mut buffer = Buffer([0; (PACKET_BYTES + 4).next_multiple_of(4)]);
+    let mut last_sleep = 0;
     loop {
         if let Either::First(packet) = select(io.next_outbound(), Timer::after_millis(1)).await {
             buffer.0.fill(0);
@@ -111,9 +207,7 @@ async fn transport_task(io: &'static Io) {
                 return;
             }
         }
-        unsafe {
-            cordial_radio_poll();
-        }
+        poll_driver(&mut last_sleep);
         // Drain the controller before waiting again. A timer between queued
         // packets would cap receive throughput at 1,000 packets per second.
         loop {

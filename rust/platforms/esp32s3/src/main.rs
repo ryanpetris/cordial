@@ -34,7 +34,7 @@ fn fatal() -> ! {
 }
 #[cfg(feature = "development")]
 fn bootloader() -> ! {
-    unsafe { sys::platform::cordial_esp_bootloader() }
+    cordial_esp32s3::platform::bootloader()
 }
 
 #[embassy_executor::task]

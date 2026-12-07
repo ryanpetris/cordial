@@ -2,7 +2,7 @@
 mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -40,23 +40,23 @@ const CONNECTED: [u8; 21] = [
 /// Answers ordinary commands until `opcode` is sent.
 fn until(radio: &mut Radio, io: &Io, opcode: u16) {
     for sequence in 0..80 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let packet = take(io).unwrap_or_else(|| panic!("controller never received {opcode:04x}"));
         let sent = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if sent == opcode {
             return;
         }
         reply(io, sent, sequence);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
     }
     panic!("controller never received {opcode:04x}");
 }
 /// Answers ordinary commands; LE initiation and scanning must not start.
 fn settle(radio: &mut Radio, io: &Io) {
     for sequence in 0..40 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let Some(packet) = take(io) else { return };
         let sent = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         assert_ne!(sent, 0x200d, "LE initiation while BLE is disabled");
@@ -64,20 +64,20 @@ fn settle(radio: &mut Radio, io: &Io) {
             assert_eq!(packet.data()[3], 0, "LE scanning while BLE is disabled");
         }
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         reply(io, sent, sequence);
     }
 }
 fn status(radio: &mut Radio, io: &Io, opcode: u16) {
     receive(io, &[0x0f, 4, 0, 1, opcode as u8, (opcode >> 8) as u8]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
 }
 fn cancel_completes(radio: &mut Radio, io: &Io) {
     until(radio, io, 0x200e);
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &CANCELLED);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
 }
 #[test]
 fn disabled_ble_neither_scans_nor_initiates_nor_admits() {
@@ -89,9 +89,12 @@ fn disabled_ble_neither_scans_nor_initiates_nor_admits() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || 0, || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || 0,
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     settle(&mut radio, io);
@@ -127,11 +130,11 @@ fn disabled_ble_neither_scans_nor_initiates_nor_admits() {
     radio.set_transport(Transport::Ble, false).unwrap();
     until(&mut radio, io, 0x200e);
     receive(io, &CONNECTED);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0x0c]);
     until(&mut radio, io, 0x0406);
     receive(io, &[0x0f, 4, 0, 1, 0x06, 0x04]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &[0x05, 4, 0, 0x40, 0, 0x16]);
     settle(&mut radio, io);
     assert!(radio.next_event().is_none(), "nothing is offered");

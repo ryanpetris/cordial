@@ -586,8 +586,6 @@ elif name == "dpkg-parsechangelog":
             ["test", "--locked", "--workspace", "--all-features"],
             ["clippy", "--locked", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]])
         self.assertTrue(all(c["cwd"] == str(self.root / "rust") for c in cargo))
-        self.assertTrue(any(c["args"] == ["tools/test_btstack.py"] and
-                            c["cwd"] == str(self.root / "rust") for c in calls))
         self.assertTrue(any(c["args"] == ["tools/check_protocol.py", "--base", "base-1.2.3",
                                           "--stable-base", "published"] for c in calls))
         self.assertTrue(any(c["args"] == ["lint", str(self.root / "proto"), "--config", "buf.yaml"]

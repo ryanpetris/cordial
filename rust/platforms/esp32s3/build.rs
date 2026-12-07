@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CORDIAL_VERSION");
     use std::{env, path::PathBuf, process::Command};
     embuild::espidf::sysenv::output();
+    println!("cargo:rustc-check-cfg=cfg(esp_idf_freertos_check_port_critical_compliance)");
     println!("cargo:rustc-link-arg=-Wl,--undefined=CORDIAL_METADATA");
     let development = std::env::var_os("CARGO_FEATURE_DEVELOPMENT").is_some();
     let production = std::env::var_os("CARGO_FEATURE_PRODUCTION").is_some();

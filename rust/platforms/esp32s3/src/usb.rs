@@ -1,5 +1,6 @@
 //! ESP-IDF owns PHY clocks and interrupt allocation; Embassy owns USB protocol
 //! and endpoint state. There is no second USB device stack.
+use crate::platform;
 use cordial_usb::completion::{
     CompleteDriver, Completion, OutHalt, reconfigure_endpoint, set_out_halt,
 };
@@ -9,7 +10,7 @@ use embassy_usb_driver::{
     Unsupported,
 };
 use embassy_usb_synopsys_otg::{self as otg, otg_v1::Otg};
-use esp_idf_sys::{self as sys, platform};
+use esp_idf_sys as sys;
 use std::{
     cell::UnsafeCell,
     ffi::c_void,
@@ -33,7 +34,7 @@ fn epoch(address: EndpointAddress) -> &'static AtomicU32 {
 }
 
 fn registers() -> Otg {
-    unsafe { Otg::from_ptr(platform::cordial_esp_usb_registers().cast()) }
+    unsafe { Otg::from_ptr(platform::usb_registers().cast()) }
 }
 
 fn set_global_out_nak(r: Otg) {
@@ -384,13 +385,12 @@ impl Peripheral {
         if TAKEN.swap(true, Ordering::AcqRel) {
             return Err(sys::ESP_ERR_INVALID_STATE);
         }
-        let status = unsafe { platform::cordial_esp_usb_phy() };
+        let status = platform::usb_phy();
         if status != sys::ESP_OK {
             return Err(status);
         }
         registers().gahbcfg().modify(|r| r.set_gint(false));
-        let status =
-            unsafe { platform::cordial_esp_usb_interrupt(Some(interrupt), std::ptr::null_mut()) };
+        let status = unsafe { platform::usb_interrupt(Some(interrupt), std::ptr::null_mut()) };
         if status != sys::ESP_OK {
             return Err(status);
         }
@@ -403,10 +403,7 @@ impl Peripheral {
     ) -> CompleteDriver<Driver<'d>, TransferCompletion> {
         let regs = registers();
         regs.gahbcfg().modify(|r| r.set_gint(false));
-        assert_eq!(
-            unsafe { platform::cordial_esp_usb_interrupt_enable(false) },
-            sys::ESP_OK
-        );
+        assert_eq!(platform::usb_interrupt_enable(false), sys::ESP_OK);
         for halt in &OUT_HALTS {
             halt.reset();
         }
@@ -464,10 +461,7 @@ impl<'d> embassy_usb_driver::Driver<'d> for Driver<'d> {
         bus.configure_as_device();
         bus.config_v5();
         registers().pcgcctl().write(|r| r.0 = 0);
-        assert_eq!(
-            unsafe { platform::cordial_esp_usb_interrupt_enable(true) },
-            sys::ESP_OK
-        );
+        assert_eq!(platform::usb_interrupt_enable(true), sys::ESP_OK);
         (bus, control)
     }
 }

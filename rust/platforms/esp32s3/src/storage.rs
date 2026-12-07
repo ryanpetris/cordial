@@ -36,18 +36,10 @@ fn partition(
     unsafe { p.as_ref() }.ok_or(Error::Layout)
 }
 pub fn open(identity: [u8; 32]) -> Result<Storage, Error> {
-    let mut capacity = 0;
-    let mut addressable = 0;
-    if unsafe {
-        sys::platform::cordial_esp_storage_capacity(
-            crate::board::MINIMUM_FLASH_BYTES,
-            &mut capacity,
-            &mut addressable,
-        )
-    } != sys::ESP_OK
-    {
-        return Err(Error::Io);
-    }
+    let detected =
+        crate::flash::capacity(crate::board::MINIMUM_FLASH_BYTES).map_err(|_| Error::Io)?;
+    let capacity = detected.physical;
+    let addressable = detected.addressable;
     let range = cordial_record_storage::flash_range(addressable)?;
     if range.start != crate::board::STORAGE_START {
         return Err(Error::Bounds);

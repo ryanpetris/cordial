@@ -1,7 +1,7 @@
 #![cfg(feature = "ffi")]
 mod common;
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -27,9 +27,12 @@ fn management_and_development_recovery_work_before_controller_start() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || 0, || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || 0,
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     let mut store = storage.handle();
     let mut app = Application::new(Build {
@@ -105,7 +108,7 @@ fn management_and_development_recovery_work_before_controller_start() {
             None => {}
             other => panic!("{other:?}"),
         }
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         assert!(radio.next_event().is_none());
         assert!(
             common::take(io).is_none(),

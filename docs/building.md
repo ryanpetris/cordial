@@ -235,7 +235,7 @@ just check
 
 `just check` runs three suites locally:
 
-1. `check-rust`: workspace tests (`--all-features`), Clippy (`--all-targets --all-features -- -D warnings`; install with `(cd rust && rustup component add clippy)`), and native BTstack C callback fixtures (`rust/tools/test_btstack.py`).
+1. `check-rust`: fetches the pinned BTstack source, runs workspace tests (`--all-features`, including process-isolated Rust fixtures against the real configured BTstack build for capacity, profiles, discovery, layouts, and saved security, and ESP Rust fixtures for NimBLE callbacks and flash), and runs Clippy (`--all-targets --all-features -- -D warnings`; install with `(cd rust && rustup component add clippy)`).
 2. `check-protocol`: `buf lint` and `buf breaking` against `buf.yaml` using [Buf 1.75.0](https://github.com/bufbuild/buf/releases/tag/v1.75.0) (`BUF` overrides the binary). Permanent handshake and retained serial revisions compare against every local release tag (overridable via `PROTOCOL_STABLE_BASE`); storage and migration IPC compare against the newest earlier ancestor release in the same application series (overridable via `PROTOCOL_BASE`).
 3. `check-tools`: Python unit tests under `tools/test_*.py` and `rust/tests/test_*.py`. Preference and packaging tests require `glib-compile-schemas`; Debian dependency-version tests require `dpkg` (run inside a Debian/Ubuntu container if absent on the host).
 

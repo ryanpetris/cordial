@@ -49,20 +49,23 @@ fn main() {
         "invalid board configuration"
     );
     if env::var_os("CARGO_FEATURE_FIRMWARE").is_some() {
+        let rp2350 = env::var_os("CARGO_FEATURE_RP2040").is_none();
+        let sdk_radio = env::var_os("CARGO_FEATURE_PICO_SDK_CYW43").is_some();
         let dependencies = root.join("tools/firmware_dependencies.py");
         println!("cargo:rerun-if-changed={}", dependencies.display());
-        let prepared = Command::new("python3")
-            .arg(&dependencies)
-            .args([
-                "--radio",
-                if env::var_os("CARGO_FEATURE_PICO_SDK_CYW43").is_some() {
-                    "pico-sdk-cyw43"
-                } else {
-                    "embassy-cyw43"
-                },
-            ])
-            .output()
-            .expect("prepare firmware dependencies");
+        let mut prepare = Command::new("python3");
+        prepare.arg(&dependencies).args([
+            "--radio",
+            if sdk_radio {
+                "pico-sdk-cyw43"
+            } else {
+                "embassy-cyw43"
+            },
+        ]);
+        if rp2350 {
+            prepare.arg("--rp2350");
+        }
+        let prepared = prepare.output().expect("prepare firmware dependencies");
         assert!(
             prepared.status.success(),
             "{}",
@@ -72,15 +75,15 @@ fn main() {
         // Both radio compositions use LittleFS's C string helpers.
         let target = env::var("TARGET").unwrap().replace(['-', '.'], "_");
         let compiler = env::var(format!("CC_{target}")).expect("ARM compiler");
-        let flags: &[&str] = if env::var_os("CARGO_FEATURE_RP2040").is_some() {
-            &["-mcpu=cortex-m0plus", "-mthumb"]
-        } else {
+        let flags: &[&str] = if rp2350 {
             &[
                 "-mcpu=cortex-m33",
                 "-mthumb",
                 "-mfloat-abi=hard",
                 "-mfpu=fpv5-sp-d16",
             ]
+        } else {
+            &["-mcpu=cortex-m0plus", "-mthumb"]
         };
         let output = Command::new(compiler)
             .args(flags)
@@ -95,11 +98,10 @@ fn main() {
             libc.parent().unwrap().display()
         );
         println!("cargo:rustc-link-lib=static=c_nano");
-        if env::var_os("CARGO_FEATURE_RP2040").is_none() {
+        if rp2350 {
             println!("cargo:rustc-link-arg=--wrap=memcpy");
         }
-        {
-            let paths: Vec<_> = paths.lines().take(2).collect();
+        if rp2350 || sdk_radio {
             let native = root.join("tools/pico_radio.py");
             println!("cargo:rerun-if-changed={}", native.display());
             println!(
@@ -111,14 +113,16 @@ fn main() {
                     .arg(native)
                     .arg(&config)
                     .arg(&out)
-                    .args(paths)
+                    .args(paths.lines().take(if sdk_radio { 2 } else { 1 }))
                     .status()
-                    .expect("build SDK radio")
+                    .expect("build Pico SDK components")
                     .success()
             );
             println!("cargo:rustc-link-search={}", out.join("radio").display());
-            println!("cargo:rustc-link-lib=static=cordial_flash");
-            if env::var_os("CARGO_FEATURE_PICO_SDK_CYW43").is_some() {
+            if rp2350 {
+                println!("cargo:rustc-link-lib=static=cordial_flash");
+            }
+            if sdk_radio {
                 println!("cargo:rustc-link-lib=static=cordial_radio");
             }
         }

@@ -2,7 +2,7 @@
 mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -34,13 +34,13 @@ fn selected_stack_initializes_through_public_profiles_and_record_callbacks() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(State::new(storage, io, now, fatal).unwrap()));
+    let state = Box::leak(Box::new(State::new(storage, io, now, fatal)));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut ready = false;
     let mut commands = Vec::new();
     for sequence in 0..160 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         while let Some(event) = radio.next_event() {
             match event {
                 Event::Ready => ready = true,
@@ -56,7 +56,7 @@ fn selected_stack_initializes_through_public_profiles_and_record_callbacks() {
         commands.push(opcode);
         assert_eq!(packet.len as usize, usize::from(packet.data()[2]) + 3);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         reply(io, opcode, sequence as u8);
     }
     assert!(
@@ -98,19 +98,19 @@ fn selected_stack_initializes_through_public_profiles_and_record_callbacks() {
     // until native cancel completion, then allow the slot to be used again.
     radio.disconnect(link);
     io.finish_outbound(true);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &[0x0f, 4, 0, 1, 0x0d, 0x20]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let cancel = take(io).expect("LE cancel connection command");
     assert_eq!(&cancel.data()[..2], &[0x0e, 0x20]);
     io.finish_outbound(true);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let mut cancelled = [0; 21];
     cancelled[..4].copy_from_slice(&[0x3e, 19, 1, 2]);
     receive(io, &cancelled);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     assert!(
         matches!(radio.next_event(), Some(Event::Disconnected { link: ended, error: None }) if ended == link)
     );

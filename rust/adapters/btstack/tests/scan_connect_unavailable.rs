@@ -2,7 +2,7 @@
 mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -36,16 +36,19 @@ fn unsupported_controller_query_reports_exclusive_before_ready() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || 0, || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || 0,
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     assert!(!radio.capabilities().ble_scan_and_connect);
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut ready = false;
     let mut queried = false;
     for sequence in 0..200 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         while let Some(event) = radio.next_event() {
             assert!(matches!(event, Event::Ready));
             ready = true;
@@ -54,7 +57,7 @@ fn unsupported_controller_query_reports_exclusive_before_ready() {
         assert_eq!(packet.kind, 1);
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if opcode == 0x201c {
             assert_eq!(packet.data(), &[0x1c, 0x20, 0], "query has no parameters");
             assert!(!ready && !radio.capabilities().ble_scan_and_connect);

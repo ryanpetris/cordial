@@ -3,7 +3,7 @@
 //! controller refusal changes the session's initiation policy.
 use super::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -61,14 +61,17 @@ fn start() -> (Radio, &'static Io) {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || 0, || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || 0,
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut ready = false;
     for sequence in 0..160 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         while let Some(event) = radio.next_event() {
             assert!(matches!(event, Event::Ready), "unexpected startup event");
             ready = true;
@@ -76,7 +79,7 @@ fn start() -> (Radio, &'static Io) {
         let Some(packet) = take(io) else { break };
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         reply(io, opcode, sequence);
     }
     assert!(ready);
@@ -91,12 +94,12 @@ fn start() -> (Radio, &'static Io) {
 /// A connection command other than the expected one, or a cancellation, fails.
 fn until(radio: &mut Radio, io: &Io, opcode: u16) -> Vec<u8> {
     for sequence in 0..80 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let packet = take(io).unwrap_or_else(|| panic!("controller never received {opcode:04x}"));
         let sent = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         let parameters = packet.data()[3..].to_vec();
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if sent == opcode {
             return parameters;
         }
@@ -105,14 +108,14 @@ fn until(radio: &mut Radio, io: &Io, opcode: u16) -> Vec<u8> {
             "{sent:04x} sent while waiting for {opcode:04x}"
         );
         reply(io, sent, sequence);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
     }
     panic!("controller never received {opcode:04x}");
 }
 /// Answers ordinary commands; a connection command must not be sent.
 fn settle(radio: &mut Radio, io: &Io) {
     for sequence in 0..40 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let Some(packet) = take(io) else { return };
         let sent = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         assert!(
@@ -120,13 +123,13 @@ fn settle(radio: &mut Radio, io: &Io) {
             "{sent:04x} sent before the other initiator finished"
         );
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         reply(io, sent, sequence);
     }
 }
 fn status(radio: &mut Radio, io: &Io, opcode: u16, status: u8) {
     receive(io, &[0x0f, 4, status, 1, opcode as u8, (opcode >> 8) as u8]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
 }
 fn page_timeout(radio: &mut Radio, io: &Io, expected: LinkId) {
     page_failure(radio, io, expected, PAGE_TIMEOUT);
@@ -136,14 +139,14 @@ fn page_failure(radio: &mut Radio, io: &Io, expected: LinkId, status: u8) {
     complete.extend(CLASSIC.address.iter().rev());
     complete.extend([1, 0]);
     receive(io, &complete);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     assert!(matches!(
         radio.next_event(),
         Some(Event::Disconnected { link: ended, error: Some(ErrorCode::ConnectionFailed) }) if ended == expected
     ));
 }
 fn quiet(radio: &mut Radio) {
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let event = radio.next_event();
     assert!(event.is_none(), "unexpected {:?}", event.map(|_| ()));
 }
@@ -172,7 +175,7 @@ pub fn page_during_le_creation() {
     // The host forgot the LE initiation; it is cancelled directly and kept.
     until(&mut radio, io, 0x200e);
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let mut cancelled = [0; 21];
     cancelled[..4].copy_from_slice(&[0x3e, 19, 1, 2]);
     receive(io, &cancelled);
@@ -193,9 +196,9 @@ pub fn page_during_le_creation() {
     radio.disconnect(link(0));
     until(&mut radio, io, 0x200e);
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &cancelled);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     assert!(matches!(
         radio.next_event(),
         Some(Event::Disconnected { link: ended, error: None }) if ended == link(0)
@@ -254,11 +257,11 @@ pub fn accept_list_during_page() {
     radio.reconnect(&[BLE.into(), OTHER_BLE.into()]).unwrap();
     until(&mut radio, io, 0x200e);
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let mut cancelled = [0; 21];
     cancelled[..4].copy_from_slice(&[0x3e, 19, 1, 2]);
     receive(io, &cancelled);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     until(&mut radio, io, 0x200d);
     status(&mut radio, io, 0x200d, COMMAND_DISALLOWED);
     quiet(&mut radio);
@@ -282,7 +285,7 @@ pub fn page_during_accept_list() {
     quiet(&mut radio);
     until(&mut radio, io, 0x200e);
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let mut cancelled = [0; 21];
     cancelled[..4].copy_from_slice(&[0x3e, 19, 1, 2]);
     receive(io, &cancelled);
@@ -311,7 +314,7 @@ pub fn failed_resync_restarts() {
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, COMMAND_DISALLOWED]);
     let mut restarting = false;
     for _ in 0..20 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         while let Some(event) = radio.next_event() {
             match event {
                 Event::Restarting(_) => restarting = true,
@@ -343,10 +346,10 @@ pub fn resync_race_keeps_the_link() {
             0x3e, 19, 1, 0, 0x40, 0, 0, 0, 6, 5, 4, 3, 2, 1, 0x18, 0, 0, 0, 0x48, 0, 0,
         ],
     );
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, COMMAND_DISALLOWED]);
     for _ in 0..10 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if let Some(event) = radio.next_event() {
             assert!(
                 !matches!(event, Event::Restarting(_) | Event::Disconnected { .. }),

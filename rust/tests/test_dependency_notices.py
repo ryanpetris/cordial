@@ -152,6 +152,60 @@ platform-only="=1.0.0"
                                       self.workspace / "platforms/esp32s3/Cargo.lock"),
                          {"common", "feature-only", "build-only"})
 
+    def test_pico_sdk_notices_follow_the_chip_and_radio_backend(self):
+        package = self.workspace / "platforms/pico"
+        self.package("platforms/pico", self.manifest.replace(
+            'selected=["dep:feature-only"]',
+            'rp2040=[]\nrp235xa=[]\nrp235xb=[]\nembassy-cyw43=[]\npico-sdk-cyw43=[]')
+            + '\n[workspace]\nresolver="3"\n')
+        self.cargo("generate-lockfile", "--manifest-path", package / "Cargo.toml")
+        self.env["CC_" + self.target.replace("-", "_")] = "cc"
+        cache = self.root / "native"
+        notice_root = self.root / "notices"
+        driver = cache / "cyw43-driver"
+        firmware = cache / "cyw43-firmware" / dependency_notices.deps.CONTROLLER_REVISION
+        for path in (
+            cache / "btstack/LICENSE",
+            cache / "btstack/3rd-party/micro-ecc/LICENSE.txt",
+            notice_root / "raspberry-pi-btstack.txt",
+            notice_root / "cyw43-permissive-binary-license-1.0.txt",
+            cache / "pico-sdk/LICENSE.TXT",
+            driver / "LICENSE",
+            driver / "firmware/README.md",
+            driver / "firmware/wb43439A0_7_95_49_00_combined.h",
+            driver / "firmware/cyw43_btfw_43439.h",
+            driver / "firmware/wifi_nvram_43439.h",
+            firmware / "LICENSE-permissive-binary-license-1.0.txt",
+            cache / "COPYING.NEWLIB",
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(path.name)
+
+        for chip, backend, sdk_components in (
+            ("rp2040", "embassy-cyw43", None),
+            ("rp2040", "pico-sdk-cyw43", "radio"),
+            ("rp235xa", "embassy-cyw43", "flash"),
+            ("rp235xa", "pico-sdk-cyw43", "flash and radio"),
+            ("rp235xb", "embassy-cyw43", "flash"),
+        ):
+            with (
+                self.subTest(chip=chip, backend=backend),
+                patch.object(dependency_notices.deps, "CACHE", cache),
+                patch.object(dependency_notices, "newlib_notice", return_value=cache / "COPYING.NEWLIB"),
+                tempfile.TemporaryDirectory(dir=self.root) as directory,
+                patch.object(dependency_notices.deps, "ROOT", self.workspace),
+            ):
+                output = Path(directory)
+                dependency_notices.record(["cargo"], "pico", [chip, backend], self.target, self.env, output)
+                native = json.loads((output / "dependencies.json").read_text())["native"]
+                names = {entry["name"] for entry in native}
+                self.assertEqual({name for name in names if name.startswith("Pico SDK")},
+                                 {f"Pico SDK {sdk_components} components"} if sdk_components else set())
+                self.assertEqual("CYW43 C driver" in names, backend == "pico-sdk-cyw43")
+                self.assertIn("CYW43439 controller assets", names)
+                self.assertIn("newlib C string helpers", names)
+                self.assertEqual((output / "notices/pico-sdk/LICENSE.TXT").is_file(), sdk_components is not None)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,9 +45,11 @@ def prepare_btstack():
 
 
 def prepare_sdk():
-    sdk = prepare_git("pico-sdk", "https://github.com/raspberrypi/pico-sdk.git", PICO_SDK_REVISION)
-    driver = prepare_git("cyw43-driver", "https://github.com/georgerobotics/cyw43-driver.git", CYW43_DRIVER_REVISION)
-    return sdk, driver
+    return prepare_git("pico-sdk", "https://github.com/raspberrypi/pico-sdk.git", PICO_SDK_REVISION)
+
+
+def prepare_driver():
+    return prepare_git("cyw43-driver", "https://github.com/georgerobotics/cyw43-driver.git", CYW43_DRIVER_REVISION)
 
 
 def prepare():
@@ -76,7 +78,13 @@ if __name__ == "__main__":
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--radio", choices=("embassy-cyw43", "pico-sdk-cyw43"))
     selection.add_argument("--btstack", action="store_true")
+    parser.add_argument("--rp2350", action="store_true")
     args = parser.parse_args()
-    paths = [prepare_btstack()] if args.btstack else (prepare_sdk() if args.radio == "pico-sdk-cyw43" else (*prepare_sdk(), *prepare()))
+    if args.btstack:
+        paths = [prepare_btstack()]
+    elif args.radio == "pico-sdk-cyw43":
+        paths = [prepare_sdk(), prepare_driver()]
+    else:
+        paths = [prepare_sdk(), *prepare()] if args.rp2350 else prepare()
     for path in paths:
         print(path)

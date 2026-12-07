@@ -8,9 +8,8 @@ use embassy_sync::{
 
 // Includes an ACL header but excludes the one-byte transport indicator.
 pub const PACKET_BYTES: usize = 1023;
-// BTstack builds receive events in place before the HCI packet. Its selected
-// configuration is checked against this capacity in c/runtime.c.
-const INCOMING_HEADROOM: usize = 8;
+// BTstack builds receive events in place before the HCI packet.
+pub(crate) const INCOMING_HEADROOM: usize = 8;
 pub struct Packet {
     pub kind: u8,
     pub len: u16,

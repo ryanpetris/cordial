@@ -7,7 +7,7 @@ include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
 
 use alloc::boxed::Box;
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::{Handle, Storage},
     transport::Io,
 };
@@ -53,7 +53,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 // CYW43's public vendor command programs the preserved Bluetooth address.
-unsafe extern "C" fn set_address(address: *const u8, command: *mut u8) {
+unsafe extern "C" fn set_address(address: *mut u8, command: *mut u8) {
     let address = unsafe { core::slice::from_raw_parts(address, 6) };
     let command = unsafe { core::slice::from_raw_parts_mut(command, 9) };
     command[..3].copy_from_slice(&[0x01, 0xfc, 0x06]);
@@ -216,15 +216,13 @@ async fn main_task(spawner: Spawner) {
     USB_IO.set_topology(topology);
     let store = Box::leak(Box::new(Storage::new(records)));
     let unique = identity.unique;
-    let state = Box::leak(Box::new(
-        State::new(store, &RADIO_IO, now, fatal).expect("radio state"),
-    ));
-    let chipset = Box::leak(Box::new(cordial_btstack::ffi::Chipset {
+    let state = Box::leak(Box::new(State::new(store, &RADIO_IO, now, fatal)));
+    let chipset = Box::leak(Box::new(cordial_btstack::sys::btstack_chipset_t {
         name: c"CYW43".as_ptr(),
         init: None,
         next_command: None,
-        set_baudrate: None,
-        set_address: Some(set_address),
+        set_baudrate_command: None,
+        set_bd_addr_command: Some(set_address),
     }));
     // This is the only host instance and owner for the lifetime of the board.
     let backend = unsafe { Backend::new(state, Some(chipset)) };

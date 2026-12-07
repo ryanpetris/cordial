@@ -82,10 +82,16 @@ def record(cargo, platform, features, target, env, output, sdk=None):
             "rijndael": "Public domain; Philip J. Erdelsky; 3rd-party/rijndael/rijndael.c header"})
     if platform == "pico":
         native[-1]["notices"].append(copy(deps.ROOT.parent / "notices/raspberry-pi-btstack.txt", "btstack/raspberry-pi.txt"))
-        pico = deps.CACHE / "pico-sdk"
-        native.append({"name": "Pico SDK flash components" if "embassy-cyw43" in features
-                       else "Pico SDK flash and radio components", "revision": deps.PICO_SDK_REVISION,
-                       "notices": [copy(pico / "LICENSE.TXT", "pico-sdk/LICENSE.TXT")]})
+        components = []
+        if "rp235xa" in features or "rp235xb" in features:
+            components.append("flash")
+        if "pico-sdk-cyw43" in features:
+            components.append("radio")
+        if components:
+            pico = deps.CACHE / "pico-sdk"
+            native.append({"name": f"Pico SDK {' and '.join(components)} components",
+                           "revision": deps.PICO_SDK_REVISION,
+                           "notices": [copy(pico / "LICENSE.TXT", "pico-sdk/LICENSE.TXT")]})
         if "embassy-cyw43" in features:
             firmware = deps.CACHE / "cyw43-firmware" / deps.CONTROLLER_REVISION
             native.append({"name": "CYW43439 controller assets", "revision": deps.CONTROLLER_REVISION,
@@ -103,9 +109,9 @@ def record(cargo, platform, features, target, env, output, sdk=None):
                                        copy(blobs / "README.md", "cyw43-driver/firmware-README.md"),
                                        copy(deps.ROOT.parent / "notices/cyw43-permissive-binary-license-1.0.txt",
                                             "cyw43-driver/LICENSE-permissive-binary-license-1.0.txt")]})
-            license = newlib_notice(compiler)
-            native.append({"name": "newlib C string helpers", "source": "https://sourceware.org/newlib/",
-                           "notices": [copy(license, "newlib/" + ("arm-gnu-toolchain-license.txt" if license.name == "license.txt" else license.name))]})
+        license = newlib_notice(compiler)
+        native.append({"name": "newlib C string helpers", "source": "https://sourceware.org/newlib/",
+                       "notices": [copy(license, "newlib/" + ("arm-gnu-toolchain-license.txt" if license.name == "license.txt" else license.name))]})
     if sdk:
         paths = [sdk / "LICENSE"]
         # Preserve the SDK's supplied notices, including components used only by

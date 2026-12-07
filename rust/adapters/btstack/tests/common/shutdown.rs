@@ -1,6 +1,6 @@
 use super::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -32,7 +32,7 @@ fn pump(
     failures: &mut usize,
 ) {
     for sequence in 0..160 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         while let Some(event) = radio.next_event() {
             if let Event::Failed(error) = event {
                 assert_eq!(error, ErrorCode::StorageFailed);
@@ -41,7 +41,7 @@ fn pump(
         }
         let Some(packet) = take(io) else { break };
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if packet.kind != 1 {
             continue;
         }
@@ -55,13 +55,13 @@ fn pump(
                 "never disconnect an invalid handle"
             );
             receive(io, &[0x0f, 4, 0, 1, 0x06, 0x04]);
-            radio.poll();
+            embassy_futures::block_on(radio.poll());
             receive(io, &[0x05, 4, 0, 0x40, 0, 0x16]);
         } else if opcode == 0x200e {
             // Create wins the cancellation race. The late physical connection
             // must still be disconnected while ordinary callbacks are blocked.
             receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0x0c]);
-            radio.poll();
+            embassy_futures::block_on(radio.poll());
             le_connected(io);
         } else if matches!(
             opcode,
@@ -90,9 +90,12 @@ pub fn pending_create(classic_page: bool) {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || NOW.load(Relaxed), || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || NOW.load(Relaxed),
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut commands = Vec::new();

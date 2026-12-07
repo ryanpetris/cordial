@@ -1,11 +1,11 @@
 use crate::{Store, fatal, now};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::{Handle, Storage},
     transport::Io,
 };
-use cordial_esp32s3::controller;
 use cordial_core::model::errors::ErrorCode as Error;
+use cordial_esp32s3::controller;
 
 static IO: Io = Io::new();
 pub type Radio = Backend<Store>;
@@ -21,12 +21,11 @@ pub fn spawn(spawner: embassy_executor::Spawner) {
 }
 pub fn new(store: Store) -> (Radio, Records, Wake) {
     let store = Box::leak(Box::new(Storage::new(store)));
-    let state = Box::leak(Box::new(
-        State::new(store, &IO, now, fatal).expect("Bluetooth owner"),
-    ));
+    let state = Box::leak(Box::new(State::new(store, &IO, now, fatal)));
     (unsafe { Backend::new(state, None) }, store.handle(), state)
 }
 pub async fn changed(wake: Wake) {
+    wake.poll();
     wake.changed().await;
 }
 pub fn start(radio: &mut Radio, _: &mut Records) -> Result<(), Error> {

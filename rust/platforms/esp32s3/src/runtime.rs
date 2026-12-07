@@ -1,10 +1,11 @@
 //! One Embassy executor inside the platform's existing FreeRTOS task. Wakes
 //! use native task notifications, including when USB interrupts wake a future.
+use crate::platform;
 use critical_section::Mutex;
 use embassy_executor::{Spawner, raw::Executor};
 use embassy_time_driver::Driver;
 use embassy_time_queue_utils::Queue;
-use esp_idf_sys::{self as sys, platform};
+use esp_idf_sys as sys;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -15,16 +16,16 @@ struct Critical;
 critical_section::set_impl!(Critical);
 unsafe impl critical_section::Impl for Critical {
     unsafe fn acquire() -> critical_section::RawRestoreState {
-        unsafe { platform::cordial_esp_critical_enter() };
+        unsafe { platform::critical_enter() };
     }
     unsafe fn release(_: critical_section::RawRestoreState) {
-        unsafe { platform::cordial_esp_critical_exit() };
+        unsafe { platform::critical_exit() };
     }
 }
 
 #[unsafe(no_mangle)]
 fn __pender(context: *mut ()) {
-    unsafe { platform::cordial_esp_wake(context.cast()) };
+    unsafe { platform::wake(context.cast()) };
 }
 
 struct Time {
@@ -87,14 +88,12 @@ pub fn run(init: impl FnOnce(Spawner)) -> ! {
         sys::ESP_OK
     );
     critical_section::with(|cs| TIME.handle.borrow(cs).set(handle));
-    let executor = Box::leak(Box::new(Executor::new(unsafe {
-        platform::cordial_esp_current_task().cast()
-    })));
+    let executor = Box::leak(Box::new(Executor::new(platform::current_task().cast())));
     init(executor.spawner());
     loop {
         unsafe {
             executor.poll();
-            platform::cordial_esp_wait();
+            platform::wait();
         }
     }
 }

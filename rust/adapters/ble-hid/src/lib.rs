@@ -238,10 +238,9 @@ impl<H: Host> Backend<H> {
     /// retried by the next call.
     fn reconcile(&mut self) -> Result<(), Error> {
         let mut result = self.apply_reconnect();
-        if self.ble {
-            return result;
-        }
-        if let Some((attempt, _)) = self.incoming.take() {
+        if !self.ble
+            && let Some((attempt, _)) = self.incoming.take()
+        {
             self.decline = Some(attempt);
         }
         if let Some(attempt) = self.decline {
@@ -249,6 +248,9 @@ impl<H: Host> Backend<H> {
                 Ok(()) => self.decline = None,
                 Err(error) => result = result.and(Err(error)),
             }
+        }
+        if self.ble {
+            return result;
         }
         if self.scanning {
             match self.host.scan(0, false) {
@@ -301,12 +303,12 @@ impl<H: Host> Backend<H> {
         link.unsent = self.host.disconnect(link.token).is_err();
     }
     pub async fn poll(&mut self) {
-        if self.ready {
+        if self.ready || self.decline.is_some() {
             // Failures are retried on the next poll.
             let _ = self.reconcile();
         }
         // Pairing security can emit both an observation and a newly saved bond.
-        while self.incoming.is_none() && self.events.len() + 2 <= EVENTS {
+        while self.events.len() + 2 <= EVENTS {
             let Some(event) = self.host.next_event() else {
                 break;
             };
@@ -336,10 +338,10 @@ impl<H: Host> Backend<H> {
             }
         }
     }
-    async fn event(&mut self, event: NativeEvent) {
-        let (token, request) = match &event {
+    async fn event(&mut self, mut event: NativeEvent) {
+        let (token, request) = match &mut event {
             NativeEvent::Incoming { attempt, peer } => {
-                if !self.ble {
+                if !self.ble || self.incoming.is_some() {
                     self.decline = Some(*attempt);
                     // A failed decline is retried on the next poll.
                     let _ = self.reconcile();
@@ -363,9 +365,14 @@ impl<H: Host> Backend<H> {
             }
             NativeEvent::Restarting(error) => {
                 self.ready = false;
+                if let Some((attempt, _)) = self.incoming.take() {
+                    self.decline = Some(attempt);
+                    let _ = self.reconcile();
+                }
+                self.events.retain(|e| !matches!(e, Event::Incoming { .. }));
                 // A submitted CONNECT may still be waiting on the host's
                 // queue when reset retires its own links. Cancel it too.
-                for slot in 0..4 {
+                for slot in 0..self.links.len() {
                     if let Some(mut link) = self.links[slot].take() {
                         self.close(&mut link, *error);
                         self.links[slot] = Some(link);
@@ -376,7 +383,12 @@ impl<H: Host> Backend<H> {
             }
             NativeEvent::Failed(error) => {
                 self.ready = false;
-                for slot in 0..4 {
+                if let Some((attempt, _)) = self.incoming.take() {
+                    self.decline = Some(attempt);
+                    let _ = self.reconcile();
+                }
+                self.events.retain(|e| !matches!(e, Event::Incoming { .. }));
+                for slot in 0..self.links.len() {
                     if let Some(mut link) = self.links[slot].take() {
                         self.close(&mut link, *error);
                         self.links[slot] = Some(link);
@@ -396,11 +408,11 @@ impl<H: Host> Backend<H> {
             } => {
                 self.events.push_back(Event::Found {
                     scan: *scan,
-                    address: Some(*address),
+                    address: *address,
                     peer: *peer,
                     connectable: *connectable,
                     kind: *kind,
-                    name: name.clone(),
+                    name: core::mem::take(name),
                     rssi: Some(*rssi),
                 });
                 return;

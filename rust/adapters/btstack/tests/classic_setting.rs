@@ -2,7 +2,7 @@
 mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -32,7 +32,7 @@ const CLASSIC: Peer = Peer {
 fn pump(radio: &mut Backend<support::Store>, io: &Io) -> Vec<u8> {
     let mut written = Vec::new();
     for sequence in 0..160 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let Some(packet) = take(io) else { break };
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         assert_ne!(opcode, 0x0405, "no page while Classic is off");
@@ -41,7 +41,7 @@ fn pump(radio: &mut Backend<support::Store>, io: &Io) -> Vec<u8> {
             written.push(packet.data()[3]);
         }
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         reply(io, opcode, sequence);
     }
     written
@@ -56,9 +56,12 @@ fn classic_starts_off_and_follows_the_setting() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || 0, || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || 0,
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let written = pump(&mut radio, io);
@@ -93,11 +96,11 @@ fn classic_starts_off_and_follows_the_setting() {
     let mut written = Vec::new();
     let mut cancelled = false;
     for sequence in 0..40 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let Some(packet) = take(io) else { break };
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if opcode == 0x0c1a {
             written.push(packet.data()[3]);
         }
@@ -108,7 +111,7 @@ fn classic_starts_off_and_follows_the_setting() {
             let mut complete = vec![0x0e, 10, 1, 0x08, 0x04, 0];
             complete.extend(address);
             receive(io, &complete);
-            radio.poll();
+            embassy_futures::block_on(radio.poll());
             let mut ended = vec![0x03, 11, 0x02, 0, 0];
             ended.extend(address);
             ended.extend([1, 0]);
@@ -142,15 +145,15 @@ fn classic_starts_off_and_follows_the_setting() {
     receive(io, &connected);
     let mut disconnected = false;
     for sequence in 0..40 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let Some(packet) = take(io) else { break };
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if opcode == 0x0406 {
             assert_eq!(&packet.data()[3..5], &[0x41, 0]);
             receive(io, &[0x0f, 4, 0, 1, 0x06, 0x04]);
-            radio.poll();
+            embassy_futures::block_on(radio.poll());
             receive(io, &[0x05, 4, 0, 0x41, 0, 0x16]);
             disconnected = true;
             break;
@@ -168,14 +171,14 @@ fn classic_starts_off_and_follows_the_setting() {
 }
 fn page(radio: &mut Backend<support::Store>, io: &Io) {
     for sequence in 0..40 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let packet = take(io).expect("page");
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if opcode == 0x0405 {
             receive(io, &[0x0f, 4, 0, 1, 5, 4]);
-            radio.poll();
+            embassy_futures::block_on(radio.poll());
             return;
         }
         reply(io, opcode, sequence);

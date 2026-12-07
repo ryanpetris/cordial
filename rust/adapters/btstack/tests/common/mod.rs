@@ -62,16 +62,16 @@ pub fn reply(io: &Io, opcode: u16, sequence: u8) {
 /// Turns Classic on and answers the scan-enable write it causes.
 #[cfg(feature = "ffi")]
 pub fn enable_classic<S: cordial_core::storage::RecordStore>(
-    radio: &mut cordial_btstack::backend::Backend<S>,
+    radio: &mut cordial_btstack::combined::Backend<S>,
     io: &Io,
 ) {
     use cordial_core::{bluetooth::Bluetooth, model::identifiers::Transport};
     radio.set_transport(Transport::Classic, true).unwrap();
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let packet = take(io).expect("scan enable write");
     assert_eq!(packet.data(), &[0x1a, 0x0c, 1, 2], "page scan only");
     io.finish_outbound(true);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     reply(io, 0x0c1a, 0);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
 }

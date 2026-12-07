@@ -2,7 +2,7 @@
 mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -30,16 +30,19 @@ fn controller_support_allows_discovery_and_accept_list_initiation_together() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || 0, || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || 0,
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     assert!(!radio.capabilities().ble_scan_and_connect);
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut ready = false;
     let mut queried = false;
     for sequence in 0..200 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         while let Some(event) = radio.next_event() {
             assert!(matches!(event, Event::Ready));
             ready = true;
@@ -48,7 +51,7 @@ fn controller_support_allows_discovery_and_accept_list_initiation_together() {
         assert_eq!(packet.kind, 1);
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if opcode == 0x201c {
             assert_eq!(packet.data(), &[0x1c, 0x20, 0], "query has no parameters");
             assert!(!ready && !radio.capabilities().ble_scan_and_connect);
@@ -69,7 +72,7 @@ fn controller_support_allows_discovery_and_accept_list_initiation_together() {
     radio.reconnect(&[peer.into()]).unwrap();
     let (mut scanning, mut connecting) = (false, false);
     for sequence in 0..40 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let Some(packet) = take(io) else { break };
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         assert_ne!(
@@ -80,7 +83,7 @@ fn controller_support_allows_discovery_and_accept_list_initiation_together() {
             scanning = packet.data()[3] == 1;
         }
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if opcode == 0x200d {
             assert_eq!(packet.data()[7], 1);
             connecting = true;
@@ -94,7 +97,7 @@ fn controller_support_allows_discovery_and_accept_list_initiation_together() {
     for enabled in [false, true] {
         radio.scan(2, false, enabled).unwrap();
         for sequence in 0..20 {
-            radio.poll();
+            embassy_futures::block_on(radio.poll());
             let Some(packet) = take(io) else { break };
             let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
             assert_ne!(opcode, 0x200e);
@@ -103,7 +106,7 @@ fn controller_support_allows_discovery_and_accept_list_initiation_together() {
                 scanning = packet.data()[3] == 1;
             }
             io.finish_outbound(true);
-            radio.poll();
+            embassy_futures::block_on(radio.poll());
             reply(io, opcode, sequence);
         }
         assert_eq!(scanning, enabled);

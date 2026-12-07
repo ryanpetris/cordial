@@ -243,7 +243,6 @@ check-rust:
     cd rust
     cargo test --locked --workspace --all-features
     cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-    $PYTHON tools/test_btstack.py
 
 check-tools:
     JUST={{ quote(just_executable()) }} $PYTHON -m unittest discover -s tools -p 'test_*.py'

@@ -2,9 +2,9 @@
 mod embassy;
 #[cfg(feature = "embassy-cyw43")]
 pub use embassy::*;
-#[cfg(feature = "pico-sdk-cyw43")]
+#[cfg(all(feature = "pico-sdk-cyw43", feature = "firmware"))]
 mod sdk;
-#[cfg(feature = "pico-sdk-cyw43")]
+#[cfg(all(feature = "pico-sdk-cyw43", feature = "firmware"))]
 pub use sdk::*;
 
 #[cfg(all(feature = "embassy-cyw43", feature = "pico-sdk-cyw43"))]

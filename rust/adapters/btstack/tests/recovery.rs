@@ -2,7 +2,7 @@
 mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -70,11 +70,11 @@ fn scan_enable(commands: &[(u16, Vec<u8>)]) -> impl Iterator<Item = u8> + '_ {
 }
 fn pump(radio: &mut Backend<support::Store>, io: &Io, trace: &mut Trace) {
     for sequence in 0..160 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         trace.drain_events(radio);
         let Some(packet) = take(io) else { break };
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if packet.kind != 1 {
             continue;
         }
@@ -88,7 +88,7 @@ fn pump(radio: &mut Backend<support::Store>, io: &Io, trace: &mut Trace) {
             let handle = u16::from_le_bytes([params[0], params[1]]);
             receive(io, &[0x0f, 4, if handle == 0x41 { 0 } else { 2 }, 1, 6, 4]);
             if handle == 0x41 {
-                radio.poll();
+                embassy_futures::block_on(radio.poll());
                 receive(io, &[0x05, 4, 0, 0x41, 0, 0x16]);
             }
         } else if matches!(
@@ -113,7 +113,7 @@ fn hardware_error_during_initialization(radio: &mut Backend<support::Store>, io:
     assert_eq!(trace.ready, 0);
 
     receive(io, &[0x10, 0x01, 0x02]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     trace.drain_events(radio);
     assert_eq!((trace.restarting, trace.ready), (1, 0));
 }
@@ -163,14 +163,14 @@ fn hardware_error_with_open_link(radio: &mut Backend<support::Store>, io: &Io) {
     assert_eq!(unsafe { hci_get_state() }, HCI_HALTING);
     assert!(trace.disconnected.is_empty());
     NOW.fetch_add(2, Relaxed);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     trace.drain_events(radio);
     assert_ne!(unsafe { hci_get_state() }, HCI_HALTING);
     assert_eq!(trace.disconnected, [link]);
     assert_eq!(trace.ready, 0);
 
     NOW.fetch_add(2000, Relaxed);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     assert_eq!(unsafe { hci_get_state() }, HCI_INITIALIZING);
     trace.silent = false;
     pump(radio, io, &mut trace);
@@ -193,9 +193,12 @@ fn failed_le_connection_recovers_through_public_restart_and_preserves_bonds() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || NOW.load(Relaxed), || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || NOW.load(Relaxed),
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     hardware_error_during_initialization(&mut radio, io);

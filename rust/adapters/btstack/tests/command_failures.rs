@@ -2,7 +2,7 @@
 mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -21,7 +21,7 @@ mod support {
     ));
 }
 fn command(radio: &mut Backend<support::Store>, io: &Io, expected: u16, status: u8) {
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let packet = take(io).expect("native controller command");
     assert_eq!(packet.kind, 1);
     assert_eq!(
@@ -32,12 +32,12 @@ fn command(radio: &mut Backend<support::Store>, io: &Io, expected: u16, status: 
         assert_eq!(&packet.data()[16..20], &[6, 0, 6, 0]);
     }
     io.finish_outbound(true);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(
         io,
         &[0x0f, 4, status, 1, expected as u8, (expected >> 8) as u8],
     );
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
 }
 #[test]
 fn connection_command_failures_end_only_their_attempt() {
@@ -49,14 +49,17 @@ fn connection_command_failures_end_only_their_attempt() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || 0, || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || 0,
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut ready = false;
     for sequence in 0..160 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         while let Some(event) = radio.next_event() {
             match event {
                 Event::Ready => ready = true,
@@ -66,7 +69,7 @@ fn connection_command_failures_end_only_their_attempt() {
         let Some(packet) = take(io) else { break };
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         reply(io, opcode, sequence);
     }
     assert!(ready);
@@ -130,17 +133,17 @@ fn connection_command_failures_end_only_their_attempt() {
     command(&mut radio, io, 0x200d, 0);
     // User cancellation retains the native non-reset path.
     radio.disconnect(next);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let cancel = take(io).unwrap();
     assert_eq!(&cancel.data()[..2], &[0x0e, 0x20]);
     io.finish_outbound(true);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let mut complete = [0; 21];
     complete[..4].copy_from_slice(&[0x3e, 19, 1, 2]);
     receive(io, &complete);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     assert!(
         matches!(radio.next_event(), Some(Event::Disconnected { link, error: None }) if link == next)
     );
@@ -153,9 +156,9 @@ fn connection_command_failures_end_only_their_attempt() {
             "ordinary cancellation must not reset Bluetooth"
         );
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         reply(io, opcode, sequence);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         assert!(radio.next_event().is_none());
     }
     radio
@@ -195,19 +198,19 @@ fn connection_command_failures_end_only_their_attempt() {
     // Reconnecting can first refresh the native resolving list.
     let mut retried = false;
     for sequence in 0..40 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let packet = take(io).expect("retry controller command");
         let opcode = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if opcode == 0x200d {
             receive(io, &[0x0f, 4, 0x09, 1, 0x0d, 0x20]);
-            radio.poll();
+            embassy_futures::block_on(radio.poll());
             retried = true;
             break;
         }
         reply(io, opcode, sequence);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
     }
     assert!(retried);
     assert!(matches!(

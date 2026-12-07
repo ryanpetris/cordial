@@ -1,5 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
+#[cfg(feature = "ffi")]
+mod bindings;
 #[path = "../../tools/bluetooth_config.rs"]
 mod bluetooth_config;
 
@@ -54,16 +56,43 @@ fn main() {
         "ATT generation failed: {}",
         String::from_utf8_lossy(&generated.stderr)
     );
+    // The ATT compiler emits a private C array. Use the same bytes for the Rust owner.
+    let header = std::fs::read_to_string(output.join("host.h")).expect("read local ATT database");
+    let initializer = header
+        .split_once("profile_data[] =")
+        .expect("ATT array")
+        .1
+        .split_once('{')
+        .expect("ATT initializer")
+        .1
+        .split_once('}')
+        .expect("ATT end")
+        .0;
+    let bytes: Vec<u8> = initializer
+        .lines()
+        .flat_map(|line| line.split("//").next().unwrap().split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            if let Some(hex) = value.strip_prefix("0x") {
+                u8::from_str_radix(hex, 16)
+            } else {
+                value.parse()
+            }
+            .expect("ATT byte")
+        })
+        .collect();
+    std::fs::write(output.join("host.bin"), bytes).expect("write local ATT database");
     let mut build = cc::Build::new();
+    let includes = [PathBuf::from("c"), output.clone(), source.join("src")];
+    let classic = env::var_os("CARGO_FEATURE_CLASSIC").is_some();
     build
         .std("c11")
         .opt_level_str("s")
         .warnings(true)
         .flag("-ffunction-sections")
         .flag("-fdata-sections")
-        .include("c")
-        .include(output)
-        .include(source.join("src"))
+        .includes(&includes)
         .include(source.join("3rd-party/micro-ecc"))
         .include(source.join("3rd-party/rijndael"))
         .define("ENABLE_BLE", None);
@@ -97,27 +126,20 @@ fn main() {
         println!("cargo:rerun-if-changed={}", source.join(path).display());
         build.file(source.join(path));
     }
-    if env::var_os("CARGO_FEATURE_CLASSIC").is_some() {
+    if classic {
         build.define("ENABLE_CLASSIC", None);
         println!(
             "cargo:rerun-if-changed={}",
             source.join("src/classic/hid_host.c").display()
         );
-        build.file("c/classic_output.c");
         for path in ["src/classic/sdp_client.c", "src/classic/sdp_util.c"] {
             println!("cargo:rerun-if-changed={}", source.join(path).display());
             build.file(source.join(path));
         }
     }
-    build
-        .files([
-            "c/runtime.c",
-            "c/profiles.c",
-            "c/gatt.c",
-            "c/information.c",
-            "c/bond_db.c",
-        ])
-        .compile("cordial_btstack");
+    #[cfg(feature = "ffi")]
+    bindings::generate(&mut build, &output, &includes, classic);
+    build.compile("cordial_btstack");
     if env::var("TARGET").unwrap().starts_with("thumb") {
         let output = build
             .get_compiler()

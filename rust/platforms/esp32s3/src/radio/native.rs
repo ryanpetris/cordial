@@ -22,8 +22,6 @@ pub fn start(radio: &mut Radio, store: &mut Records) -> Result<(), Error> {
     let identity = embassy_futures::block_on(cordial_core::identity::Identity::load(store))
         .map_err(|_| Error::StorageFailed)?
         .ok_or(Error::StorageFailed)?;
-    unsafe {
-        esp_idf_sys::platform::cordial_ble_identity(identity.0[40..].as_ptr());
-    }
+    cordial_esp32s3::ble::identity(identity.0[40..].try_into().unwrap());
     radio.start()
 }

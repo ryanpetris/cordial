@@ -1,7 +1,7 @@
 //! Closing links whose end the host never reports.
 use super::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -41,22 +41,22 @@ fn link(slot: u8, generation: u64) -> LinkId {
 /// Answers ordinary commands until `opcode` is sent.
 fn until(radio: &mut Radio, io: &Io, opcode: u16) {
     for sequence in 0..80 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let packet = take(io).unwrap_or_else(|| panic!("controller never received {opcode:04x}"));
         let sent = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         if sent == opcode {
             return;
         }
         reply(io, sent, sequence);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
     }
     panic!("controller never received {opcode:04x}");
 }
 fn settle(radio: &mut Radio, io: &Io) {
     for sequence in 0..40 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         let Some(packet) = take(io) else { return };
         if packet.kind != 1 {
             io.finish_outbound(true);
@@ -64,7 +64,7 @@ fn settle(radio: &mut Radio, io: &Io) {
         }
         let sent = u16::from_le_bytes([packet.data()[0], packet.data()[1]]);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         reply(io, sent, sequence);
     }
 }
@@ -77,9 +77,12 @@ fn start() -> (Radio, &'static Io) {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || NOW.load(Relaxed), || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || NOW.load(Relaxed),
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     settle(&mut radio, io);
@@ -123,7 +126,7 @@ pub fn stuck_page() {
         .unwrap();
     until(&mut radio, io, 0x0405);
     receive(io, &[0x0f, 4, 0, 1, 0x05, 0x04]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     radio.disconnect(link(0, 1));
     until(&mut radio, io, 0x0408);
     receive(io, &[0x0e, 10, 1, 0x08, 0x04, 0x02, 0, 0, 0, 0, 0, 0]);
@@ -151,7 +154,7 @@ pub fn stuck_le_cancel() {
     radio.connect(link(1, 3), BLE.into(), true, None).unwrap();
     until(&mut radio, io, 0x200d);
     receive(io, &[0x0f, 4, 0, 1, 0x0d, 0x20]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     radio.disconnect(link(1, 3));
     until(&mut radio, io, 0x200e);
     receive(io, &[0x0e, 4, 1, 0x0e, 0x20, 0]);
@@ -165,7 +168,7 @@ pub fn stuck_accept_list_cancel() {
     radio.reconnect(&[BLE.into()]).unwrap();
     until(&mut radio, io, 0x200d);
     receive(io, &[0x0f, 4, 0, 1, 0x0d, 0x20]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     // Disabling BLE cancels accept-list initiation.
     radio.set_transport(Transport::Ble, false).unwrap();
     until(&mut radio, io, 0x200e);
@@ -203,7 +206,7 @@ pub fn cancel_before_acknowledgement() {
         .unwrap();
     until(&mut radio, io, 0x0405);
     radio.disconnect(link(0, 1));
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     assert!(
         take(io).is_none(),
         "nothing to cancel before the controller runs the page"
@@ -215,13 +218,13 @@ pub fn cancel_before_acknowledgement() {
     let mut cancelled = vec![0x0e, 10, 1, 0x08, 0x04, 0];
     cancelled.extend(address);
     receive(io, &cancelled);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let mut complete = vec![0x03, 11, 0x02, 0, 0];
     complete.extend(address);
     complete.extend([1, 0]);
     receive(io, &complete);
     settle(&mut radio, io);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     assert!(matches!(
         radio.next_event(),
         Some(Event::Disconnected { link: ended, .. }) if ended == link(0, 1)

@@ -1,6 +1,6 @@
 #pragma once
 #ifndef __ASSEMBLER__
-// Rust startup copies .data into RAM before flash commands disable XIP.
+// Rust startup copies SDK routines marked for RAM along with .data.
 #define __not_in_flash(group) __attribute__((section(".data." group)))
 #include <stddef.h>
 void *cordial_radio_alloc(size_t size);

@@ -2,7 +2,7 @@
 mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -34,13 +34,13 @@ fn cancellation_removes_a_key_persisted_before_authentication_completes() {
         || 42,
     ))
     .unwrap();
-    let state = Box::leak(Box::new(State::new(storage, io, now, fatal).unwrap()));
+    let state = Box::leak(Box::new(State::new(storage, io, now, fatal)));
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut ready = false;
     let mut commands = Vec::new();
     for sequence in 0..160 {
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         while let Some(event) = radio.next_event() {
             match event {
                 Event::Ready => ready = true,
@@ -56,7 +56,7 @@ fn cancellation_removes_a_key_persisted_before_authentication_completes() {
         commands.push(opcode);
         assert_eq!(packet.len as usize, usize::from(packet.data()[2]) + 3);
         io.finish_outbound(true);
-        radio.poll();
+        embassy_futures::block_on(radio.poll());
         reply(io, opcode, sequence as u8);
     }
     assert!(
@@ -77,20 +77,20 @@ fn cancellation_removes_a_key_persisted_before_authentication_completes() {
     };
     common::enable_classic(&mut radio, io);
     radio.connect(link, peer.into(), true, None).unwrap();
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let create = take(io).unwrap();
     eprintln!("Create opcode {:02x?}", &create.data()[..2]);
     io.finish_outbound(true);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &[0x0f, 4, 0, 1, 5, 4]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     receive(io, &[0x03, 0x0b, 0, 0x40, 0, 6, 5, 4, 3, 2, 1, 1, 0]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     let mut key = vec![0x18, 0x17, 6, 5, 4, 3, 2, 1];
     key.extend([0x55; 16]);
     key.push(0);
     receive(io, &key);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     assert_eq!(
         block_on(radio.bonds()).unwrap(),
         vec![peer],
@@ -98,7 +98,7 @@ fn cancellation_removes_a_key_persisted_before_authentication_completes() {
     );
     radio.disconnect(link);
     receive(io, &[0x05, 4, 0, 0x40, 0, 0x16]);
-    radio.poll();
+    embassy_futures::block_on(radio.poll());
     while let Some(event) = radio.next_event() {
         if let Event::Disconnected { link, error } = event {
             eprintln!("Disconnected {link:?}: {error:?}");

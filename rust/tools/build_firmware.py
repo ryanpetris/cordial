@@ -258,6 +258,9 @@ def build(config_path, profile, output, clippy=False):
     else:
         platform = "pico"
         gcc = tool("arm-none-eabi-gcc")
+        # The Embassy radio image needs size optimization to fit the 1 MiB firmware partition.
+        if config["radio_backend"] == "embassy-cyw43" and config["firmware_bytes"] == 1024 * 1024:
+            env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "z"
         features = [config["feature"], config["radio_backend"], profile, "firmware"]
         cargo, extra = ["cargo"], []
     env[f"CC_{triple.replace('-', '_').replace('.', '_')}"] = str(gcc)

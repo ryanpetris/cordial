@@ -15,7 +15,7 @@ development = ["cordial-core/development"]
 # The development commands under the debug profile, whose version has a -debug suffix.
 debug = ["development"]
 production = []
-btstack = ["dep:cordial-btstack"]
+btstack = ["dep:cordial-btstack", "dep:cordial-ble-hid"]
 esp-nimble = ["dep:cordial-ble-hid"]
 firmware = []
 
@@ -25,6 +25,7 @@ path = "src/main.rs"
 required-features = ["firmware"]
 
 [dependencies]
+cordial-esp-platform = { path = "../../adapters/esp-platform" }
 cordial-record-storage = { path = "../../adapters/record-storage" }
 embedded-storage-async = "=0.4.2"
 cordial-core = { path = "../../crates/cordial-core" }
@@ -51,7 +52,7 @@ esp_idf_components = ["main", "platform", "driver", "esp_timer", "esp_driver_gpi
 
 [[package.metadata.esp-idf-sys.extra_components]]
 component_dirs = ["components/platform"]
-bindings_header = "components/platform/platform.h"
+bindings_header = "components/platform/bindings.h"
 bindings_module = "platform"
 
 [profile.release]

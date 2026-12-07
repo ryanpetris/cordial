@@ -32,8 +32,8 @@ pub enum Event {
     Restarting(Error),
     Found {
         scan: u64,
-        /// Address used to establish this advertised connection.
-        address: Peer,
+        /// On-air address, absent for identity-only presence reports.
+        address: Option<Peer>,
         peer: Peer,
         connectable: bool,
         kind: cordial_core::bluetooth::DeviceKind,

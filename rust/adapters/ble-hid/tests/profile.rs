@@ -802,12 +802,34 @@ fn live_security_updates_preserve_unknown_properties_without_repairing() {
 }
 
 #[test]
+fn discovery_moves_the_native_name() {
+    let (mut b, state) = setup(false);
+    let name: Box<str> = "Keyboard".into();
+    let pointer = name.as_ptr();
+    state.borrow_mut().events.push_back(Raw::Found {
+        kind: cordial_core::model::link::DeviceKind::Unknown,
+        address: Some(PEER),
+        connectable: true,
+        scan: 1,
+        peer: PEER,
+        name,
+        rssi: -40,
+    });
+    block_on(b.poll());
+    let Some(Event::Found { name, .. }) = b.next_profile_event() else {
+        panic!("discovery");
+    };
+    assert_eq!(&*name, "Keyboard");
+    assert_eq!(name.as_ptr(), pointer);
+}
+
+#[test]
 fn pairing_security_waits_for_room_for_both_events() {
     let (mut b, state) = setup(false);
     for _ in 0..7 {
         state.borrow_mut().events.push_back(Raw::Found {
             kind: cordial_core::model::link::DeviceKind::Unknown,
-            address: PEER,
+            address: Some(PEER),
             connectable: true,
             scan: 1,
             peer: PEER,
@@ -2210,4 +2232,80 @@ fn adopted_reserve_accepts_encryption_but_rejects_pairing_and_keeps_bond_on_clos
     assert!(state.borrow().forgotten.is_empty());
     assert_eq!(state.borrow().bonds, [PEER]);
     assert!(!state.borrow().log.contains(&("promote", 0)));
+}
+
+#[test]
+fn identity_presence_preserves_the_absent_on_air_address() {
+    let (mut b, state) = setup(false);
+    state.borrow_mut().events.push_back(Raw::Found {
+        kind: cordial_core::model::link::DeviceKind::Unknown,
+        address: None,
+        connectable: true,
+        scan: 1,
+        peer: PEER,
+        name: "".into(),
+        rssi: -40,
+    });
+    block_on(b.poll());
+    assert!(matches!(
+        b.next_profile_event(),
+        Some(Event::Found {
+            address: None,
+            peer: PEER,
+            connectable: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn radio_failure_closes_the_last_shared_slot() {
+    for failure in [
+        Raw::Restarting(Error::ConnectionFailed),
+        Raw::Failed(Error::RadioUnavailable),
+    ] {
+        let (mut backend, state) = setup(true);
+        let link = LinkId {
+            slot: (cordial_core::devices::ACTIVE_CONNECTIONS - 1) as u8,
+            ..LINK
+        };
+        backend.connect(link, PEER.into(), false, None).unwrap();
+        state.borrow_mut().events.push_front(failure);
+        block_on(backend.poll());
+        assert!(matches!(
+            backend.next_profile_event(),
+            Some(Event::Restarting(_) | Event::Failed(_))
+        ));
+        assert!(
+            matches!(backend.next_profile_event(), Some(Event::Disconnected { link: ended, .. }) if ended == link)
+        );
+        assert!(backend.next_profile_event().is_none());
+    }
+}
+
+#[test]
+fn radio_faults_pass_an_unanswered_incoming_offer() {
+    for failure in [
+        Raw::Restarting(Error::ConnectionFailed),
+        Raw::Failed(Error::StorageFailed),
+    ] {
+        let (mut backend, state) = setup(true);
+        state.borrow_mut().events.extend([
+            Raw::Incoming {
+                attempt: 77,
+                peer: PEER,
+            },
+            failure,
+        ]);
+        block_on(backend.poll());
+        assert!(matches!(
+            backend.next_profile_event(),
+            Some(Event::Restarting(_) | Event::Failed(_))
+        ));
+        assert_eq!(state.borrow().incoming, [(77, None)]);
+        assert_eq!(
+            backend.incoming(77, Some(LINK), None),
+            Err(Error::NotConnected)
+        );
+    }
 }

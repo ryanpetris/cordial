@@ -1,7 +1,7 @@
 #![cfg(feature = "ffi")]
 mod common;
 use cordial_btstack::{
-    backend::{Backend, State},
+    combined::{Backend, State},
     storage::Storage,
     transport::Io,
 };
@@ -65,9 +65,12 @@ fn a_transient_security_root_read_failure_never_regenerates_persisted_identity()
         data: data.clone(),
         fail_once: true,
     })));
-    let state = Box::leak(Box::new(
-        State::new(storage, io, || 0, || std::process::abort()).unwrap(),
-    ));
+    let state = Box::leak(Box::new(State::new(
+        storage,
+        io,
+        || 0,
+        || std::process::abort(),
+    )));
     let mut radio = unsafe { Backend::new(state, None) };
     assert_eq!(
         radio.start(Some([2, 3, 4, 5, 6, 7])),

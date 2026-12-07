@@ -7,20 +7,23 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-ffi = []
+ffi = ["dep:bindgen", "dep:cordial-ble-hid"]
 classic = []
 
 [dependencies]
 embassy-sync = "=0.8.0"
 embassy-futures = "=0.1.2"
 cordial-core.workspace = true
+cordial-ble-hid = { path = "../ble-hid", optional = true }
 heapless = { version = "=0.9.3", default-features = false }
 
 [build-dependencies]
+bindgen = { version = "=0.70.1", default-features = false, features = ["experimental", "runtime"], optional = true }
 cc = "=1.10.0"
 serde_json.workspace = true
 
 [dev-dependencies]
+aes = { version = "=0.9.3", default-features = false }
 critical-section = { version = "=1.2.0", features = ["std"] }
 cordial-core = { workspace = true, features = ["development"] }
 cordial-protocol.workspace = true
