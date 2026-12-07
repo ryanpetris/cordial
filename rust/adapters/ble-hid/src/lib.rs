@@ -390,6 +390,8 @@ impl<H: Host> Backend<H> {
             NativeEvent::Ready => {
                 // The restarted host holds no accept list, scan, or offer.
                 self.reconnect.clear();
+                // The application recomputes the accept list after restoring bonds.
+                self.wanted.clear();
                 self.scanning = false;
                 self.decline = None;
                 self.ready = true;

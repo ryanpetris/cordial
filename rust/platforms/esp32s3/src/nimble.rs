@@ -1,6 +1,6 @@
 //! GAP and GATT run on the NimBLE host task. Command submission and the
 //! Service Changed fence are shared with the application task.
-use crate::{ble::*, bonds};
+use crate::{ble::*, bonds, native};
 use cordial_ble_hid::native::{ATT_DATABASE_OUT_OF_SYNC, ChangeFence, service_changed};
 use cordial_esp_platform::{
     bonds::Direction,
@@ -321,7 +321,7 @@ fn ticks(ms: u32) -> u32 {
     unsafe { sys::npl_freertos_time_ms_to_ticks(ms, &mut ticks) };
     ticks
 }
-fn schedule() {
+pub(crate) fn schedule() {
     unsafe {
         sys::npl_freertos_eventq_put(
             sys::nimble_port_get_dflt_eventq(),
@@ -773,6 +773,7 @@ impl Host {
     fn reset_radio(&mut self) {
         // Let NimBLE retire the live ACLs and resynchronize the controller.
         if self.synced {
+            native::invalidate_sync();
             self.synced = false;
             unsafe { sys::ble_hs_sched_reset(sys::BLE_HS_ECONTROLLER as i32) };
         }
@@ -2437,10 +2438,18 @@ unsafe extern "C" fn process_commands(_: *mut sys::ble_npl_event) {
 }
 #[inline(never)]
 fn process_queued_commands(c: &mut Command) {
-    let mut refused = with_host(Host::reconcile);
+    let reset = native::take_reset_request();
+    let mut refused = !native::discarding_commands() && with_host(Host::reconcile);
     let queue = COMMANDS.load(Ordering::Acquire);
     let mut waiting = false;
     while unsafe { idf::xQueuePeek(queue, (c as *mut Command).cast(), 0) } == 1 {
+        if native::discards_command(c.kind) {
+            unsafe { idf::xQueueReceive(queue, (c as *mut Command).cast(), 0) };
+            if matches!(u32::from(c.kind), IMPORT | EXPORT | FORGET) {
+                bond_complete(c, sys::BLE_HS_ENOTSYNCED as i32);
+            }
+            continue;
+        }
         let status = with_host(|h| {
             if h.synced && h.changes_privacy(c) {
                 if h.auto_active {
@@ -2477,6 +2486,15 @@ fn process_queued_commands(c: &mut Command) {
                 with_host(|h| h.command(c));
             }
         }
+    }
+    if reset {
+        if native::discarding_commands() {
+            with_host(Host::reset_radio);
+        }
+        return;
+    }
+    if native::discarding_commands() {
+        return;
     }
     with_host(|h| {
         if !waiting {
@@ -2540,6 +2558,7 @@ unsafe extern "C" fn synced() {
     });
 }
 unsafe extern "C" fn reset(_: i32) {
+    native::invalidate_sync();
     with_host(|h| {
         h.synced = false;
         h.security.fill_with(|| None);
@@ -2694,4 +2713,4 @@ pub fn promote(token: u32) {
 
 #[cfg(all(test, not(target_os = "espidf")))]
 #[path = "../../../adapters/esp-platform/tests/support/nimble_cases.rs"]
-mod tests;
+pub(crate) mod tests;

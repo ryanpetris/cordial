@@ -3,7 +3,7 @@ use crate::mock::{self, Connection, Target};
 use std::sync::{Mutex, MutexGuard};
 
 static TEST: Mutex<()> = Mutex::new(());
-fn setup() -> MutexGuard<'static, ()> {
+pub(crate) fn setup() -> MutexGuard<'static, ()> {
     let guard = TEST.lock().unwrap_or_else(|e| e.into_inner());
     mock::with(|s| *s = mock::State::default());
     FENCES.lock(|f| f.borrow_mut().fill((0, ChangeFence::new())));
@@ -14,6 +14,7 @@ fn setup() -> MutexGuard<'static, ()> {
     COMMAND_EVENT.store(ptr::dangling_mut(), Ordering::Release);
     HOST.with_borrow_mut(|h| *h = Some(Box::new(Host::new().unwrap())));
     with_host(|h| h.synced = true);
+    native::tests::reset_delivery();
     guard
 }
 fn pass() {
@@ -640,6 +641,280 @@ fn persistent_teardown_refusal_requests_one_nimble_reset() {
     unsafe { synced() };
     with_host(|h| assert!(h.synced && h.closes.iter().all(Option::is_none)));
 }
+
+#[test]
+fn overflowing_native_events_restarts_once_and_accepts_saved_reconnects() {
+    use cordial_ble_hid::native::{Event as NativeEvent, Host as _};
+    use cordial_core::model::errors::ErrorCode;
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let _guard = setup();
+    let mut native = native::tests::owner();
+    unsafe { synced() };
+    assert!(matches!(native.next_event(), Some(NativeEvent::Ready)));
+    let identity = Peer {
+        address: [2, 0, 0, 0, 0, 0],
+        random: 0,
+    };
+    let core_peer = cordial_core::devices::Peer {
+        address: identity.address,
+        random: false,
+        transport: cordial_core::model::identifiers::Transport::Ble,
+    };
+    let target = core_peer.into();
+    native.connect(20, target, false).unwrap();
+    pass();
+    hci_complete(42, 12);
+    connected_event(42);
+    mock::with(|s| s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7));
+    with_host(|h| {
+        h.links[0].secure = true;
+        h.links[0].mtu_done = true;
+    });
+    native.watch_change(20, Some(3));
+    native.connect(21, target, false).unwrap();
+    native.scan(99, true).unwrap();
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut export = pin!(native.export_bond(core_peer));
+        assert!(export.as_mut().poll(&mut cx).is_pending());
+        notify(42, 3, &mut [1, 0, 0xff, 0xff]);
+        for _ in 0..39 {
+            notify(42, 9, &mut [4, 2]);
+        }
+        notify(42, 3, &mut [1, 0, 0xff, 0xff]);
+        pass();
+        assert_eq!(
+            export.poll(&mut cx),
+            Poll::Ready(Err(ErrorCode::RadioUnavailable))
+        );
+    }
+    assert_eq!(native.scan(100, true), Err(ErrorCode::Busy));
+    assert!(matches!(
+        native.next_event(),
+        Some(NativeEvent::Restarting(ErrorCode::Capacity))
+    ));
+    assert!(matches!(
+        native.next_event(),
+        Some(NativeEvent::CacheChanged {
+            token: 20,
+            handle: 3,
+            ..
+        })
+    ));
+    assert!(matches!(
+        native.next_event(),
+        Some(NativeEvent::CacheChanged { token: 20, peer, handle: 3, revision: 2 })
+            if peer == core_peer
+    ));
+    assert!(native.next_event().is_none());
+    pass();
+    pass();
+    mock::with(|s| {
+        assert_eq!(s.resets, [sys::BLE_HS_ECONTROLLER as i32]);
+        assert_eq!(s.connects, 1);
+        assert_eq!(s.scan_starts, 0);
+        assert!(s.queue.is_empty());
+    });
+
+    notify(42, 3, &mut [1, 0, 0xff, 0xff]);
+    assert!(matches!(
+        native.next_event(),
+        Some(NativeEvent::CacheChanged { token: 20, peer, handle: 3, revision: 3 })
+            if peer == core_peer
+    ));
+    drop_handle(42, sys::BLE_HS_ECONTROLLER as i32);
+    unsafe { reset(sys::BLE_HS_ECONTROLLER as i32) };
+    assert!(native.next_event().is_none());
+    bonds::with_mut(|b| b.import(&record()).unwrap());
+    unsafe { synced() };
+    for old in [20, 21] {
+        assert!(matches!(
+            native.next_event(),
+            Some(NativeEvent::Disconnected { token, error: Some(ErrorCode::Capacity) }) if token == old
+        ));
+    }
+    assert_eq!(revision(20), 0);
+    // An unadopted pairing cleans up its bond while its disconnect is delivered.
+    let [orphan] = native.bonds().unwrap()[..] else {
+        panic!("missing pairing bond");
+    };
+    assert_eq!(native.scan(1, true), Err(ErrorCode::Busy));
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut forget = pin!(native.forget(orphan));
+        assert!(forget.as_mut().poll(&mut cx).is_pending());
+        pass();
+        assert_eq!(forget.poll(&mut cx), Poll::Ready(Ok(())));
+    }
+    assert!(native.bonds().unwrap().is_empty());
+    assert!(matches!(native.next_event(), Some(NativeEvent::Ready)));
+    assert!(native.next_event().is_none());
+    assert!(native.bonds().is_ok());
+
+    native.reconnect(&[target]).unwrap();
+    pass();
+    mock::with(|s| {
+        assert_eq!(s.whitelist.len(), 1);
+        assert_eq!(s.whitelist[0].val, address(identity).val);
+    });
+    hci_complete(42, 12);
+    connected_event(42);
+    let Some(NativeEvent::Incoming { attempt, .. }) = native.next_event() else {
+        panic!("saved reconnect offer after sync");
+    };
+    native.incoming(attempt, Some(22)).unwrap();
+    pass();
+    with_host(|h| {
+        assert_eq!(h.links[0].token, 22);
+        h.links[0].secure = true;
+    });
+    notify(42, 9, &mut [7, 3]);
+    assert!(matches!(
+        native.next_event(),
+        Some(NativeEvent::Notification { token: 22, data, .. }) if data.bytes() == [7, 3]
+    ));
+}
+
+#[test]
+fn overflowing_native_events_wait_for_the_latest_sdk_sync() {
+    use cordial_ble_hid::native::{Event as NativeEvent, Host as _};
+    use cordial_core::model::errors::ErrorCode;
+
+    let _guard = setup();
+    let mut native = native::tests::owner();
+    resident(0, 42, 12, false);
+    with_host(|h| h.links[0].secure = true);
+    for _ in 0..41 {
+        notify(42, 9, &mut [4, 2]);
+    }
+    assert!(matches!(
+        native.next_event(),
+        Some(NativeEvent::Restarting(ErrorCode::Capacity))
+    ));
+    pass();
+    mock::with(|s| s.now += 10_000);
+    assert!(native.next_event().is_none());
+    pass();
+    drop_handle(42, sys::BLE_HS_ECONTROLLER as i32);
+    unsafe { reset(sys::BLE_HS_ECONTROLLER as i32) };
+    unsafe { synced() };
+    // The controller resets again before the application consumes Ready.
+    unsafe { reset(sys::BLE_HS_ECONTROLLER as i32) };
+    pass();
+    assert!(native.next_event().is_none());
+    assert_eq!(native.scan(1, true), Err(ErrorCode::Busy));
+    mock::with(|s| s.now += 10_000);
+    unsafe { synced() };
+    assert!(matches!(native.next_event(), Some(NativeEvent::Ready)));
+    assert!(native.next_event().is_none());
+    mock::with(|s| assert_eq!(s.resets, [sys::BLE_HS_ECONTROLLER as i32]));
+}
+
+#[test]
+fn database_out_of_sync_invalidates_only_the_request_peer_during_overflow() {
+    use cordial_ble_hid::Backend;
+    use cordial_core::{
+        bluetooth::{Bluetooth, CacheChange, Event as ProfileEvent},
+        bonds::Bond,
+        link::LinkId,
+    };
+    use std::task::{Context, Poll, Waker};
+
+    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        let Poll::Ready(value) =
+            std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("profile work completes without waiting on the SDK");
+        };
+        value
+    }
+    fn reject_hash() {
+        let (conn, callback, arg) = mock::with(|s| s.hash_read.take().unwrap());
+        let error = sys::ble_gatt_error {
+            status: (sys::BLE_HS_ERR_ATT_BASE + ATT_DATABASE_OUT_OF_SYNC) as u16,
+            ..Default::default()
+        };
+        unsafe { callback.unwrap()(conn, &error, ptr::null_mut(), arg) };
+    }
+
+    // The ATT error is queued, triggers overflow, or arrives during reset.
+    for reports_before_error in [0, 40, 41] {
+        let _guard = setup();
+        let mut backend = Backend::new(native::tests::owner(), || 0).unwrap();
+        let saved = record();
+        let mut other = saved;
+        other[15] += 1;
+        bonds::with_mut(|b| {
+            b.import(&saved).unwrap();
+            b.import(&other).unwrap();
+        });
+        let target = Bond::decode(&saved).unwrap().identity;
+        let link = LinkId {
+            slot: 0,
+            generation: 1,
+        };
+        unsafe { synced() };
+        ready(backend.poll());
+        assert!(matches!(backend.next_event(), Some(ProfileEvent::Ready)));
+        assert_eq!(ready(backend.bonds()).unwrap().len(), 2);
+        backend.connect(link, target.into(), false, None).unwrap();
+        pass();
+        hci_complete(42, 12);
+        mock::with(|s| {
+            s.mtu_status = sys::BLE_HS_ENOMEM as i32;
+            let desc = &mut s.connections[0].desc;
+            desc.peer_id_addr = bonds::native(cordial_esp_platform::bonds::record_address(&saved));
+            desc.sec_state._bitfield_1.set(0, 3, 7);
+        });
+        connected_event(42);
+        ready(backend.poll());
+        assert!(matches!(
+            backend.next_event(),
+            Some(ProfileEvent::Security { .. })
+        ));
+        pass();
+
+        for _ in 0..reports_before_error {
+            notify(42, 9, &mut [4, 2]);
+        }
+        if reports_before_error <= 40 {
+            reject_hash();
+            for _ in reports_before_error..40 {
+                notify(42, 9, &mut [4, 2]);
+            }
+        }
+        ready(backend.poll());
+        assert!(matches!(
+            backend.next_event(),
+            Some(ProfileEvent::Restarting(_))
+        ));
+        pass();
+        if reports_before_error == 41 {
+            reject_hash();
+        }
+        drop_handle(42, sys::BLE_HS_ECONTROLLER as i32);
+        unsafe { reset(sys::BLE_HS_ECONTROLLER as i32) };
+        unsafe { synced() };
+        ready(backend.poll());
+        assert!(matches!(
+            backend.next_event(),
+            Some(ProfileEvent::PeerCacheChange { peer, change: CacheChange::Confirmed })
+                if peer == target
+        ));
+        assert!(matches!(
+            backend.next_event(),
+            Some(ProfileEvent::Disconnected { .. })
+        ));
+        assert!(matches!(backend.next_event(), Some(ProfileEvent::Ready)));
+        assert!(backend.next_event().is_none());
+    }
+}
+
 #[test]
 fn teardown_retry_stops_for_gone_and_already_closing_handles() {
     let _guard = setup();

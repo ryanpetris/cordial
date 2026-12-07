@@ -21,9 +21,19 @@ mod nimble;
 mod native;
 
 pub(crate) unsafe fn esp_timer_get_time() -> i64 {
-    panic!("unexpected native queue wait")
+    mock::with(|s| i64::from(s.now) * 1_000)
 }
 #[allow(non_snake_case)]
-pub(crate) unsafe fn vTaskDelay(_: u32) {
-    panic!("unexpected native queue wait")
+pub(crate) unsafe fn vTaskDelay(ticks: u32) {
+    mock::with(|s| s.now += ticks);
+}
+
+#[unsafe(no_mangle)]
+fn _embassy_time_now() -> u64 {
+    mock::with(|s| u64::from(s.now)) * embassy_time::TICK_HZ / 1_000
+}
+
+#[unsafe(no_mangle)]
+fn _embassy_time_schedule_wake(_: u64, _: &std::task::Waker) {
+    // Fixtures poll directly after advancing SDK work and time.
 }

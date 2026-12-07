@@ -1,8 +1,91 @@
 use super::*;
 
+pub(crate) fn reset_delivery() {
+    DELIVERY.lock(|state| state.set(Delivery::Normal));
+}
+
+pub(crate) fn owner() -> Native {
+    EVENTS.clear();
+    LOST_CHANGES.lock(|entries| entries.borrow_mut().fill_with(|| None));
+    LOST_OUT_OF_SYNC.lock(|pending| pending.borrow_mut().fill(0));
+    BONDS.lock(|bonds| *bonds.borrow_mut() = None);
+    TAKEN.store(false, Ordering::Release);
+    crate::mock::with(|s| s.native_events = true);
+    Native::new().unwrap()
+}
+
+pub(crate) unsafe fn receive_event(event: *const ffi::Event) {
+    unsafe { receive(event) };
+}
+
+#[test]
+fn scan_reports_leave_room_for_a_disconnect() {
+    let _guard = crate::nimble::tests::setup();
+    let mut native = owner();
+    let found = ffi::Event {
+        kind: ffi::FOUND as u8,
+        ..Default::default()
+    };
+    for _ in 0..EVENTS.capacity() {
+        unsafe { receive(&found) };
+    }
+    let disconnect = ffi::Event {
+        kind: ffi::DISCONNECTED as u8,
+        token: 17,
+        ..Default::default()
+    };
+    unsafe { receive(&disconnect) };
+    for _ in 0..cordial_core::devices::SCAN_CANDIDATES {
+        assert!(matches!(native.next_event(), Some(Event::Found { .. })));
+    }
+    assert!(matches!(
+        native.next_event(),
+        Some(Event::Disconnected { token: 17, .. })
+    ));
+    assert!(native.next_event().is_none());
+}
+
+#[test]
+fn early_ready_does_not_mask_a_failed_reset() {
+    let _guard = crate::nimble::tests::setup();
+    let mut native = owner();
+    let ready = ffi::Event {
+        kind: ffi::READY as u8,
+        ..Default::default()
+    };
+    let input = ffi::Event {
+        kind: ffi::NOTIFICATION as u8,
+        ..Default::default()
+    };
+    for _ in 0..=EVENTS.capacity() {
+        unsafe { receive(&input) };
+    }
+    unsafe { receive(&ready) };
+    assert!(matches!(
+        native.next_event(),
+        Some(Event::Restarting(Error::Capacity))
+    ));
+    unsafe { receive(&ready) };
+    assert!(take_reset_request());
+    assert!(native.next_event().is_none());
+    let failed = ffi::Event {
+        kind: ffi::FAILED as u8,
+        code: ffi::STORAGE as u8,
+        ..Default::default()
+    };
+    unsafe { receive(&failed) };
+    unsafe { receive(&ready) };
+    assert!(matches!(
+        native.next_event(),
+        Some(Event::Failed(Error::StorageFailed))
+    ));
+    assert!(native.next_event().is_none());
+}
+
 #[test]
 fn inventory_updates_without_queuing_payload_events_and_rejects_invalid_records() {
-    let mut native = Native { sequence: 0 };
+    let _guard = crate::nimble::tests::setup();
+    let mut native = owner();
     // The wire buffer can be unaligned and belongs to the callback's caller.
     let mut wire = [0u8; 15];
     wire[1..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 1]);
@@ -79,7 +162,7 @@ fn inventory_updates_without_queuing_payload_events_and_rejects_invalid_records(
     ));
     assert!(matches!(
         native.next_event(),
-        Some(Event::Failed(Error::Capacity))
+        Some(Event::Failed(Error::StorageFailed))
     ));
     unsafe { receive(&change) };
     assert!(matches!(
@@ -87,4 +170,5 @@ fn inventory_updates_without_queuing_payload_events_and_rejects_invalid_records(
         Some(Event::CacheCandidate { peer: who, handle: Some(9) }) if who == peer(identity)
     ));
     assert!(native.next_event().is_none());
+    crate::mock::with(|s| assert!(s.resets.is_empty()));
 }

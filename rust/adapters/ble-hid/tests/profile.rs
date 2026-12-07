@@ -4,18 +4,21 @@ use cordial_ble_hid::{
 };
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
+    application::{Application, Build},
     bluetooth::{
         Bluetooth, CacheChange, ConnectionPeer, ConnectionSecurity, DatabaseHash, Event, Layout,
         ReportMap, ReportType,
     },
-    devices::Peer,
+    bonds::{self, Bond, Keys, Security},
+    devices::{Peer, Policy},
     gatt::{Attribute, MAX_ATTRIBUTES, Table, Uuid},
     link::{LinkId, ServiceId, WriteId},
+    storage::{self, RecordKey, RecordStore},
 };
 use embassy_futures::block_on;
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     rc::Rc,
 };
 
@@ -173,6 +176,9 @@ impl Mock {
 impl Host for Mock {
     fn scan_and_connect(&self) -> bool {
         false
+    }
+    fn bond_capacity(&self) -> usize {
+        2
     }
     fn adopt(&mut self, _: u32) -> Result<(), Error> {
         self.0.borrow_mut().log.push(("adopt", 0));
@@ -483,6 +489,13 @@ impl Host for Mock {
             s.held.push_back(complete);
         } else {
             s.events.push_back(complete);
+        }
+        Ok(())
+    }
+    async fn import_bond(&mut self, bond: &Bond) -> Result<(), Error> {
+        let mut s = self.0.borrow_mut();
+        if !s.bonds.contains(&bond.identity) {
+            s.bonds.push(bond.identity);
         }
         Ok(())
     }
@@ -2803,6 +2816,7 @@ fn disabled_ble_survives_a_host_restart() {
     block_on(b.poll());
     assert!(matches!(b.next_profile_event(), Some(Event::Restarting(_))));
     assert!(matches!(b.next_profile_event(), Some(Event::Ready)));
+    assert_eq!(b.scan(1, false, true), Err(Error::UnsupportedTransport));
     // The application reapplies its settings after Ready.
     b.set_transport(Transport::Ble, false).unwrap();
     b.reconnect(&[PEER.into()]).unwrap();
@@ -2812,20 +2826,105 @@ fn disabled_ble_survives_a_host_restart() {
         Err(Error::UnsupportedTransport)
     );
 
-    // Enabled again after another restart, the accept list is restored.
+    // Re-enabling uses the list supplied after the restart.
     b.set_transport(Transport::Ble, true).unwrap();
-    state
-        .borrow_mut()
-        .events
-        .extend([Raw::Restarting(Error::ConnectionFailed), Raw::Ready]);
-    block_on(b.poll());
-    while b.next_profile_event().is_some() {}
-    b.set_transport(Transport::Ble, true).unwrap();
-    assert_eq!(
-        state.borrow().reconnect,
-        [vec![PEER], vec![], vec![PEER], vec![PEER]]
-    );
+    assert_eq!(state.borrow().reconnect, [vec![PEER], vec![], vec![PEER]]);
     b.connect(LINK, PEER.into(), false, None).unwrap();
+}
+
+#[derive(Default)]
+struct Store(BTreeMap<RecordKey, Vec<u8>>);
+
+impl RecordStore for Store {
+    async fn keys(&mut self) -> Result<Vec<RecordKey>, storage::Error> {
+        Ok(self.0.keys().copied().collect())
+    }
+    async fn available(&mut self) -> Result<usize, storage::Error> {
+        Ok(65536)
+    }
+    async fn load(
+        &mut self,
+        key: RecordKey,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, storage::Error> {
+        let Some(bytes) = self.0.get(&key) else {
+            return Ok(None);
+        };
+        out.get_mut(..bytes.len())
+            .ok_or(storage::Error::TooLarge)?
+            .copy_from_slice(bytes);
+        Ok(Some(bytes.len()))
+    }
+    async fn save(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), storage::Error> {
+        self.0.insert(key, bytes.to_vec());
+        Ok(())
+    }
+    async fn remove(&mut self, key: RecordKey) -> Result<(), storage::Error> {
+        self.0.remove(&key);
+        Ok(())
+    }
+}
+
+#[test]
+fn restart_restores_saved_bonds_before_rearming_reconnect() {
+    block_on(async {
+        let state = Rc::new(RefCell::new(State::default()));
+        let mut radio = Backend::new(Mock(state.clone()), || 0).unwrap();
+        let mut store = Store::default();
+        storage::open(&mut store).await.unwrap();
+        let policy = Policy::paired(1, PEER, b"Keyboard");
+        let bond = Bond {
+            owner: policy.id,
+            identity: PEER,
+            complete: true,
+            keys: Keys::Ble {
+                local: Security::default(),
+                peer: Security {
+                    flags: 1,
+                    key_size: 16,
+                    ltk: [42; 16],
+                    ..Security::default()
+                },
+            },
+        };
+        bonds::commit(&mut store, &policy, &bond).await.unwrap();
+        let mut app = Application::new(Build {
+            development: false,
+            version: "test",
+            board: "test",
+            default_adapter_name: "Test adapter",
+            adapter_id: "adapter".into(),
+            profile_memory_budget: None,
+            restart: || panic!("restarted"),
+            bootloader: None,
+        });
+        radio.start().unwrap();
+        radio.poll().await;
+        let ready = radio.next_profile_event().unwrap();
+        assert!(matches!(ready, Event::Ready));
+        app.event(ready, &mut store, &mut radio, 0).await;
+        app.operate(&mut store, &mut radio, 0, 0).await;
+        assert_eq!(state.borrow().reconnect, [vec![PEER]]);
+
+        {
+            let mut host = state.borrow_mut();
+            host.bonds.clear();
+            host.events
+                .extend([Raw::Restarting(Error::RadioUnavailable), Raw::Ready]);
+        }
+        radio.poll().await;
+        let restarting = radio.next_profile_event().unwrap();
+        assert!(matches!(restarting, Event::Restarting(_)));
+        app.event(restarting, &mut store, &mut radio, 1).await;
+        let ready = radio.next_profile_event().unwrap();
+        assert!(matches!(ready, Event::Ready));
+        assert!(state.borrow().bonds.is_empty());
+        app.event(ready, &mut store, &mut radio, 1).await;
+        assert_eq!(state.borrow().bonds, [PEER]);
+        assert_eq!(state.borrow().reconnect, [vec![PEER]]);
+        app.operate(&mut store, &mut radio, 0, 1).await;
+        assert_eq!(state.borrow().reconnect, [vec![PEER], vec![PEER]]);
+    });
 }
 
 fn scans(state: &Rc<RefCell<State>>) -> Vec<u16> {

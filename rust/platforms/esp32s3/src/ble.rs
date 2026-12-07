@@ -137,5 +137,7 @@ impl Default for Command {
         }
     }
 }
-pub(crate) use super::nimble::{acknowledge_change, forget_change, revision, submit, watch_change};
+pub(crate) use super::nimble::{
+    acknowledge_change, forget_change, revision, schedule, submit, watch_change,
+};
 pub use super::nimble::{bond_capacity, identity, promote, start};

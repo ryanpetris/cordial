@@ -43,6 +43,7 @@ pub struct State {
     pub on_install: Option<fn()>,
     pub mbuf_copies: usize,
     pub gatt_writes: Vec<(u16, u16, Vec<u8>)>,
+    pub hash_read: Option<(u16, ble_gatt_attr_fn, *mut c_void)>,
     pub acl_packets: Vec<[u8; 11]>,
     acl_queue: VecDeque<[u8; 11]>,
     long_writes: HashMap<u16, LongWrite>,
@@ -77,6 +78,7 @@ pub struct State {
     pub whitelist: Vec<ble_addr_t>,
     pub connections: Vec<Connection>,
     pub queue: VecDeque<Box<Command>>,
+    pub native_events: bool,
     pub timers: HashMap<usize, (bool, u32)>,
     timer_callbacks: HashMap<usize, ble_npl_event_fn>,
     pub events: Vec<(Event, Vec<u8>)>,
@@ -86,6 +88,10 @@ pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
 }
 pub unsafe extern "C" fn emit(e: *const Event) {
+    if with(|s| s.native_events) {
+        unsafe { crate::native::tests::receive_event(e) };
+        return;
+    }
     let event = unsafe { *e };
     let bytes = if event.length == 0 {
         Vec::new()
@@ -326,7 +332,9 @@ pub unsafe fn ble_gattc_read_by_uuid(
     cb: ble_gatt_attr_fn,
     cb_arg: *mut ::core::ffi::c_void,
 ) -> ::core::ffi::c_int {
-    panic!("unexpected SDK call: ble_gattc_read_by_uuid")
+    assert_eq!(unsafe { (*uuid.cast::<ble_uuid16_t>()).value }, 0x2b2a);
+    with(|s| assert!(s.hash_read.replace((conn_handle, cb, cb_arg)).is_none()));
+    0
 }
 pub unsafe fn ble_gattc_read_long(
     conn_handle: u16,

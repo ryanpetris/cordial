@@ -467,13 +467,151 @@ mod tests {
     use alloc::vec;
     use cordial_core::{
         application::{Application, Build},
-        bluetooth::{CacheChange, DatabaseHash, ReportMap},
+        bluetooth::{CacheChange, DatabaseHash, DeviceKind, ReportMap},
         devices::Policy,
         gatt::{Attribute, Table},
         storage::record_key,
     };
     use embassy_futures::block_on;
     use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn lifecycle_survives_event_queue_pressure() {
+        let name = "native::combined::tests::lifecycle_survives_event_queue_pressure";
+        if std::env::var_os("CORDIAL_COMBINED_PRESSURE").is_none() {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env("CORDIAL_COMBINED_PRESSURE", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+
+        let mut f = Fixture::new(Some(true));
+        f.bond(PEER);
+        let state = f.state;
+        let core = &state.core;
+        let mut radio = Backend {
+            state,
+            ble: cordial_ble_hid::Backend::new(Host { state }, || NOW.load(Relaxed)).unwrap(),
+            links: [None; ACTIVE_CONNECTIONS],
+            pairing: None,
+            ble_offer: None,
+            enabled: [false, true],
+        };
+        let found = || Event::Found {
+            scan: 1,
+            address: Some(PEER),
+            peer: PEER,
+            connectable: true,
+            kind: DeviceKind::Unknown,
+            name: "".into(),
+            rssi: -40,
+        };
+        let fill_native = || {
+            let mut r = core.inner.borrow_mut();
+            for _ in 0..EVENTS {
+                r.events.push(None, found());
+            }
+        };
+        let fill = |radio: &mut Backend<_>| {
+            fill_native();
+            block_on(radio.poll());
+            fill_native();
+            block_on(radio.poll());
+            // The profile stops pulling when full, leaving native scan rows behind.
+            let mut r = core.inner.borrow_mut();
+            assert!(!r.events.push(None, found()));
+            #[cfg(feature = "classic")]
+            {
+                let mut peer = PEER;
+                peer.transport = Transport::Classic;
+                let events = &mut r.classic.events;
+                events.resize_with(events.capacity(), || AppEvent::Found {
+                    scan: 2,
+                    address: Some(peer),
+                    peer,
+                    connectable: true,
+                    kind: DeviceKind::Unknown,
+                    name: "".into(),
+                    rssi: Some(-40),
+                });
+            }
+        };
+        let next_control = |radio: &mut Backend<_>| {
+            for _ in 0..=EVENTS {
+                block_on(radio.poll());
+                while let Some(event) = radio.next_event() {
+                    if !matches!(event, AppEvent::Found { .. }) {
+                        return Some(event);
+                    }
+                }
+            }
+            None
+        };
+
+        fill(&mut radio);
+        f.receive(&[0x10, 1, 3]);
+        assert!(matches!(
+            next_control(&mut radio),
+            Some(AppEvent::Restarting(Error::RadioUnavailable))
+        ));
+
+        fill(&mut radio);
+        f.until(0x201c);
+        // Exhaust the callback reserve before the command completion that sets Ready.
+        for _ in 0..CONTROL_PACKETS {
+            let mut packet = [0xff, 0];
+            unsafe {
+                gap::hci_callback(sys::HCI_EVENT_PACKET as u8, 0, packet.as_mut_ptr(), 2);
+            }
+        }
+        assert!(core.controls.borrow().is_empty());
+        f.receive(&[0x0e, 12, 1, 0x1c, 0x20, 0, 0, 0, 0x80, 0, 0, 0, 0, 0]);
+        assert!(!core.inner.borrow().ready);
+        assert!(matches!(
+            next_control(&mut radio),
+            Some(AppEvent::Restarting(Error::RadioUnavailable))
+        ));
+
+        fill(&mut radio);
+        f.advance(NOW.load(Relaxed) + 500);
+        f.settle();
+        assert!(matches!(next_control(&mut radio), Some(AppEvent::Ready)));
+        radio.reconnect(&[PEER.into()]).unwrap();
+        f.until(0x200d);
+        f.status(0x200d, 0);
+        f.connection(PEER, 0x40);
+        let Some(AppEvent::Incoming {
+            attempt,
+            peer: PEER,
+        }) = next_control(&mut radio)
+        else {
+            panic!("missing saved peer's reconnect offer");
+        };
+        let link = LinkId {
+            slot: 0,
+            generation: 1,
+        };
+        radio.incoming(attempt, Some(link), None).unwrap();
+        f.encrypted(0x40);
+        assert!(matches!(
+            next_control(&mut radio),
+            Some(AppEvent::Security { link: id, security })
+                if id == link && security.encrypted == Some(true)
+        ));
+
+        fill(&mut radio);
+        f.fail_storage();
+        assert!(matches!(
+            next_control(&mut radio),
+            Some(AppEvent::Failed(Error::StorageFailed))
+        ));
+        assert_eq!(radio.reconnect(&[PEER.into()]), Err(Error::StorageFailed));
+    }
 
     #[test]
     fn faults_pass_incoming_offers() {

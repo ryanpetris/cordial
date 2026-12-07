@@ -13,14 +13,21 @@ use embassy_sync::{
 };
 use esp_idf_sys as sys;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::atomic::{AtomicBool, Ordering},
 };
 
 static EVENTS: Channel<Raw, Event, 40> = Channel::new();
-static FAULT: AtomicBool = AtomicBool::new(false);
-/// The host has failed and its events are no longer read.
-static FAILED: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Normal,
+    Overflow,
+    Requested,
+    Resetting,
+    Synced,
+    Failed(Error),
+}
+static DELIVERY: Mutex<Raw, Cell<Delivery>> = Mutex::new(Cell::new(Delivery::Normal));
 static TAKEN: AtomicBool = AtomicBool::new(false);
 static BOND_RESULT: Signal<Raw, (u32, Result<Vec<u8>, Error>)> = Signal::new();
 static FORGOTTEN: Signal<Raw, (u32, Result<(), Error>)> = Signal::new();
@@ -33,9 +40,56 @@ pub async fn changed() {
 // before Ready, after bonding, and after explicit removal.
 type BondIdentities = ([ffi::Peer; cordial_core::devices::BLE_DEVICES + 1], usize);
 static BONDS: Mutex<Raw, RefCell<Option<BondIdentities>>> = Mutex::new(RefCell::new(None));
-type LostChanges = [Option<(Peer, Option<u16>)>; cordial_core::devices::BLE_DEVICES + 1];
-static LOST_CHANGES: Mutex<Raw, RefCell<LostChanges>> =
-    Mutex::new(RefCell::new([None; cordial_core::devices::BLE_DEVICES + 1]));
+enum CacheNotice {
+    Candidate(Option<u16>),
+    Confirmed {
+        token: u32,
+        revision: u32,
+        handle: u16,
+    },
+}
+type LostChanges = [Option<(Peer, CacheNotice)>; cordial_core::devices::BLE_DEVICES + 1];
+static LOST_CHANGES: Mutex<Raw, RefCell<LostChanges>> = Mutex::new(RefCell::new(
+    [const { None }; cordial_core::devices::BLE_DEVICES + 1],
+));
+// The profile submits at most one ATT request per active link and stops
+// submitting while event delivery is disrupted.
+type LostRequests = [u32; cordial_core::devices::ACTIVE_CONNECTIONS];
+static LOST_OUT_OF_SYNC: Mutex<Raw, RefCell<LostRequests>> = Mutex::new(RefCell::new([0; _]));
+
+pub(crate) fn discarding_commands() -> bool {
+    matches!(
+        DELIVERY.lock(Cell::get),
+        Delivery::Overflow | Delivery::Requested | Delivery::Resetting
+    )
+}
+
+pub(crate) fn discards_command(kind: u8) -> bool {
+    match DELIVERY.lock(Cell::get) {
+        Delivery::Normal | Delivery::Synced => false,
+        Delivery::Failed(_) => !matches!(u32::from(kind), ffi::DISCONNECT | ffi::FORGET),
+        _ => true,
+    }
+}
+
+pub(crate) fn take_reset_request() -> bool {
+    DELIVERY.lock(|state| {
+        if state.get() == Delivery::Requested {
+            state.set(Delivery::Resetting);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub(crate) fn invalidate_sync() {
+    DELIVERY.lock(|state| {
+        if state.get() == Delivery::Synced {
+            state.set(Delivery::Resetting);
+        }
+    });
+}
 
 fn error(code: u8) -> Error {
     match u32::from(code) {
@@ -79,49 +133,107 @@ thread_local! {
 }
 unsafe extern "C" fn receive(pointer: *const ffi::Event) {
     let event = unsafe { &*pointer };
-    let result = PENDING_EVENT.with_borrow_mut(|pending| {
-        let enqueue = if u32::from(event.kind) == ffi::BONDS {
-            copy_bonds(event)?
-        } else {
-            copy_event(event, pending)?
-        };
-        if enqueue {
-            send_event(pending)?;
-        }
-        Ok::<(), Error>(())
-    });
-    if result.is_err() {
-        if matches!(
-            u32::from(event.kind),
-            ffi::CACHE_CANDIDATE | ffi::CACHE_CHANGED
-        ) {
-            let peer = peer(event.peer);
-            let handle = (event.handle != 0).then_some(event.handle);
-            LOST_CHANGES.lock(|entries| {
-                let mut entries = entries.borrow_mut();
-                if let Some(entry) = entries.iter_mut().flatten().find(|e| e.0 == peer) {
-                    if entry.1 != handle {
-                        entry.1 = None;
-                    }
-                } else if let Some(entry) = entries.iter_mut().find(|e| e.is_none()) {
-                    *entry = Some((peer, handle));
-                }
-            });
-        }
-        FAULT.store(true, Ordering::Release);
-    }
+    receive_event(event);
     CHANGED.signal(());
 }
+
+fn receive_event(event: &ffi::Event) {
+    let kind = u32::from(event.kind);
+    if kind == ffi::FAILED {
+        fail_delivery(error(event.code));
+    } else if kind == ffi::BONDS {
+        if let Err(error) = copy_bonds(event) {
+            fail_delivery(error);
+        }
+    } else if matches!(kind, ffi::BOND_RESULT | ffi::FORGOTTEN)
+        || DELIVERY.lock(|state| {
+            match state.get() {
+                Delivery::Normal => return true,
+                Delivery::Resetting if kind == ffi::READY => state.set(Delivery::Synced),
+                _ => preserve_event(event),
+            }
+            false
+        })
+    {
+        PENDING_EVENT.with_borrow_mut(|pending| match copy_event(event, pending) {
+            Ok(true) => send_event(pending, event),
+            Err(error) => fail_delivery(error),
+            _ => {}
+        });
+    }
+}
+
+fn fail_delivery(error: Error) {
+    DELIVERY.lock(|state| {
+        if !matches!(state.get(), Delivery::Failed(_)) {
+            state.set(Delivery::Failed(error));
+        }
+    });
+}
+
+fn preserve_event(event: &ffi::Event) {
+    let notice = match u32::from(event.kind) {
+        ffi::DATABASE_OUT_OF_SYNC => {
+            LOST_OUT_OF_SYNC.lock(|requests| {
+                let mut pending = requests.borrow_mut();
+                if !pending.contains(&event.request)
+                    && let Some(slot) = pending.iter_mut().find(|id| **id == 0)
+                {
+                    *slot = event.request;
+                }
+            });
+            return;
+        }
+        ffi::CACHE_CANDIDATE => CacheNotice::Candidate((event.handle != 0).then_some(event.handle)),
+        ffi::CACHE_CHANGED => CacheNotice::Confirmed {
+            token: event.token,
+            revision: event.number,
+            handle: event.handle,
+        },
+        _ => return,
+    };
+    let peer = peer(event.peer);
+    LOST_CHANGES.lock(|entries| {
+        let mut entries = entries.borrow_mut();
+        if let Some(entry) = entries.iter_mut().flatten().find(|e| e.0 == peer) {
+            match (&mut entry.1, notice) {
+                (current, notice @ CacheNotice::Confirmed { .. }) => *current = notice,
+                (CacheNotice::Candidate(current), CacheNotice::Candidate(handle))
+                    if *current != handle =>
+                {
+                    *current = None;
+                }
+                _ => {}
+            }
+        } else if let Some(entry) = entries.iter_mut().find(|e| e.is_none()) {
+            *entry = Some((peer, notice));
+        }
+    });
+}
+
 #[inline(never)]
-fn send_event(event: &mut Event) -> Result<(), Error> {
+fn send_event(event: &mut Event, original: &ffi::Event) {
     wait_for_room();
-    EVENTS
-        .try_send(std::mem::replace(event, Event::Ready))
-        .map_err(|_| Error::Capacity)
+    let overflow = DELIVERY.lock(|state| {
+        if EVENTS
+            .try_send(std::mem::replace(event, Event::Ready))
+            .is_ok()
+        {
+            false
+        } else {
+            // Preserve the triggering event before the application sees overflow.
+            preserve_event(original);
+            state.set(Delivery::Overflow);
+            true
+        }
+    });
+    if overflow {
+        ffi::schedule();
+    }
 }
 // Inventory callbacks update identities without constructing a payload event.
 #[inline(never)]
-fn copy_bonds(e: &ffi::Event) -> Result<bool, Error> {
+fn copy_bonds(e: &ffi::Event) -> Result<(), Error> {
     let size = std::mem::size_of::<ffi::Peer>();
     let length = usize::from(e.length);
     if !length.is_multiple_of(size)
@@ -138,7 +250,7 @@ fn copy_bonds(e: &ffi::Event) -> Result<bool, Error> {
         *out = unsafe { std::ptr::read_unaligned(e.data.add(i * size).cast()) };
     }
     BONDS.lock(|b| *b.borrow_mut() = Some((peers, length / size)));
-    Ok(false)
+    Ok(())
 }
 #[inline(never)]
 fn copy_event(e: &ffi::Event, event: &mut Event) -> Result<bool, Error> {
@@ -154,10 +266,10 @@ fn copy_event(e: &ffi::Event, event: &mut Event) -> Result<bool, Error> {
     let request = e.request;
     *event = match u32::from(e.kind) {
         ffi::READY => Event::Ready,
-        ffi::FAILED => Event::Failed(error(e.code)),
         ffi::RESTARTING => Event::Restarting(error(e.code)),
         ffi::FOUND => {
-            if EVENTS.is_full() {
+            // Leave room for connection and input events during discovery.
+            if EVENTS.len() >= cordial_core::devices::SCAN_CANDIDATES {
                 return Ok(false);
             }
             Event::Found {
@@ -295,19 +407,15 @@ fn wait_for_room() {
     }
     CHANGED.signal(());
     let deadline = unsafe { sys::esp_timer_get_time() } + 100_000;
-    // A host that has already failed is never drained again, and after an overflow the
-    // application may be waiting for a host command slot. Neither case can make room.
-    while EVENTS.is_full()
-        && !FAULT.load(Ordering::Acquire)
-        && !FAILED.load(Ordering::Acquire)
-        && unsafe { sys::esp_timer_get_time() } < deadline
-    {
+    while EVENTS.is_full() && unsafe { sys::esp_timer_get_time() } < deadline {
         unsafe { sys::vTaskDelay(1) };
     }
 }
 
 pub struct Native {
     sequence: u32,
+    tokens: [u32; cordial_core::devices::ACTIVE_CONNECTIONS],
+    failed: bool,
 }
 impl Native {
     async fn bond_command(&mut self, mut c: ffi::Command) -> Result<Vec<u8>, Error> {
@@ -329,7 +437,11 @@ impl Native {
         if TAKEN.swap(true, Ordering::AcqRel) {
             return Err(Error::Busy);
         }
-        Ok(Self { sequence: 0 })
+        Ok(Self {
+            sequence: 0,
+            tokens: [0; cordial_core::devices::ACTIVE_CONNECTIONS],
+            failed: false,
+        })
     }
     fn command(kind: u32, token: u32, request: u32) -> ffi::Command {
         ffi::Command {
@@ -345,7 +457,109 @@ impl Native {
         }
     }
     fn submit(command: &ffi::Command) -> Result<(), Error> {
+        match DELIVERY.lock(Cell::get) {
+            Delivery::Normal => {}
+            Delivery::Synced if u32::from(command.kind) == ffi::FORGET => {}
+            Delivery::Failed(_)
+                if matches!(u32::from(command.kind), ffi::DISCONNECT | ffi::FORGET) => {}
+            Delivery::Failed(_) => return Err(Error::RadioUnavailable),
+            _ => return Err(Error::Busy),
+        }
         result(ffi::submit(command))
+    }
+
+    fn open(&mut self, command: &ffi::Command) -> Result<(), Error> {
+        if command.token == 0 {
+            return Self::submit(command);
+        }
+        let slot = self
+            .tokens
+            .iter_mut()
+            .find(|t| **t == 0)
+            .ok_or(Error::Capacity)?;
+        Self::submit(command)?;
+        *slot = command.token;
+        Ok(())
+    }
+
+    fn disrupted(&mut self, state: Delivery) -> Option<Event> {
+        if state == Delivery::Overflow {
+            // Only the application submits commands. Once it requests reset,
+            // no earlier command can arrive after the host drains the queue.
+            if DELIVERY.lock(|state| {
+                if state.get() != Delivery::Overflow {
+                    return false;
+                }
+                state.set(Delivery::Requested);
+                true
+            }) {
+                ffi::schedule();
+                return Some(Event::Restarting(Error::Capacity));
+            }
+        }
+        while let Ok(event) = EVENTS.try_receive() {
+            if matches!(
+                event,
+                Event::CacheCandidate { .. }
+                    | Event::CacheChanged { .. }
+                    | Event::DatabaseOutOfSync { .. }
+            ) {
+                return Some(event);
+            }
+        }
+        if let Some(request) = LOST_OUT_OF_SYNC.lock(|requests| {
+            let mut pending = requests.borrow_mut();
+            pending.iter_mut().find(|id| **id != 0).map(std::mem::take)
+        }) {
+            return Some(Event::DatabaseOutOfSync { request });
+        }
+        if let Some((peer, notice)) =
+            LOST_CHANGES.lock(|entries| entries.borrow_mut().iter_mut().find_map(Option::take))
+        {
+            return Some(match notice {
+                CacheNotice::Candidate(handle) => Event::CacheCandidate { peer, handle },
+                CacheNotice::Confirmed {
+                    token,
+                    revision,
+                    handle,
+                } => Event::CacheChanged {
+                    token,
+                    revision,
+                    peer,
+                    handle,
+                },
+            });
+        }
+        let error = match state {
+            Delivery::Synced => Error::Capacity,
+            Delivery::Failed(error) => {
+                if !std::mem::replace(&mut self.failed, true) {
+                    return Some(Event::Failed(error));
+                }
+                error
+            }
+            _ => return None,
+        };
+        if let Some(slot) = self.tokens.iter_mut().find(|t| **t != 0) {
+            let token = std::mem::take(slot);
+            ffi::forget_change(token);
+            return Some(Event::Disconnected {
+                token,
+                error: Some(error),
+            });
+        }
+        if state == Delivery::Synced {
+            let ready = DELIVERY.lock(|state| {
+                if state.get() != Delivery::Synced {
+                    return false;
+                }
+                state.set(Delivery::Normal);
+                true
+            });
+            ready.then_some(Event::Ready)
+        } else {
+            None
+        }
     }
 }
 impl Host for Native {
@@ -365,7 +579,9 @@ impl Host for Native {
         Self::submit(&Self::command(ffi::ADOPT, token, 0))
     }
     fn promote(&mut self, token: u32) {
-        ffi::promote(token);
+        if DELIVERY.lock(Cell::get) == Delivery::Normal {
+            ffi::promote(token);
+        }
     }
     async fn changed(&self) {
         changed().await;
@@ -374,34 +590,19 @@ impl Host for Native {
         result(ffi::start(Some(receive)))
     }
     fn next_event(&mut self) -> Option<Event> {
-        let failed = FAILED.load(Ordering::Acquire);
-        if failed || FAULT.load(Ordering::Acquire) {
-            // The host may still confirm a change while its failed links close.
-            while let Ok(event) = EVENTS.try_receive() {
-                match event {
-                    Event::CacheCandidate { .. } | Event::CacheChanged { .. } => {
-                        return Some(event);
-                    }
-                    _ => {}
-                }
-            }
-            if let Some((peer, handle)) =
-                LOST_CHANGES.lock(|entries| entries.borrow_mut().iter_mut().find_map(Option::take))
-            {
-                return Some(Event::CacheCandidate { peer, handle });
-            }
-            if failed {
-                return None;
-            }
-            FAILED.store(true, Ordering::Release);
-            return Some(Event::Failed(Error::Capacity));
-        }
-        let event = EVENTS.try_receive().ok();
+        let event = DELIVERY.lock(|state| match state.get() {
+            Delivery::Normal => Ok(EVENTS.try_receive().ok()),
+            state => Err(state),
+        });
+        let event = match event {
+            Ok(event) => event,
+            Err(state) => return self.disrupted(state),
+        };
         if let Some(Event::Disconnected { token, .. }) = event.as_ref() {
             ffi::forget_change(*token);
-        }
-        if matches!(event, Some(Event::Failed(_))) {
-            FAILED.store(true, Ordering::Release);
+            if let Some(slot) = self.tokens.iter_mut().find(|t| **t == *token) {
+                *slot = 0;
+            }
         }
         event
     }
@@ -432,14 +633,14 @@ impl Host for Native {
     fn incoming(&mut self, attempt: u32, token: Option<u32>) -> Result<(), Error> {
         let mut c = Self::command(ffi::ACCEPT, token.unwrap_or(0), 0);
         c.number = attempt;
-        Self::submit(&c)
+        self.open(&c)
     }
     fn connect(&mut self, token: u32, target: ConnectionPeer, pairing: bool) -> Result<(), Error> {
         let mut c = Self::command(ffi::CONNECT, token, 0);
         c.peer = native(target.peer);
         c.fast = u8::from(target.fast);
         c.pairing = u8::from(pairing);
-        Self::submit(&c)
+        self.open(&c)
     }
     fn disconnect(&mut self, token: u32) -> Result<(), Error> {
         Self::submit(&Self::command(ffi::DISCONNECT, token, 0))
@@ -592,4 +793,4 @@ fn reported_bool(value: u8) -> Option<bool> {
 
 #[cfg(all(test, not(target_os = "espidf")))]
 #[path = "../../../adapters/esp-platform/tests/support/native_cases.rs"]
-mod tests;
+pub(crate) mod tests;
