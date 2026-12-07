@@ -14,6 +14,7 @@ pub mod devices;
 pub mod features;
 pub mod files;
 pub mod forward;
+pub mod gatt;
 pub mod hid;
 pub mod hidpp;
 pub mod info;
