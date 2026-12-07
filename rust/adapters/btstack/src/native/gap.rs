@@ -400,7 +400,7 @@ unsafe extern "C" fn sm_callback(kind: u8, _: u16, p: *mut u8, len: u16) {
         enqueue(Kind::Sm, p, len);
     }
 }
-fn backoff(delay: &mut u32, floor: u32) -> u64 {
+pub(super) fn backoff(delay: &mut u32, floor: u32) -> u64 {
     let wait = (*delay).max(floor);
     *delay = if wait == 0 { 250 } else { (wait * 2).min(4000) };
     u64::from(wait)
@@ -427,11 +427,17 @@ pub(super) fn security_error(status: u8) -> Error {
 }
 impl Radio {
     pub(super) fn start(&mut self, core: &Core) -> Result<(), Error> {
+        let now = (core.now)();
+        core.filter_command.set(None);
+        core.auto_ack.set(None);
+        self.restarting = false;
         if unsafe { sys::hci_power_control(sys::HCI_POWER_ON) } == 0 {
+            self.startup_until = Some(now + HCI_TIMEOUT_MS);
             return Ok(());
         }
+        self.startup_until = None;
         self.restarting = true;
-        self.restart_at = (core.now)() + backoff(&mut self.restart_delay, 250);
+        self.restart_at = now + backoff(&mut self.restart_delay, 250);
         Err(Error::RadioUnavailable)
     }
     pub(super) fn fail(&mut self, i: usize, error: Error, core: &Core) {
@@ -531,10 +537,15 @@ impl Radio {
             self.stop_deadline = (core.now)() + 34_000;
             self.restart_at = (core.now)() + backoff(&mut self.restart_delay, 0);
             self.ready = false;
+            self.startup_until = None;
             self.states = None;
             self.scan_and_connect = false;
             self.scanning = false;
             self.reconnect.clear();
+            self.filter_repairs.clear();
+            core.filter_command.set(None);
+            core.filter_reply.set(None);
+            core.auto_ack.set(None);
             self.consumed = false;
             self.reports.clear();
             self.rpa_read = None;
@@ -703,6 +714,12 @@ impl Radio {
     }
     pub(super) fn tick(&mut self, core: &Core) {
         let now = (core.now)();
+        if self.startup_until.is_some_and(|until| now >= until)
+            || self.ready
+                && matches!(core.auto_ack.get(), Some(AutoAck::Waiting(_, until)) if now >= until)
+        {
+            self.restart(core, true);
+        }
         if self.states == Some(false) && unsafe { sys::hci_can_send_command_packet_now() } {
             let command = sys::hci_cmd_t {
                 opcode: sys::HCI_OPCODE_HCI_LE_READ_SUPPORTED_STATES as u16,
@@ -849,11 +866,7 @@ impl Radio {
                 }
             }
             if self.restarting && now >= self.restart_at && !self.stopping {
-                self.restarting = false;
-                if unsafe { sys::hci_power_control(sys::HCI_POWER_ON) } != 0 {
-                    self.restarting = true;
-                    self.restart_at = now + backoff(&mut self.restart_delay, 250);
-                }
+                let _ = self.start(core);
             }
         }
     }
@@ -875,6 +888,19 @@ impl Radio {
         #[cfg(feature = "classic")]
         self.begin_classic(core);
         let exclusive = self.classic_exclusive();
+        let can_auto = !exclusive
+            && self.can_begin_le()
+            && self.links.iter().flatten().count() < BLE_CONNECTIONS;
+        let unadmitted = self
+            .links
+            .iter()
+            .flatten()
+            .any(|l| l.token.is_none() && !l.ended);
+        let allow_repair = can_auto
+            && !unadmitted
+            && self.direct.is_none()
+            && (!self.scanning || self.scan_and_connect)
+            && !self.consumed;
         let now = (core.now)();
         let pause = exclusive
             || !self.ready
@@ -882,6 +908,7 @@ impl Radio {
             || self.direct.is_some()
             || self.dirty
             || self.reconnect.is_empty()
+            || self.filter_repair_due(now, allow_repair)
             || self.consumed;
         if !matches!(self.auto, Initiation::Idle) {
             if self.ready && self.scanning && self.scan_and_connect {
@@ -891,20 +918,18 @@ impl Radio {
             }
             // Cancelling before Command Status can consume a queued request without a GAP completion.
             if pause && matches!(self.auto, Initiation::Active) {
-                self.auto = Initiation::Cancelling(now + 10_000);
+                self.auto = Initiation::Cancelling(now + HCI_TIMEOUT_MS);
                 unsafe {
                     sys::gap_connect_cancel();
                 }
             }
             return;
         }
-        if !self.ready
-            || self
-                .links
-                .iter()
-                .flatten()
-                .any(|l| l.token.is_none() && !l.ended)
-        {
+        if !self.ready {
+            return;
+        }
+        let repair_pending = self.repair_filter(core, now, allow_repair);
+        if unadmitted {
             return;
         }
         if let Some(i) = self.direct {
@@ -943,13 +968,10 @@ impl Radio {
                 return;
             }
         }
-        if exclusive
-            || !self.can_begin_le()
-            || self.reconnect.is_empty()
-            || self.consumed
-            || now < self.retry_at
-            || self.links.iter().flatten().count() >= BLE_CONNECTIONS
-        {
+        if !can_auto || self.reconnect.is_empty() || self.consumed {
+            return;
+        }
+        if repair_pending || now < self.retry_at {
             return;
         }
         if !self.scanning {
@@ -964,7 +986,12 @@ impl Radio {
             }
             self.dirty = false;
         }
+        let mut has_target = false;
         for peer in &self.reconnect {
+            if self.repairing_filter(*peer) {
+                continue;
+            }
+            has_target = true;
             let status = unsafe {
                 sys::gap_whitelist_add(u8::from(peer.random).into(), peer.address.as_ptr())
             };
@@ -975,6 +1002,9 @@ impl Radio {
                 self.restart(core, false);
                 return;
             }
+        }
+        if !has_target {
+            return;
         }
         if unsafe { sys::gap_connect_with_whitelist() } != 0 {
             self.restart(core, false);
@@ -1005,6 +1035,7 @@ impl Radio {
     }
     fn readiness(&mut self, concurrent: bool, core: &Core) {
         self.states = None;
+        self.startup_until = None;
         if self.stopping || self.failed {
             return;
         }

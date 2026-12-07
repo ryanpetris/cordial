@@ -44,7 +44,7 @@ impl Fixture {
     pub fn take_packet(&self) -> Option<Packet> {
         common::take(self.io)
     }
-    pub fn new(concurrent: Option<bool>) -> Self {
+    pub fn start() -> Self {
         let io = Box::leak(Box::new(Io::new()));
         let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
         block_on(cordial_core::identity::Identity::initialize(
@@ -67,6 +67,11 @@ impl Fixture {
             storage,
         };
         f.host.start().unwrap();
+        f
+    }
+    pub fn new(concurrent: Option<bool>) -> Self {
+        let mut f = Self::start();
+        let io = f.io;
         let mut ready = false;
         for sequence in 0..200 {
             f.state.poll();
@@ -105,12 +110,18 @@ impl Fixture {
     pub fn poll(&self) {
         self.state.poll();
     }
-    pub fn receive(&self, bytes: &[u8]) {
+    pub fn queue_event(&self, bytes: &[u8]) {
         common::receive(self.io, bytes);
+    }
+    pub fn receive(&self, bytes: &[u8]) {
+        self.queue_event(bytes);
         self.poll();
     }
     pub fn status(&self, opcode: u16, status: u8) {
         self.receive(&[0x0f, 4, status, 1, opcode as u8, (opcode >> 8) as u8]);
+    }
+    pub fn command_complete(&self, opcode: u16, status: u8) {
+        self.receive(&[0x0e, 4, 1, opcode as u8, (opcode >> 8) as u8, status]);
     }
     pub fn until(&self, expected: u16) -> Vec<u8> {
         for sequence in 0..150 {
@@ -236,7 +247,10 @@ impl Fixture {
     }
     pub fn cancel(&self) {
         self.until(0x200e);
-        self.receive(&[0x0e, 4, 1, 0x0e, 0x20, 0]);
+        self.cancel_complete();
+    }
+    pub fn cancel_complete(&self) {
+        self.command_complete(0x200e, 0);
         let mut cancelled = [0; 21];
         cancelled[..4].copy_from_slice(&[0x3e, 19, 1, 2]);
         self.receive(&cancelled);

@@ -56,6 +56,7 @@ impl<S: RecordStore> Runtime<S> {
     pub(crate) fn poll(
         &self,
         mut receiving: impl FnMut(&crate::transport::Packet),
+        mut transferred: impl FnMut(),
         mut dispatched: impl FnMut(),
         mut failed: impl FnMut(Error),
     ) {
@@ -64,6 +65,8 @@ impl<S: RecordStore> Runtime<S> {
         }
         if let Some(ok) = self.io.take_completion() {
             if ok {
+                // BTstack can submit another packet from the sent callback.
+                transferred();
                 unsafe {
                     sent();
                 }
@@ -108,9 +111,12 @@ impl<S: RecordStore> Runtime<S> {
     ) -> c_int {
         let state = unsafe { &*context.cast::<Self>() };
         let bytes = unsafe { core::slice::from_raw_parts(data, length.into()) };
-        #[cfg(feature = "classic")]
-        crate::native::command_copied(kind, bytes);
-        if state.io.send(kind, bytes) { 0 } else { -1 }
+        if state.io.send(kind, bytes) {
+            crate::native::command_queued(kind, bytes);
+            0
+        } else {
+            -1
+        }
     }
     unsafe extern "C" fn fatal(context: *mut c_void) {
         (unsafe { &*context.cast::<Self>() }.fatal)()

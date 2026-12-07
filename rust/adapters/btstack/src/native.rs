@@ -18,11 +18,13 @@ use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 mod classic;
 #[path = "combined.rs"]
 pub mod combined;
+mod filter;
 mod gap;
 #[cfg(test)]
 pub(crate) use gap::tests::fixture;
 mod gatt;
 mod queue;
+use filter::{FilterRepair, FilterUpdate};
 use gatt::{Operation, Request};
 
 const EVENTS: usize = 40;
@@ -36,19 +38,32 @@ const DATA_PACKETS: usize = BLE_CONNECTIONS * 64 + CLASSIC_LINKS * 8;
 const CONTROL_BYTES: usize = 257;
 const PACKET_BASELINE: usize = CONTROL_PACKETS + ROW_BATCH;
 const INVALID: u16 = 0xffff;
+const HCI_TIMEOUT_MS: u64 = 10_000;
 const _: () = assert!(BLE_CONNECTIONS <= u8::MAX as usize);
 static OWNER: AtomicPtr<Core> = AtomicPtr::new(ptr::null_mut());
 
-#[cfg(feature = "classic")]
-pub(crate) fn command_copied(kind: u8, bytes: &[u8]) {
-    if u32::from(kind) == sys::HCI_COMMAND_DATA_PACKET
-        && bytes.len() >= 2
-        && word(bytes, 0) as sys::hci_opcode_t == sys::HCI_OPCODE_HCI_PIN_CODE_REQUEST_REPLY
-    {
+pub(crate) fn command_queued(kind: u8, bytes: &[u8]) {
+    if u32::from(kind) != sys::HCI_COMMAND_DATA_PACKET || bytes.len() < 3 {
+        return;
+    }
+    // The transport runs on the owner task, possibly while Radio is borrowed.
+    let core = unsafe { &*OWNER.load(Ordering::Acquire) };
+    let opcode = word(bytes, 0) as sys::hci_opcode_t;
+    #[cfg(feature = "classic")]
+    if opcode == sys::HCI_OPCODE_HCI_PIN_CODE_REQUEST_REPLY {
         // The transport callback sees the command after BTstack copies the PIN.
-        unsafe { &*OWNER.load(Ordering::Acquire) }
-            .pin_copied
-            .set(true);
+        core.pin_copied.set(true);
+    }
+    if let Some(update) = FilterUpdate::from_command(opcode, bytes) {
+        core.filter_command.set(Some(update));
+    }
+    let filter_policy = match opcode {
+        sys::HCI_OPCODE_HCI_LE_CREATE_CONNECTION => bytes.get(7),
+        sys::HCI_OPCODE_HCI_LE_EXTENDED_CREATE_CONNECTION => bytes.get(3),
+        _ => None,
+    };
+    if filter_policy == Some(&1) {
+        core.auto_ack.set(Some(AutoAck::Queued(opcode)));
     }
 }
 
@@ -69,6 +84,9 @@ struct Core {
     classic_overflow: [Cell<u16>; cordial_core::devices::CLASSIC_CONNECTIONS + 1],
     #[cfg(feature = "classic")]
     pin_copied: Cell<bool>,
+    filter_command: Cell<Option<FilterUpdate>>,
+    filter_reply: Cell<Option<(FilterUpdate, u8)>>,
+    auto_ack: Cell<Option<AutoAck>>,
     bindings: [Cell<Binding>; BLE_CONNECTIONS],
     fences: [Cell<ChangeFence>; BLE_CONNECTIONS],
     request_revisions: [Cell<u32>; BLE_CONNECTIONS],
@@ -82,6 +100,11 @@ struct Core {
     pair_handle: Cell<u16>,
     changed: Signal<NoopRawMutex, ()>,
     now: fn() -> u64,
+}
+#[derive(Clone, Copy)]
+enum AutoAck {
+    Queued(sys::hci_opcode_t),
+    Waiting(sys::hci_opcode_t, u64),
 }
 #[derive(Clone, Copy)]
 struct Binding {
@@ -146,6 +169,7 @@ struct Radio {
     events: queue::Events,
     links: [Option<Link>; BLE_CONNECTIONS],
     ready: bool,
+    startup_until: Option<u64>,
     states: Option<bool>,
     scan_and_connect: bool,
     scan: u64,
@@ -153,6 +177,7 @@ struct Radio {
     direct: Option<usize>,
     auto: Initiation,
     reconnect: Vec<Peer>,
+    filter_repairs: Vec<FilterRepair>,
     dirty: bool,
     consumed: bool,
     retry_at: u64,
@@ -255,6 +280,7 @@ impl Radio {
             resync_sent: false,
             links: core::array::from_fn(|_| None),
             ready: false,
+            startup_until: None,
             states: None,
             scan_and_connect: false,
             scan: 0,
@@ -262,6 +288,7 @@ impl Radio {
             direct: None,
             auto: Initiation::Idle,
             reconnect: Vec::new(),
+            filter_repairs: Vec::new(),
             dirty: false,
             consumed: false,
             retry_at: 0,
@@ -355,6 +382,9 @@ impl<S: RecordStore> State<S> {
                 classic_overflow: core::array::from_fn(|_| Cell::new(0)),
                 #[cfg(feature = "classic")]
                 pin_copied: Cell::new(false),
+                filter_command: Cell::new(None),
+                filter_reply: Cell::new(None),
+                auto_ack: Cell::new(None),
                 bindings: core::array::from_fn(|_| Cell::new(Binding::EMPTY)),
                 fences: core::array::from_fn(|_| Cell::new(ChangeFence::default())),
                 request_revisions: core::array::from_fn(|_| Cell::new(0)),
@@ -383,11 +413,15 @@ impl<S: RecordStore> State<S> {
         let mut error = None;
         self.runtime.poll(
             |packet| self.core.receiving(packet),
+            || self.core.transferred(),
             || {
                 self.core.receiving_att.set(false);
                 self.core.drain();
             },
-            |failure| error = Some(failure),
+            |failure| {
+                self.core.auto_ack.set(None);
+                error = Some(failure);
+            },
         );
         self.core.drain();
         let transport_failed = error.is_some();
@@ -409,9 +443,40 @@ impl<S: RecordStore> State<S> {
     }
 }
 impl Core {
+    fn transferred(&self) {
+        if let Some(AutoAck::Queued(opcode)) = self.auto_ack.get() {
+            self.auto_ack.set(Some(AutoAck::Waiting(
+                opcode,
+                (self.now)() + HCI_TIMEOUT_MS,
+            )));
+        }
+    }
     fn receiving(&self, packet: &crate::transport::Packet) {
         self.receiving_att.set(false);
         let p = packet.data();
+        if u32::from(packet.kind) == sys::HCI_EVENT_PACKET && p.len() >= 6 {
+            // Correlate before BTstack consumes the response and can send the next command.
+            match u32::from(p[0]) {
+                sys::HCI_EVENT_COMMAND_COMPLETE => {
+                    if let Some(update) = self.filter_command.get()
+                        && update.opcode() == word(p, 3) as sys::hci_opcode_t
+                    {
+                        self.filter_command.set(None);
+                        self.filter_reply.set(Some((update, p[5])));
+                    }
+                }
+                sys::HCI_EVENT_COMMAND_STATUS
+                    if matches!(
+                        self.auto_ack.get(),
+                        Some(AutoAck::Queued(opcode) | AutoAck::Waiting(opcode, _))
+                            if opcode == word(p, 4) as sys::hci_opcode_t
+                    ) =>
+                {
+                    self.auto_ack.set(None);
+                }
+                _ => {}
+            }
+        }
         if packet.kind != 2 || p.len() < 4 {
             return;
         }
@@ -480,6 +545,11 @@ impl Core {
                 packet.bytes.clear();
                 self.controls.borrow_mut().push(packet.bytes);
             }
+        }
+        if let Some((update, status)) = self.filter_reply.take() {
+            self.inner
+                .borrow_mut()
+                .filter_reply(update, status, (self.now)());
         }
         #[cfg(feature = "classic")]
         for overflow in &self.classic_overflow {
