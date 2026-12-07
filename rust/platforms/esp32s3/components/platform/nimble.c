@@ -13,6 +13,7 @@
 #include "bonds.h"
 #include "host/util/util.h"
 #include "store/config/ble_store_config.h"
+#include "os/endian.h"
 #include "os/os_mbuf.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -25,6 +26,9 @@ int ble_hs_pvcy_remove_entry(uint8_t addr_type,const uint8_t *addr);
 void ble_hs_lock(void);
 void ble_hs_unlock(void);
 void ble_gap_conn_foreach_handle(ble_gap_conn_foreach_handle_fn *,void *);
+// NimBLE's ATT UUID encoder preserves the discovered UUID width.
+int ble_uuid_flat(const ble_uuid_t *,void *);
+int ble_uuid_length(const ble_uuid_t *);
 _Static_assert(MYNEWT_VAL(BLE_GATTS),"HID peers require ATT server replies");
 
 _Static_assert(!MYNEWT_VAL(BLE_STATIC_TO_DYNAMIC),"custom IRK requires static NimBLE privacy state");
@@ -36,6 +40,7 @@ typedef struct {
     cordial_ble_peer peer;
     bool started;
     uint16_t connection, interval, create_interval, mtu, read_length;
+    uint16_t include_last, include_end;
     uint8_t prompt, error, settling;
     bool pairing, fast, adopted, closing, secure, mtu_done, reported, read_found;
 } link;
@@ -761,20 +766,75 @@ static int gap(struct ble_gap_event *event,void *arg) {
     }
 }
 
+static int emit_uuid(cordial_ble_event *e,const ble_uuid_t *uuid) {
+    uint8_t data[16];
+    int status=ble_uuid_flat(uuid,data);
+    if(status) { complete(e->request,status);return status; }
+    e->data=data;
+    e->length=ble_uuid_length(uuid);
+    emit(e);
+    return 0;
+}
 static int service_callback(uint16_t conn,const struct ble_gatt_error *error,const struct ble_gatt_svc *service,void *arg) {
     (void)conn;uint32_t request=(uint32_t)(uintptr_t)arg;
     if (error->status) { complete(request,error->status==BLE_HS_EDONE ? 0:error->status);return 0; }
-    cordial_ble_event e={.kind=CORDIAL_BLE_SERVICE,.request=request,.start=service->start_handle,.end=service->end_handle};emit(&e);return 0;
+    cordial_ble_event e={.kind=CORDIAL_BLE_SERVICE,.request=request,.start=service->start_handle,.end=service->end_handle};
+    return emit_uuid(&e,&service->uuid.u);
 }
 static int characteristic_callback(uint16_t conn,const struct ble_gatt_error *error,const struct ble_gatt_chr *c,void *arg) {
     (void)conn;uint32_t request=(uint32_t)(uintptr_t)arg;
     if (error->status) { complete(request,error->status==BLE_HS_EDONE ? 0:error->status);return 0; }
-    cordial_ble_event e={.kind=CORDIAL_BLE_CHARACTERISTIC,.request=request,.start=c->def_handle,.handle=c->val_handle,.properties=c->properties,.uuid=ble_uuid_u16(&c->uuid.u)};emit(&e);return 0;
+    cordial_ble_event e={.kind=CORDIAL_BLE_CHARACTERISTIC,.request=request,.start=c->def_handle,.handle=c->val_handle,.properties=c->properties};
+    return emit_uuid(&e,&c->uuid.u);
 }
 static int descriptor_callback(uint16_t conn,const struct ble_gatt_error *error,uint16_t characteristic,const struct ble_gatt_dsc *d,void *arg) {
     (void)conn;(void)characteristic;uint32_t request=(uint32_t)(uintptr_t)arg;
     if (error->status) { complete(request,error->status==BLE_HS_EDONE ? 0:error->status);return 0; }
-    cordial_ble_event e={.kind=CORDIAL_BLE_DESCRIPTOR,.request=request,.handle=d->handle,.uuid=ble_uuid_u16(&d->uuid.u)};emit(&e);return 0;
+    cordial_ble_event e={.kind=CORDIAL_BLE_DESCRIPTOR,.request=request,.handle=d->handle};
+    return emit_uuid(&e,&d->uuid.u);
+}
+static int include_callback(uint16_t conn,const struct ble_gatt_error *error,struct ble_gatt_attr *attr,void *arg);
+static int read_includes(uint16_t conn,uint16_t start,uint16_t end,void *arg) {
+    // Read By Type returns the declaration handle with each value.
+    return ble_gattc_read_by_uuid(conn,start,end,BLE_UUID16_DECLARE(0x2802),include_callback,arg);
+}
+static int include_callback(uint16_t conn,const struct ble_gatt_error *error,struct ble_gatt_attr *attr,void *arg) {
+    uint32_t request=(uint32_t)(uintptr_t)arg;
+    link *l=by_handle(conn);
+    if (!l || l->read_request!=request) return 0;
+
+    int status=error->status;
+    if (status==BLE_HS_EDONE) {
+        // Each response covers only one page. Even a skipped value advances the range.
+        status=0;
+        if (l->read_found && l->include_last<l->include_end) {
+            l->read_found=false;
+            status=read_includes(conn,l->include_last+1,l->include_end,arg);
+            if (!status) return 0;
+        }
+    } else if (status>BLE_HS_ERR_ATT_BASE && status<BLE_HS_ERR_HCI_BASE) {
+        status=0;
+    } else if (!status) {
+        if (attr->handle<=l->include_last || attr->handle>l->include_end) {
+            status=BLE_HS_EBADDATA;
+        } else {
+            l->include_last=attr->handle;
+            l->read_found=true;
+            uint16_t length=OS_MBUF_PKTLEN(attr->om);
+            if (length!=4 && length!=6) return 0;
+            uint8_t data[6];
+            if (!os_mbuf_copydata(attr->om,0,length,data)) {
+                cordial_ble_event e={.kind=CORDIAL_BLE_INCLUDE,.request=request,.handle=attr->handle,
+                    .start=get_le16(data),.end=get_le16(data+2),.data=data+4,.length=length-4};
+                emit(&e);
+                return 0;
+            }
+            status=BLE_HS_EMSGSIZE;
+        }
+    }
+    l->read_request=0;
+    complete(request,status);
+    return status;
 }
 static int read_callback(uint16_t conn,const struct ble_gatt_error *error,struct ble_gatt_attr *attr,void *arg) {
     uint32_t request=(uint32_t)(uintptr_t)arg;
@@ -947,7 +1007,18 @@ static void command(const cordial_ble_command *c) {
     }
     void *arg=(void *)(uintptr_t)c->request;
     switch(c->kind) {
-    case CORDIAL_BLE_SERVICES: { ble_uuid16_t uuid=BLE_UUID16_INIT(c->number);status=ble_gattc_disc_svc_by_uuid(l->connection,&uuid.u,service_callback,arg);break; }
+    case CORDIAL_BLE_SERVICES:
+        if(c->enabled) {
+            ble_uuid16_t uuid=BLE_UUID16_INIT(c->number);
+            status=ble_gattc_disc_svc_by_uuid(l->connection,&uuid.u,service_callback,arg);
+        } else status=ble_gattc_disc_all_svcs(l->connection,service_callback,arg);
+        break;
+    case CORDIAL_BLE_INCLUDES:
+        l->read_request=c->request;l->read_found=false;
+        l->include_last=c->start-1;l->include_end=c->end;
+        status=read_includes(l->connection,c->start,c->end,arg);
+        if(status) l->read_request=0;
+        break;
     case CORDIAL_BLE_CHARACTERISTICS:status=ble_gattc_disc_all_chrs(l->connection,c->start,c->end,characteristic_callback,arg);break;
     case CORDIAL_BLE_DESCRIPTORS:status=ble_gattc_disc_all_dscs(l->connection,c->start-1,c->end,descriptor_callback,arg);break;
     case CORDIAL_BLE_READ:

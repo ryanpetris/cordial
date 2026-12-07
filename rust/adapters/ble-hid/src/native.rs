@@ -2,7 +2,7 @@
 //! boundary carries owned results to the common HID-over-GATT profile owner.
 use alloc::{boxed::Box, vec::Vec};
 use cordial_core::model::{errors::ErrorCode as Error, link::PromptMethod};
-use cordial_core::{bluetooth::ConnectionPeer, devices::Peer};
+use cordial_core::{bluetooth::ConnectionPeer, devices::Peer, gatt::Uuid};
 
 pub struct Data {
     pub length: u16,
@@ -66,18 +66,28 @@ pub enum Event {
         request: u32,
         start: u16,
         end: u16,
+        uuid: Uuid,
+    },
+    Include {
+        request: u32,
+        /// Handle of the included-service declaration.
+        handle: u16,
+        start: u16,
+        end: u16,
+        /// UUID present in the declaration, if any.
+        uuid: Option<u16>,
     },
     Characteristic {
         request: u32,
-        declaration: Option<u16>,
+        declaration: u16,
         value: u16,
         properties: u8,
-        uuid: u16,
+        uuid: Uuid,
     },
     Descriptor {
         request: u32,
         handle: u16,
-        uuid: u16,
+        uuid: Uuid,
     },
     Data {
         request: u32,
@@ -125,7 +135,12 @@ pub trait Host {
         accept: bool,
         value: Option<&str>,
     ) -> Result<(), Error>;
-    fn services(&mut self, token: u32, request: u32, uuid: u16) -> Result<(), Error>;
+    /// Lists all primary services, or only those matching `uuid`, then completes.
+    fn services(&mut self, token: u32, request: u32, uuid: Option<u16>) -> Result<(), Error>;
+    /// Lists included-service declarations in `start..=end` as Include events,
+    /// then completes. An ATT error response ends the listing successfully.
+    /// Host and transport failures complete with an error.
+    fn includes(&mut self, token: u32, request: u32, start: u16, end: u16) -> Result<(), Error>;
     fn characteristics(
         &mut self,
         token: u32,

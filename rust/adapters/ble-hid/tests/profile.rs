@@ -179,45 +179,46 @@ impl Host for Mock {
     ) -> Result<(), Error> {
         Ok(())
     }
-    fn services(&mut self, _: u32, request: u32, uuid: u16) -> Result<(), Error> {
-        self.0.borrow_mut().log.push(("services", uuid));
-        if uuid != 0x1812 {
-            if self.0.borrow().information {
-                let starts: &[u16] = match uuid {
-                    0x180f => &[100, 140],
-                    0x180a => &[200],
-                    0x1800 => &[300],
-                    _ => &[],
-                };
-                for start in starts {
-                    self.0.borrow_mut().events.push_back(Raw::Service {
+    fn services(&mut self, _: u32, request: u32, uuid: Option<u16>) -> Result<(), Error> {
+        let mut s = self.0.borrow_mut();
+        s.log.push(("services", uuid.unwrap_or_default()));
+        let matches = |service| uuid.is_none_or(|uuid| uuid == service);
+        if matches(0x1812) {
+            if s.reject_services {
+                return Err(Error::Busy);
+            }
+            if let Some(error) = s.services_error {
+                s.events.push_back(Raw::Complete {
+                    request,
+                    result: Err(error),
+                });
+                return Ok(());
+            }
+        }
+        for (service, starts) in [
+            (0x1812, &[10, 50][..]),
+            (0x180f, &[100, 140]),
+            (0x180a, &[200]),
+            (0x1800, &[300]),
+        ] {
+            if matches(service) && (service == 0x1812 || s.information) {
+                for &start in starts {
+                    s.events.push_back(Raw::Service {
                         request,
-                        start: *start,
-                        end: *start + 19,
+                        start,
+                        end: start + 19,
+                        uuid: service.into(),
                     });
                 }
             }
-            self.complete(request);
-            return Ok(());
         }
-        if self.0.borrow().reject_services {
-            return Err(Error::Busy);
-        }
-        let error = self.0.borrow().services_error;
-        if let Some(error) = error {
-            self.0.borrow_mut().events.push_back(Raw::Complete {
-                request,
-                result: Err(error),
-            });
-            return Ok(());
-        }
-        for start in [10, 50] {
-            self.0.borrow_mut().events.push_back(Raw::Service {
-                request,
-                start,
-                end: start + 19,
-            });
-        }
+        s.events.push_back(Raw::Complete {
+            request,
+            result: Ok(()),
+        });
+        Ok(())
+    }
+    fn includes(&mut self, _: u32, request: u32, _: u16, _: u16) -> Result<(), Error> {
         self.complete(request);
         Ok(())
     }
@@ -231,10 +232,10 @@ impl Host for Mock {
             };
             self.0.borrow_mut().events.push_back(Raw::Characteristic {
                 request,
-                declaration: Some(start + 1),
+                declaration: start + 1,
                 value: start + 2,
                 properties: if start < 200 { 0x12 } else { 2 },
-                uuid,
+                uuid: uuid.into(),
             });
             self.complete(request);
             return Ok(());
@@ -242,10 +243,10 @@ impl Host for Mock {
         if self.0.borrow().malformed {
             self.0.borrow_mut().events.push_back(Raw::Characteristic {
                 request,
-                declaration: Some(start + 1),
+                declaration: start + 1,
                 value: start + 1,
                 properties: 2,
-                uuid: 0x2a4b,
+                uuid: 0x2a4b.into(),
             });
         }
         let output_properties = self.0.borrow().output_properties.unwrap_or(8);
@@ -256,10 +257,10 @@ impl Host for Mock {
         ] {
             self.0.borrow_mut().events.push_back(Raw::Characteristic {
                 request,
-                declaration: Some(start + offset),
+                declaration: start + offset,
                 value: start + offset + 1,
                 properties,
-                uuid,
+                uuid: uuid.into(),
             });
         }
         self.complete(request);
@@ -271,7 +272,7 @@ impl Host for Mock {
             self.0.borrow_mut().events.push_back(Raw::Descriptor {
                 request,
                 handle: start,
-                uuid: 0x2902,
+                uuid: 0x2902.into(),
             });
             self.complete(request);
             return Ok(());
@@ -279,13 +280,13 @@ impl Host for Mock {
         self.0.borrow_mut().events.push_back(Raw::Descriptor {
             request,
             handle: start,
-            uuid: 0x2908,
+            uuid: 0x2908.into(),
         });
         if start == 16 || start == 56 {
             self.0.borrow_mut().events.push_back(Raw::Descriptor {
                 request,
                 handle: start + 1,
-                uuid: 0x2902,
+                uuid: 0x2902.into(),
             });
         }
         self.complete(request);

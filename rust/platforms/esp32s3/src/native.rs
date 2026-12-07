@@ -3,6 +3,7 @@
 use cordial_ble_hid::native::{Data, Event, Host};
 use cordial_core::bluetooth::ConnectionPeer;
 use cordial_core::devices::{Peer, display_name};
+use cordial_core::gatt::Uuid;
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex as Raw},
@@ -145,18 +146,26 @@ fn copy_event(e: &ffi::cordial_ble_event) -> Result<(), Error> {
             request,
             start: e.start,
             end: e.end,
+            uuid: Uuid::from_wire(bytes)?,
+        },
+        ffi::cordial_ble_kind_CORDIAL_BLE_INCLUDE => Event::Include {
+            request,
+            handle: e.handle,
+            start: e.start,
+            end: e.end,
+            uuid: bytes.try_into().ok().map(u16::from_le_bytes),
         },
         ffi::cordial_ble_kind_CORDIAL_BLE_CHARACTERISTIC => Event::Characteristic {
             request,
-            declaration: (e.start != 0).then_some(e.start),
+            declaration: e.start,
             value: e.handle,
             properties: e.properties,
-            uuid: e.uuid,
+            uuid: Uuid::from_wire(bytes)?,
         },
         ffi::cordial_ble_kind_CORDIAL_BLE_DESCRIPTOR => Event::Descriptor {
             request,
             handle: e.handle,
-            uuid: e.uuid,
+            uuid: Uuid::from_wire(bytes)?,
         },
         ffi::cordial_ble_kind_CORDIAL_BLE_DATA => Event::Data {
             request,
@@ -351,13 +360,26 @@ impl Host for Native {
         }
         Self::submit(&c)
     }
-    fn services(&mut self, token: u32, request: u32, uuid: u16) -> Result<(), Error> {
+    fn services(&mut self, token: u32, request: u32, uuid: Option<u16>) -> Result<(), Error> {
         let mut c = Self::command(
             ffi::cordial_ble_command_kind_CORDIAL_BLE_SERVICES,
             token,
             request,
         );
-        c.number = uuid.into();
+        if let Some(uuid) = uuid {
+            c.enabled = 1;
+            c.number = uuid.into();
+        }
+        Self::submit(&c)
+    }
+    fn includes(&mut self, token: u32, request: u32, start: u16, end: u16) -> Result<(), Error> {
+        let mut c = Self::command(
+            ffi::cordial_ble_command_kind_CORDIAL_BLE_INCLUDES,
+            token,
+            request,
+        );
+        c.start = start;
+        c.end = end;
         Self::submit(&c)
     }
     fn characteristics(

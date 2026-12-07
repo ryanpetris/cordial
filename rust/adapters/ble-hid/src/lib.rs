@@ -530,6 +530,7 @@ impl<H: Host> Backend<H> {
             | NativeEvent::Prompt { token, .. }
             | NativeEvent::Disconnected { token, .. }
             | NativeEvent::Notification { token, .. } => (Some(*token), None),
+            NativeEvent::Include { .. } => return,
             NativeEvent::Service { request, .. }
             | NativeEvent::Characteristic { request, .. }
             | NativeEvent::Descriptor { request, .. }
@@ -867,7 +868,7 @@ impl<H: Host> Backend<H> {
             }
             Step::Services => {
                 link.service = 0;
-                self.host.services(token, request, 0x1812)
+                self.host.services(token, request, Some(0x1812))
             }
             Step::Characteristics => {
                 link.characteristics.clear();
@@ -960,22 +961,18 @@ impl<H: Host> Backend<H> {
                     return Err(Error::UnsupportedHid);
                 }
                 let service = link.services[link.service];
-                // Some public cache APIs expose only the value handle. The
-                // descriptor enumeration remains scoped to this characteristic.
-                let boundary = declaration.unwrap_or(value);
-                if boundary < service.start
-                    || value < boundary
+                if declaration < service.start
+                    || declaration >= value
                     || value > service.end
-                    || declaration.is_some_and(|d| d >= value)
                     || link
                         .characteristics
                         .last()
-                        .is_some_and(|c| c.value >= boundary)
+                        .is_some_and(|c| c.value >= declaration)
                 {
                     return Err(Error::UnsupportedHid);
                 }
                 if let Some(last) = link.characteristics.last_mut() {
-                    last.end = boundary - 1;
+                    last.end = declaration - 1;
                 }
                 push(
                     &mut link.characteristics,
@@ -983,7 +980,7 @@ impl<H: Host> Backend<H> {
                         value,
                         end: service.end,
                         properties,
-                        uuid,
+                        uuid: uuid.as_u16().unwrap_or_default(),
                     },
                     CHARACTERISTICS,
                 )?;
@@ -996,10 +993,10 @@ impl<H: Host> Backend<H> {
                 if handle <= c.value || handle > c.end {
                     return Err(Error::UnsupportedHid);
                 }
-                match uuid {
-                    0x2908 if link.reference == 0 => link.reference = handle,
-                    0x2902 if link.cccd == 0 => link.cccd = handle,
-                    0x2908 | 0x2902 => return Err(Error::UnsupportedHid),
+                match uuid.as_u16() {
+                    Some(0x2908) if link.reference == 0 => link.reference = handle,
+                    Some(0x2902) if link.cccd == 0 => link.cccd = handle,
+                    Some(0x2908 | 0x2902) => return Err(Error::UnsupportedHid),
                     _ => {}
                 }
             }

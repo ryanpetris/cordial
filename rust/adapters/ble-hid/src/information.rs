@@ -115,7 +115,7 @@ impl<H: Host> Backend<H> {
         });
         let token = link.token;
         let result = match action {
-            Action::Services(uuid) => self.host.services(token, request, uuid),
+            Action::Services(uuid) => self.host.services(token, request, Some(uuid)),
             Action::Characteristics { start, end, .. } => {
                 link.info.last_characteristic = None;
                 link.info.endpoint_start = link.info.endpoints.len();
@@ -189,20 +189,21 @@ impl<H: Host> Backend<H> {
                     uuid: service,
                 }) = link.info.current
                 {
-                    let boundary = declaration.unwrap_or(value);
-                    if boundary < start || value <= boundary && declaration.is_some() || value > end
-                    {
+                    if declaration < start || value <= declaration || value > end {
                         link.info.malformed = true;
                         return;
                     }
                     if let Some(i) = link.info.last_characteristic {
-                        if boundary <= link.info.endpoints[i].c.value {
+                        if declaration <= link.info.endpoints[i].c.value {
                             link.info.malformed = true;
                             return;
                         }
-                        link.info.endpoints[i].c.end = boundary - 1;
+                        link.info.endpoints[i].c.end = declaration - 1;
                         link.info.last_characteristic = None;
                     }
+                    let Some(uuid) = uuid.as_u16() else {
+                        return;
+                    };
                     let wanted = match service {
                         0x180f => matches!(uuid, 0x2a19 | 0x2bed | 0x2bf0 | 0x2be9),
                         0x1800 => matches!(uuid, 0x2a00 | 0x2a01),
@@ -227,6 +228,9 @@ impl<H: Host> Backend<H> {
                 }
             }
             NativeEvent::Descriptor { handle, uuid, .. } => {
+                let Some(uuid) = uuid.as_u16() else {
+                    return;
+                };
                 if let Some(Action::Descriptors(i)) = link.info.current {
                     let e = link.info.endpoints[i];
                     if uuid == 0x2902 && e.cccd == 0 && handle > e.c.value && handle <= e.c.end {
