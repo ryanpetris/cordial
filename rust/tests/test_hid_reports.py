@@ -93,6 +93,8 @@ int main(void) {
         source = (ROOT / "platforms/esp32s3/components/platform/nimble.c").read_text()
         start = source.index("static uint8_t operation_error(")
         errors = source[start:source.index("\n}", start) + 2]
+        complete = source[source.index("static void complete_status("):source.index("static uint8_t bond_error(")]
+        complete += source[source.index("static void complete("):source.index("static bool bonds(")]
         helper = source[source.index("static void complete_uuid("):source.index("static int write_callback(")]
         run_c(r'''
 #include <assert.h>
@@ -105,6 +107,7 @@ int main(void) {
 #define BLE_HS_ETIMEOUT 4
 #define BLE_HS_ENOTSUP 5
 #define BLE_HS_ENOTCONN 6
+#define BLE_HS_EBADDATA 7
 #define BLE_ATT_ERR_ATTR_NOT_FOUND 10
 #define BLE_ATT_ERR_READ_NOT_PERMITTED 2
 #define BLE_ATT_ERR_WRITE_NOT_PERMITTED 3
@@ -124,13 +127,13 @@ struct ble_gatt_attr {uint16_t offset;struct os_mbuf *om;};
 static int os_mbuf_copydata(struct os_mbuf *m,int offset,int length,void *data) {memcpy(data,m->data+offset,length);return 0;}
 static link *by_handle(uint16_t conn) {return conn==7?&connection:NULL;}
 static unsigned values,completions;
-static uint8_t code,first;
+static uint8_t code,first,att_error;
 static void emit(const cordial_ble_event *e) {
     assert(e->request==9);
     if(e->kind==CORDIAL_BLE_DATA) {assert(e->offset==0 && e->length==16);first=e->data[0];values++;}
-    else {assert(e->kind==CORDIAL_BLE_COMPLETE);code=e->code;completions++;}
+    else {assert(e->kind==CORDIAL_BLE_COMPLETE);code=e->code;att_error=e->att_error;completions++;}
 }
-''' + errors + helper + r'''
+''' + errors + complete + helper + r'''
 static void finish(int status) {
     struct ble_gatt_error error={status};
     connection.read_request=9;connection.read_found=false;
@@ -147,22 +150,29 @@ int main(void) {
     assert(values==1 && first==1 && !completions);
     error.status=BLE_HS_EDONE;
     assert(!uuid_callback(7,&error,NULL,(void *)(uintptr_t)9));
-    assert(completions==1 && code==CORDIAL_BLE_OK && !connection.read_request);
+    assert(completions==1 && code==CORDIAL_BLE_OK && !att_error && !connection.read_request);
     assert(!uuid_callback(7,&error,NULL,(void *)(uintptr_t)9) && completions==1);
     // Any ATT error response from the peer means it offers no readable value.
     const int peer[]={BLE_ATT_ERR_ATTR_NOT_FOUND,BLE_ATT_ERR_READ_NOT_PERMITTED,
         BLE_ATT_ERR_INSUFFICIENT_AUTHOR,BLE_ATT_ERR_REQ_NOT_SUPPORTED,BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN,0xff};
     for(unsigned i=0;i<sizeof peer/sizeof *peer;i++) {
-        finish(BLE_HS_ATT_ERR(peer[i]));assert(code==CORDIAL_BLE_UNSUPPORTED);
+        finish(BLE_HS_ATT_ERR(peer[i]));assert(code==CORDIAL_BLE_UNSUPPORTED && att_error);
     }
     // Host and transport failures never look like a missing value.
     const int host[]={BLE_HS_ETIMEOUT,BLE_HS_ENOTCONN,BLE_HS_ENOMEM,BLE_HS_ENOTSUP,BLE_HS_EMSGSIZE,0x208};
     for(unsigned i=0;i<sizeof host/sizeof *host;i++) {
-        finish(host[i]);assert(code!=CORDIAL_BLE_UNSUPPORTED && code!=CORDIAL_BLE_OK);
+        finish(host[i]);assert(code!=CORDIAL_BLE_UNSUPPORTED && code!=CORDIAL_BLE_OK && !att_error);
     }
     finish(BLE_HS_ETIMEOUT);assert(code==CORDIAL_BLE_TIMEOUT);
     finish(BLE_HS_ENOTSUP);assert(code==CORDIAL_BLE_CONNECTION);
     complete_uuid(9,BLE_HS_ENOMEM);assert(code==CORDIAL_BLE_CAPACITY);
+    complete(9,BLE_HS_ENOTSUP);assert(code==CORDIAL_BLE_UNSUPPORTED && !att_error);
+    complete(9,BLE_HS_ATT_ERR(BLE_ATT_ERR_READ_NOT_PERMITTED));assert(code==CORDIAL_BLE_UNSUPPORTED && att_error);
+    complete(9,BLE_HS_ENOTCONN);assert(code==CORDIAL_BLE_CONNECTION && !att_error);
+    // A malformed response is the peer's fault, like an ATT error response.
+    complete(9,BLE_HS_EBADDATA);assert(code==CORDIAL_BLE_CONNECTION && att_error);
+    finish(BLE_HS_EBADDATA);assert(code==CORDIAL_BLE_UNSUPPORTED && att_error);
+    complete(9,BLE_HS_ATT_ERR(BLE_ATT_ERR_ATTR_NOT_FOUND));assert(code==CORDIAL_BLE_CONNECTION && att_error);
     connection=(link){.read_request=9};buffer.length=513;error.status=0;
     assert(uuid_callback(7,&error,&attr,(void *)(uintptr_t)9)==BLE_HS_EMSGSIZE);
     assert(!connection.read_request && code==CORDIAL_BLE_REPORT_SIZE);

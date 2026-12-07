@@ -51,7 +51,7 @@ Additional recovery rules:
 | `/sequence.pb` | `Sequence` | Next device and profile IDs |
 | `/devices/<id>/device.pb` | `Device` | Policy and portable bond; commits the device's existence |
 | `/devices/<id>/settings.pb` | `Settings` | Explicitly saved physical-device preferences with integration metadata |
-| `/devices/<id>/layout.pb` | `Layout` | Cached HID report maps and (for BLE) report characteristics and GATT Database Hash |
+| `/devices/<id>/layout.pb` | `Layout` | Cached raw HID report maps and, for BLE, the GATT attribute table and optional GATT Database Hash |
 | `/profiles/<id>/profile.pb` | `Profile` | Profile name and derived roles; commits the profile's existence |
 | `/profiles/<id>/rules.pb` | `Rules` | Sorted profile rules |
 | `/.file-upload` | Raw bytes | Host staging path for chunked uploads; accessible via file commands, excluded from migration datasets |
@@ -73,7 +73,7 @@ Outer payload field numbers in format `2`:
 | `Sequence` | `next_device = 2`, `next_profile = 3` |
 | `Device` | `policy = 2`, `bond = 3` |
 | `Settings` | `preferences = 2` |
-| `Layout` | `maps = 2`, `reports = 3`, `database_hash = 4` |
+| `Layout` | `maps = 2`, `database_hash = 4`, `attributes = 5` |
 | `Profile` | `name = 2`, `roles = 3` |
 | `Rules` | `rules = 2` |
 
@@ -142,7 +142,12 @@ Every preference update rewrites `/adapter.pb` durably before updating runtime s
 | `wheel.invert` | `wheel.invert` |
 | `thumbwheel.invert` | `thumbwheel.invert` |
 
-- **HID layout** (`layout.pb`): optional cache of raw report maps, BLE report characteristic handles/CCCDs, and 16-byte GATT Database Hash so subsequent connections start forwarding without rediscovery. Saved only when free space covers the 32 KiB maintenance reserve, 16 KiB pairing reserve, and the file itself; automatically deleted if corrupt, unusable, re-paired, or if writing encroaches on reserves.
+- **HID layout** (`layout.pb`): optional cache holding a `Layout` message with the raw HID report maps for every device.
+
+  - **BLE contents**: For a BLE device, the file also holds the device's GATT attribute table (every primary service, included service, and characteristic declaration, and every descriptor). It holds the device's 16-byte GATT Database Hash only when the device provides one. A BLE layout without an attribute table is unusable.
+  - **BLE reconnect**: On reconnect, the adapter checks that the saved table still applies. It compares the Database Hash when one is saved, and otherwise compares the device's primary services with the saved ones. If the check passes, the adapter reuses the table without discovering characteristics or descriptors again. If the check fails, the adapter discovers the device again and replaces the file.
+  - **Uncached BLE devices**: The adapter saves no layout for a BLE device whose table exceeds 256 attributes or cannot be read in full. Firmware built with the `btstack` Bluetooth host saves no layout for a BLE device. In these cases, the adapter discovers the device on every connection.
+  - **Reserves and deletion**: The adapter saves the file only when free space covers the 32 KiB maintenance reserve, the 16 KiB pairing reserve, and the file itself. The adapter automatically deletes the file if it is corrupt or unusable, if the device is re-paired, or if writing encroaches on reserves.
 
 ### Profiles (`/profiles/<id>/`)
 

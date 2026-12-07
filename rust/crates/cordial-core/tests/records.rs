@@ -1,6 +1,6 @@
 //! Every saved record round-trips through its `proto/storage.proto` message.
 use cordial_core::{
-    bluetooth::{DatabaseHash, Layout, LayoutReport, ReportMap, ReportType},
+    bluetooth::{DatabaseHash, Layout, ReportMap},
     bonds::{self, Bond, Keys, Security},
     compact::{Metadata, Preference, Range},
     devices::{AdapterPreference, Peer, Policies, Policy, Roles, Transports},
@@ -327,56 +327,84 @@ fn settings_round_trip() {
 }
 
 #[test]
-fn layouts_round_trip_with_report_maps_as_bytes() {
+fn layouts_round_trip_with_report_maps_and_att_order_bytes() {
+    use cordial_core::gatt::{Attribute, Table, Uuid};
+
     let classic = Layout {
         maps: vec![ReportMap(vec![5, 1, 9, 6, 0xa1, 1, 0xc0])],
-        reports: Vec::new(),
-        hash: None,
+        ..Layout::default()
     };
+    let wide = Uuid::from_wire(&[
+        0xfb, 0x34, 0x9b, 0x5f, 0x80, 0, 0, 0x80, 0, 0x10, 0, 0, 0x12, 0x18, 0, 0,
+    ])
+    .unwrap();
     let ble = Layout {
-        maps: vec![ReportMap(vec![5, 1, 9, 6]), ReportMap(vec![6, 0, 0xff])],
-        reports: vec![
-            LayoutReport {
-                service: 0,
-                kind: ReportType::Input,
-                id: 0,
-                value: 0x10,
-                properties: 0x12,
-                cccd: 0x11,
-            },
-            LayoutReport {
-                service: 1,
-                kind: ReportType::Feature,
-                id: 3,
-                value: 0x20,
-                properties: 0x0a,
-                cccd: 0,
-            },
-        ],
+        maps: vec![ReportMap(vec![5, 1, 9, 6])],
+        table: Some(
+            Table::new(vec![
+                Attribute::primary_service(1, 9, wide).unwrap(),
+                Attribute::characteristic(2, 2, 3, 0x2a4bu16.into()).unwrap(),
+                Attribute::characteristic(4, 0x12, 5, 0x2a4du16.into()).unwrap(),
+                Attribute::descriptor(7, 0x2908u16.into(), &[0, 1]).unwrap(),
+                Attribute::descriptor(8, 0x2902u16.into(), &[]).unwrap(),
+                Attribute::descriptor(9, wide, &[]).unwrap(),
+            ])
+            .unwrap(),
+        ),
         hash: Some(DatabaseHash([0x5a; 16])),
     };
-    for layout in [classic, ble] {
+    for (layout, transport) in [(classic, Transport::Classic), (ble, Transport::Ble)] {
         let bytes = layouts::encode(&layout).unwrap();
         assert_eq!(bytes.capacity(), bytes.len());
         let saved: saved::Layout = canonical(&bytes);
         assert_eq!(saved.maps[0], layout.maps[0].0);
-        assert_eq!(layouts::decode(&bytes), Ok(layout));
+        let decoded = layouts::decode(&bytes).unwrap();
+        assert!(decoded.valid(transport));
+        assert_eq!(decoded, layout);
+        if let Some(table) = &layout.table {
+            assert!(
+                table.rows().iter().map(Attribute::stored_parts).eq(decoded
+                    .table
+                    .unwrap()
+                    .rows()
+                    .iter()
+                    .map(Attribute::stored_parts))
+            );
+        }
     }
-    // A hash of another length, or a report of an unknown type, is undecodable.
     let mut bad = saved::Layout {
-        format: cordial_protocol::storage::CURRENT_FORMAT,
+        format: saved::CURRENT_FORMAT,
         maps: vec![vec![1]],
-        reports: Vec::new(),
         database_hash: vec![1; 15],
+        ..Default::default()
     };
     assert!(layouts::decode(&bad.encode_to_vec()).is_err());
     bad.database_hash.clear();
-    bad.reports.push(saved::Report {
-        r#type: 9,
-        value_handle: 1,
-        ..saved::Report::default()
+    bad.attributes.push(saved::Attribute {
+        handle: 1,
+        r#type: vec![8],
+        ..Default::default()
     });
     assert!(layouts::decode(&bad.encode_to_vec()).is_err());
+}
+
+#[test]
+fn released_ble_layout_is_discarded_but_classic_still_loads() {
+    let mut store = support::Store::default();
+    let key = record_key(5, 1);
+    let classic = [8, 2, 18, 1, 1];
+    let mut ble = classic.to_vec();
+    // Field 3 holds an Input report with value handle 5 and CCCD handle 6.
+    ble.extend([26, 8, 16, 1, 32, 5, 40, 18, 48, 6]);
+    let decoded = layouts::decode(&ble).unwrap();
+    assert!(decoded.table.is_none());
+    assert!(!decoded.valid(Transport::Ble));
+    store.records.insert(key, ble);
+    assert_eq!(block_on(layouts::load(&mut store, 1, Transport::Ble)), None);
+    assert!(!store.records.contains_key(&key));
+    store.records.insert(key, classic.to_vec());
+    assert!(block_on(layouts::load(&mut store, 1, Transport::Classic)).is_some());
+    assert_eq!(store.records[&key], classic);
 }
 
 #[test]

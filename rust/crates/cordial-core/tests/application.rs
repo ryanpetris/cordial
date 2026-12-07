@@ -12,7 +12,7 @@ use cordial_core::model::{
 };
 use cordial_core::{
     application::{Application, Bootloader, Build},
-    bluetooth::{Event, InputReport, Layout, LayoutReport, ReportMap, ReportType},
+    bluetooth::{Event, InputReport, Layout, ReportMap},
     compact::{Metadata, Preference},
     devices::{Device as SavedDevice, Live, Peer, Policies, Policy, Roles},
     interfaces::Interface,
@@ -2539,21 +2539,24 @@ const NUMBERED_MAP: &[u8] = &[
 fn classic_layout(map: &[u8]) -> Layout {
     Layout {
         maps: vec![ReportMap(map.to_vec())],
-        reports: Vec::new(),
+        table: None,
         hash: None,
     }
 }
 fn ble_layout() -> Layout {
     Layout {
         maps: vec![ReportMap(KEYBOARD_MAP.to_vec())],
-        reports: vec![LayoutReport {
-            service: 0,
-            kind: ReportType::Input,
-            id: 0,
-            value: 0x10,
-            properties: 0x12,
-            cccd: 0x11,
-        }],
+        table: Some(
+            cordial_core::gatt::Table::new(vec![
+                cordial_core::gatt::Attribute::primary_service(1, 0x12, 0x1812u16.into()).unwrap(),
+                cordial_core::gatt::Attribute::characteristic(2, 2, 3, 0x2a4bu16.into()).unwrap(),
+                cordial_core::gatt::Attribute::characteristic(0xf, 0x12, 0x10, 0x2a4du16.into())
+                    .unwrap(),
+                cordial_core::gatt::Attribute::descriptor(0x11, 0x2902u16.into(), &[]).unwrap(),
+                cordial_core::gatt::Attribute::descriptor(0x12, 0x2908u16.into(), &[0, 1]).unwrap(),
+            ])
+            .unwrap(),
+        ),
         hash: None,
     }
 }

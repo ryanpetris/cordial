@@ -5,14 +5,19 @@ use cordial_ble_hid::{
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
     bluetooth::{
-        Bluetooth, ConnectionPeer, ConnectionSecurity, DatabaseHash, Descriptor, Event, Layout,
-        LayoutReport, ReportMap, ReportType,
+        Bluetooth, ConnectionPeer, ConnectionSecurity, DatabaseHash, Event, Layout, ReportMap,
+        ReportType,
     },
     devices::Peer,
+    gatt::{Attribute, MAX_ATTRIBUTES, Table, Uuid},
     link::{LinkId, ServiceId, WriteId},
 };
 use embassy_futures::block_on;
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+};
 
 const SECURITY: ConnectionSecurity = ConnectionSecurity {
     encrypted: Some(true),
@@ -34,6 +39,30 @@ const MAP: &[u8] = &[
     0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x09, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00,
     0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0xc0,
 ];
+const HASH: [u8; 16] = [0x5a; 16];
+const HASH_HANDLE: u16 = 4;
+const INCLUDED: [(u16, u16, u16, Option<u16>); 3] = [
+    (241, 100, 119, Some(0x180f)),
+    (242, 200, 219, Some(0x180a)),
+    (243, 300, 319, None),
+];
+
+thread_local! { static NOW: Cell<u64> = const { Cell::new(0) }; }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Request {
+    Hash,
+    Services,
+    Includes(u16, u16),
+    Characteristics(u16, u16),
+    Descriptors(u16, u16),
+    Read(u16, bool),
+    Subscribe(u16, u16, bool),
+    Write(u16, bool),
+}
+
+use Request::*;
+
 #[derive(Default)]
 struct State {
     events: VecDeque<Raw>,
@@ -52,29 +81,31 @@ struct State {
     information: bool,
     fail_info_reads: bool,
     map_size: usize,
-    /// Every request in order, as (procedure, uuid or handle).
+    gatt: Vec<Request>,
     log: Vec<(&'static str, u16)>,
     /// Hold CCCD write completions until the test releases them.
     hold: bool,
     held: VecDeque<Raw>,
-    /// Number of upcoming CCCD writes that fail.
-    fail_subscribes: usize,
-    /// Completes HID service discovery with this error.
-    services_error: Option<Error>,
-    /// HID characteristic discovery reports a malformed declaration first.
-    malformed: bool,
-    /// Report map reads return a map that does not compile.
+    fail_subscribe: Option<bool>,
+    reject_subscribe: bool,
+    services_error: Option<(Error, bool)>,
+    malformed: Option<u16>,
+    characteristics_error: Option<(u16, bool)>,
+    bad_include: bool,
+    no_hid: bool,
     bad_map: bool,
-    /// Reads of this handle complete with an error response.
-    read_error: Option<u16>,
-    /// The device's GATT Database Hash; reading an absent one fails.
+    changed_map: bool,
+    empty_map: bool,
+    read_error: Option<(u16, bool)>,
+    reject_read: Option<u16>,
     hash: Option<[u8; 16]>,
-    /// Reading the Database Hash completes with this error response.
-    hash_error: Option<Error>,
-    /// The host refuses to submit Database Hash reads.
+    hash_characteristic: bool,
+    hash_error: Option<(Error, bool)>,
     reject_hash: bool,
-    /// The Database Hash value is delivered truncated.
     short_hash: bool,
+    moved_service: bool,
+    /// Single-handle vendor services listed after the others.
+    vendor_services: u16,
     /// Number of upcoming accept-list, scan, offer, and disconnect submissions
     /// the host cannot queue.
     full: usize,
@@ -82,6 +113,33 @@ struct State {
 #[derive(Clone)]
 struct Mock(Rc<RefCell<State>>);
 impl Mock {
+    fn hash(&self, request: u32, probe: Request) -> Result<(), Error> {
+        let mut s = self.0.borrow_mut();
+        s.gatt.push(probe);
+        if s.reject_hash {
+            return Err(Error::Busy);
+        }
+        let (result, att_error) = match (s.hash_error, s.hash) {
+            (Some((error, att_error)), _) => (Err(error), att_error),
+            (None, Some(hash)) => {
+                let length = if s.short_hash { 8 } else { 16 };
+                s.events.push_back(Raw::Data {
+                    request,
+                    offset: 0,
+                    data: Data::new(&hash[..length])?,
+                });
+                (Ok(()), false)
+            }
+            _ => (Err(Error::UnsupportedHid), true),
+        };
+        s.events.push_back(Raw::Complete {
+            request,
+            result,
+            att_error,
+        });
+        Ok(())
+    }
+
     fn queue_full(&self) -> bool {
         let mut s = self.0.borrow_mut();
         let full = s.full > 0;
@@ -92,6 +150,7 @@ impl Mock {
         self.0.borrow_mut().events.push_back(Raw::Complete {
             request,
             result: Ok(()),
+            att_error: false,
         });
     }
 }
@@ -179,69 +238,60 @@ impl Host for Mock {
     ) -> Result<(), Error> {
         Ok(())
     }
-    fn services(&mut self, _: u32, request: u32, uuid: Option<u16>) -> Result<(), Error> {
+    fn services(&mut self, _: u32, request: u32) -> Result<(), Error> {
         let mut s = self.0.borrow_mut();
-        s.log.push(("services", uuid.unwrap_or_default()));
-        let matches = |service| uuid.is_none_or(|uuid| uuid == service);
-        if matches(0x1812) {
-            if s.reject_services {
-                return Err(Error::Busy);
-            }
-            if let Some(error) = s.services_error {
-                s.events.push_back(Raw::Complete {
-                    request,
-                    result: Err(error),
-                });
-                return Ok(());
-            }
+        s.gatt.push(Services);
+        if s.reject_services {
+            return Err(Error::Busy);
         }
-        for (service, starts) in [
-            (0x1812, &[10, 50][..]),
-            (0x180f, &[100, 140]),
-            (0x180a, &[200]),
-            (0x1800, &[300]),
-        ] {
-            if matches(service) && (service == 0x1812 || s.information) {
-                for &start in starts {
-                    s.events.push_back(Raw::Service {
-                        request,
-                        start,
-                        end: start + 19,
-                        uuid: service.into(),
-                    });
-                }
-            }
+        if let Some((error, att_error)) = s.services_error.take() {
+            s.events.push_back(Raw::Complete {
+                request,
+                result: Err(error),
+                att_error,
+            });
+            return Ok(());
         }
-        s.events.push_back(Raw::Complete {
-            request,
-            result: Ok(()),
-        });
-        Ok(())
-    }
-    fn includes(&mut self, _: u32, request: u32, _: u16, _: u16) -> Result<(), Error> {
+        let services = primary_services(&s);
+        for (start, end, uuid) in services {
+            s.events.push_back(Raw::Service {
+                request,
+                start,
+                end,
+                uuid,
+            });
+        }
+        drop(s);
         self.complete(request);
         Ok(())
     }
-    fn characteristics(&mut self, _: u32, request: u32, start: u16, _: u16) -> Result<(), Error> {
-        self.0.borrow_mut().log.push(("characteristics", start));
-        if start >= 100 {
-            let uuid = match start {
-                100 | 140 => 0x2a19,
-                200 => 0x2a26,
-                _ => 0x2a00,
-            };
-            self.0.borrow_mut().events.push_back(Raw::Characteristic {
+    fn includes(&mut self, _: u32, request: u32, start: u16, end: u16) -> Result<(), Error> {
+        let mut s = self.0.borrow_mut();
+        s.gatt.push(Includes(start, end));
+        let page = match start {
+            240 => &INCLUDED[..2],
+            243 if s.bad_include => &INCLUDED[..1],
+            243 => &INCLUDED[2..],
+            _ => &[],
+        };
+        for &(handle, start, end, uuid) in page {
+            s.events.push_back(Raw::Include {
                 request,
-                declaration: start + 1,
-                value: start + 2,
-                properties: if start < 200 { 0x12 } else { 2 },
-                uuid: uuid.into(),
+                handle,
+                start,
+                end,
+                uuid,
             });
-            self.complete(request);
-            return Ok(());
         }
-        if self.0.borrow().malformed {
-            self.0.borrow_mut().events.push_back(Raw::Characteristic {
+        drop(s);
+        self.complete(request);
+        Ok(())
+    }
+    fn characteristics(&mut self, _: u32, request: u32, start: u16, end: u16) -> Result<(), Error> {
+        let mut s = self.0.borrow_mut();
+        s.gatt.push(Characteristics(start, end));
+        if s.malformed == Some(start) {
+            s.events.push_back(Raw::Characteristic {
                 request,
                 declaration: start + 1,
                 value: start + 1,
@@ -249,109 +299,101 @@ impl Host for Mock {
                 uuid: 0x2a4b.into(),
             });
         }
-        let output_properties = self.0.borrow().output_properties.unwrap_or(8);
-        for (offset, uuid, properties) in [
-            (1, 0x2a4b, 2),
-            (4, 0x2a4d, 0x12),
-            (10, 0x2a4d, output_properties),
-        ] {
-            self.0.borrow_mut().events.push_back(Raw::Characteristic {
-                request,
-                declaration: start + offset,
-                value: start + offset + 1,
-                properties,
-                uuid: uuid.into(),
-            });
-        }
-        self.complete(request);
-        Ok(())
-    }
-    fn descriptors(&mut self, _: u32, request: u32, start: u16, _: u16) -> Result<(), Error> {
-        self.0.borrow_mut().log.push(("descriptors", start));
-        if start >= 100 {
-            self.0.borrow_mut().events.push_back(Raw::Descriptor {
-                request,
-                handle: start,
-                uuid: 0x2902.into(),
-            });
-            self.complete(request);
-            return Ok(());
-        }
-        self.0.borrow_mut().events.push_back(Raw::Descriptor {
-            request,
-            handle: start,
-            uuid: 0x2908.into(),
-        });
-        if start == 16 || start == 56 {
-            self.0.borrow_mut().events.push_back(Raw::Descriptor {
-                request,
-                handle: start + 1,
-                uuid: 0x2902.into(),
-            });
-        }
-        self.complete(request);
-        Ok(())
-    }
-    fn read(&mut self, _: u32, request: u32, handle: u16, _: bool) -> Result<(), Error> {
-        self.0.borrow_mut().log.push(("read", handle));
-        if handle >= 100 && self.0.borrow().fail_info_reads {
-            return Err(Error::Timeout);
-        }
-        if self.0.borrow().read_error == Some(handle) {
-            self.0.borrow_mut().events.push_back(Raw::Complete {
+        if let Some((at, att_error)) = s.characteristics_error
+            && at == start
+        {
+            s.events.push_back(Raw::Complete {
                 request,
                 result: Err(Error::Timeout),
+                att_error,
             });
             return Ok(());
         }
-        let mut map = if self.0.borrow().bad_map {
+        let rows = chars(&s, start);
+        for (declaration, value, properties, uuid) in rows {
+            s.events.push_back(Raw::Characteristic {
+                request,
+                declaration,
+                value,
+                properties,
+                uuid,
+            });
+        }
+        drop(s);
+        self.complete(request);
+        Ok(())
+    }
+    fn descriptors(&mut self, _: u32, request: u32, start: u16, end: u16) -> Result<(), Error> {
+        let mut s = self.0.borrow_mut();
+        s.gatt.push(Descriptors(start, end));
+        for (handle, uuid) in descriptors()
+            .into_iter()
+            .filter(|(h, _)| (start..=end).contains(h))
+        {
+            s.events.push_back(Raw::Descriptor {
+                request,
+                handle,
+                uuid,
+            });
+        }
+        drop(s);
+        self.complete(request);
+        Ok(())
+    }
+    fn read(&mut self, _: u32, request: u32, handle: u16, descriptor: bool) -> Result<(), Error> {
+        if handle == HASH_HANDLE && !descriptor {
+            return self.hash(request, Read(handle, descriptor));
+        }
+        let mut s = self.0.borrow_mut();
+        s.gatt.push(Read(handle, descriptor));
+        if s.reject_read == Some(handle) || (handle >= 100 && s.fail_info_reads) {
+            return Err(Error::Timeout);
+        }
+        if let Some((_, att_error)) = s.read_error.filter(|(at, _)| *at == handle) {
+            s.events.push_back(Raw::Complete {
+                request,
+                result: Err(Error::Timeout),
+                att_error,
+            });
+            return Ok(());
+        }
+        let mut map = if s.bad_map && handle == 52 {
             vec![0xa1, 0x01]
+        } else if s.empty_map && handle == 52 {
+            Vec::new()
+        } else if s.changed_map && handle == 52 {
+            changed_map()
         } else {
             MAP.to_vec()
         };
         // Zero-length Usage Page globals are legal and add no report fields.
-        map.resize(self.0.borrow().map_size.max(map.len()), 0x04);
+        map.resize(s.map_size.max(map.len()), 0x04);
         let bytes: &[u8] = match handle {
             102 => &[51],
+            104 => &[4, 0, 0, 0, 0, 0, 0],
             142 => &[80],
             202 => b"1.2.3",
             302 => b"Full device name",
             12 | 52 => &map,
             16 | 56 => &[9, 1],
             22 | 62 => &[9, 2],
+            248 => &[1, 3],
             _ => &[1, 2, 3],
         };
         for (i, part) in bytes.chunks(12).enumerate() {
-            self.0.borrow_mut().events.push_back(Raw::Data {
+            s.events.push_back(Raw::Data {
                 request,
                 offset: (i * 12) as u16,
                 data: Data::new(part)?,
             });
         }
+        drop(s);
         self.complete(request);
         Ok(())
     }
     fn read_by_uuid(&mut self, _: u32, request: u32, uuid: u16) -> Result<(), Error> {
-        let mut s = self.0.borrow_mut();
-        s.log.push(("read_by_uuid", uuid));
-        if s.reject_hash {
-            return Err(Error::Busy);
-        }
-        let result = match (s.hash_error, s.hash) {
-            (Some(error), _) => Err(error),
-            (None, Some(hash)) if uuid == 0x2b2a => {
-                let length = if s.short_hash { 8 } else { 16 };
-                s.events.push_back(Raw::Data {
-                    request,
-                    offset: 0,
-                    data: Data::new(&hash[..length])?,
-                });
-                Ok(())
-            }
-            _ => Err(Error::UnsupportedHid),
-        };
-        s.events.push_back(Raw::Complete { request, result });
-        Ok(())
+        assert_eq!(uuid, 0x2b2a);
+        self.hash(request, Hash)
     }
     fn write(
         &mut self,
@@ -361,7 +403,7 @@ impl Host for Mock {
         bytes: &[u8],
         response: bool,
     ) -> Result<(), Error> {
-        self.0.borrow_mut().log.push(("write", handle));
+        self.0.borrow_mut().gatt.push(Write(handle, response));
         self.0.borrow_mut().responses.push(response);
         self.0.borrow_mut().writes.push((handle, bytes.to_vec()));
         self.complete(request);
@@ -371,22 +413,24 @@ impl Host for Mock {
         &mut self,
         _: u32,
         request: u32,
-        _: u16,
+        value: u16,
         cccd: u16,
         indications: bool,
     ) -> Result<(), Error> {
         let mut s = self.0.borrow_mut();
-        s.log.push(("subscribe", cccd));
+        s.gatt.push(Subscribe(value, cccd, indications));
+        if s.reject_subscribe {
+            return Err(Error::Busy);
+        }
         s.responses.push(true);
         s.writes
             .push((cccd, vec![if indications { 2 } else { 1 }, 0]));
-        let result = if s.fail_subscribes > 0 {
-            s.fail_subscribes -= 1;
-            Err(Error::Timeout)
-        } else {
-            Ok(())
+        let failure = s.fail_subscribe.take();
+        let complete = Raw::Complete {
+            request,
+            result: failure.map_or(Ok(()), |_| Err(Error::Timeout)),
+            att_error: failure == Some(true),
         };
-        let complete = Raw::Complete { request, result };
         if s.hold {
             s.held.push_back(complete);
         } else {
@@ -409,7 +453,8 @@ fn setup(saved: bool) -> (Backend<Mock>, Rc<RefCell<State>>) {
     if saved {
         state.borrow_mut().bonds.push(PEER);
     }
-    let mut backend = Backend::new(Mock(state.clone()), || 0).unwrap();
+    NOW.set(0);
+    let mut backend = Backend::new(Mock(state.clone()), || NOW.get()).unwrap();
     backend.start().unwrap();
     block_on(backend.poll());
     assert!(matches!(backend.next_profile_event(), Some(Event::Ready)));
@@ -722,6 +767,7 @@ fn reused_slot_rejects_old_input_and_operation_results() {
     state.borrow_mut().events.push_back(Raw::Complete {
         request: old + 1,
         result: Err(Error::ConnectionFailed),
+        att_error: false,
     });
     block_on(b.poll());
     assert!(b.next_profile_event().is_none());
@@ -896,86 +942,6 @@ fn output_prefers_advertised_write_commands_and_falls_back_to_requests() {
     }
 }
 
-#[test]
-fn optional_information_discovers_subscribes_and_preserves_hid_on_failure() {
-    for fail in [false, true] {
-        let (mut b, state) = setup(true);
-        state.borrow_mut().information = true;
-        state.borrow_mut().fail_info_reads = fail;
-        b.connect(LINK, PEER.into(), false, None).unwrap();
-        block_on(b.poll());
-        assert!(matches!(
-            b.next_profile_event(),
-            Some(Event::Security { .. })
-        ));
-        assert!(
-            matches!(b.next_profile_event(), Some(Event::Connected { .. })),
-            "HID is admitted before optional discovery"
-        );
-        let mut values = Vec::new();
-        let mut wrote = false;
-        let mut completed_write = false;
-        for _ in 0..100 {
-            block_on(b.poll());
-            while let Some(e) = b.next_profile_event() {
-                match e {
-                    Event::Information {
-                        uuid,
-                        instance,
-                        bytes,
-                        ..
-                    } => values.push((uuid, instance, bytes)),
-                    Event::Written { result: Ok(()), .. } => completed_write = true,
-                    _ => panic!("optional failure must not disconnect HID"),
-                }
-            }
-            if !wrote && b.info_busy(LINK) && b.can_write(LINK) {
-                b.write(
-                    WriteId {
-                        link: LINK,
-                        sequence: 55,
-                    },
-                    ServiceId(1),
-                    ReportType::Output,
-                    Some(9),
-                    &[2],
-                )
-                .unwrap();
-                wrote = true;
-            }
-        }
-        assert!(
-            wrote && completed_write,
-            "HID output must progress while information remains queued"
-        );
-        assert!(!b.info_busy(LINK));
-        assert!(b.can_write(LINK));
-        assert_eq!(values.len(), 5);
-        assert_eq!(values[0].0, 0x180f);
-        assert_eq!(&*values[0].2, &[2]);
-        assert!(values.iter().any(|(u, n, p)| *u == 0x2a19
-            && *n == 1
-            && &**p == if fail { &[][..] } else { &[80][..] }));
-        assert!(state.borrow().writes.contains(&(103, vec![1, 0])));
-        assert!(state.borrow().writes.contains(&(143, vec![1, 0])));
-        let token = state.borrow().token;
-        for (handle, bytes) in [(102, &[50][..]), (15, &[4][..])] {
-            state.borrow_mut().events.push_back(Raw::Notification {
-                token,
-                handle,
-                data: Data::new(bytes).unwrap(),
-            });
-        }
-        block_on(b.poll());
-        assert!(
-            matches!(b.next_profile_event(),Some(Event::Information{uuid:0x2a19,instance:0,bytes,..}) if *bytes==[50])
-        );
-        assert!(matches!(b.next_profile_event(), Some(Event::Input(_))));
-        b.refresh_info(LINK).unwrap();
-        assert!(b.info_busy(LINK));
-    }
-}
-
 // Most HID tests use peers without information services. Consume the empty BAS
 // discovery result while keeping every HID/security/completion event visible.
 trait ProfileEvents {
@@ -1012,33 +978,144 @@ fn successful_discovery_without_bas_reports_zero_instances() {
     assert!(zero);
 }
 
-/// The layout the mock host's HID services describe.
-fn layout() -> Layout {
-    let report = |service, kind, value, properties, cccd| LayoutReport {
-        service,
-        kind,
-        id: 9,
-        value,
-        properties,
-        cccd,
+fn primary_services(s: &State) -> Vec<(u16, u16, Uuid)> {
+    let mut services = Vec::new();
+    if s.hash_characteristic {
+        services.push((1, 4, 0x1801.into()));
+    }
+    if !s.no_hid {
+        services.extend([
+            (10, 29 + u16::from(s.moved_service), 0x1812.into()),
+            (50, 69, 0x1812.into()),
+        ]);
+    }
+    if s.information {
+        services.extend([
+            (100, 119, 0x180f.into()),
+            (140, 159, 0x180f.into()),
+            (200, 219, 0x180a.into()),
+            (240, 259, vendor()),
+            (300, 319, 0x1800.into()),
+        ]);
+    }
+    services.extend((0..s.vendor_services).map(|i| (500 + i, 500 + i, vendor())));
+    services
+}
+
+fn vendor() -> Uuid {
+    Uuid::from_wire(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]).unwrap()
+}
+
+fn chars(s: &State, start: u16) -> Vec<(u16, u16, u8, Uuid)> {
+    if start == 1 {
+        return vec![(2, HASH_HANDLE, 2, 0x2b2a.into())];
+    }
+    if start < 100 {
+        let mut chars = vec![
+            (start + 1, start + 2, 2, 0x2a4b.into()),
+            (start + 4, start + 5, 0x12, 0x2a4d.into()),
+            (
+                start + 10,
+                start + 11,
+                s.output_properties.unwrap_or(8),
+                0x2a4d.into(),
+            ),
+        ];
+        if s.information {
+            chars.push((
+                start + 15,
+                start + 16,
+                if start == 10 { 8 } else { 0x0c },
+                0x2a4e.into(),
+            ));
+        }
+        return chars;
+    }
+    let (properties, uuid) = match start {
+        100 | 140 => (0x12, 0x2a19.into()),
+        200 => (2, 0x2a26.into()),
+        240 => return vec![(245, 246, 2, vendor())],
+        _ => (2, 0x2a00.into()),
     };
+    vec![(start + 1, start + 2, properties, uuid)]
+}
+
+fn descriptors() -> [(u16, Uuid); 10] {
+    [
+        (16, 0x2908.into()),
+        (17, 0x2902.into()),
+        (22, 0x2908.into()),
+        (56, 0x2908.into()),
+        (57, 0x2902.into()),
+        (62, 0x2908.into()),
+        (103, 0x2902.into()),
+        (104, 0x2904.into()),
+        (247, vendor()),
+        (248, 0x2908.into()),
+    ]
+}
+
+fn layout_for(s: &State) -> Layout {
+    let mut rows = Vec::new();
+    for (start, end, uuid) in primary_services(s) {
+        rows.push(Attribute::primary_service(start, end, uuid).unwrap());
+        if start == 240 {
+            rows.extend(INCLUDED.map(|(handle, start, end, uuid)| {
+                Attribute::included_service(handle, start, end, uuid).unwrap()
+            }));
+        }
+        for (declaration, value, properties, uuid) in chars(s, start) {
+            rows.push(Attribute::characteristic(declaration, properties, value, uuid).unwrap());
+        }
+        for (handle, uuid) in descriptors()
+            .into_iter()
+            .filter(|(h, _)| (start..=end).contains(h))
+        {
+            let value: &[u8] = match handle {
+                _ if s.read_error == Some((handle, true)) => &[],
+                16 | 56 => &[9, 1],
+                22 | 62 => &[9, 2],
+                248 => &[1, 3],
+                _ => &[],
+            };
+            rows.push(Attribute::descriptor(handle, uuid, value).unwrap());
+        }
+    }
     Layout {
-        maps: vec![ReportMap(MAP.to_vec()); 2],
-        reports: vec![
-            report(0, ReportType::Input, 15, 0x12, 17),
-            report(0, ReportType::Output, 21, 8, 0),
-            report(1, ReportType::Input, 55, 0x12, 57),
-            report(1, ReportType::Output, 61, 8, 0),
+        maps: vec![
+            ReportMap(MAP.to_vec()),
+            ReportMap(if s.changed_map {
+                changed_map()
+            } else {
+                MAP.to_vec()
+            }),
         ],
-        hash: None,
+        table: Some(Table::new(rows).unwrap()),
+        hash: s
+            .hash
+            .filter(|_| !s.short_hash && s.hash_error.is_none())
+            .map(DatabaseHash),
     }
 }
-/// A saved layout that differs from the device's in one report ID.
-fn changed() -> Layout {
-    let mut layout = layout();
-    layout.reports[0].id = 7;
-    layout
+
+fn layout() -> Layout {
+    layout_for(&State::default())
 }
+
+fn layout_with_hash() -> Layout {
+    layout_for(&State {
+        hash: Some(HASH),
+        hash_characteristic: true,
+        ..State::default()
+    })
+}
+
+fn changed_map() -> Vec<u8> {
+    let mut map = MAP.to_vec();
+    map[7] = 7;
+    map
+}
+
 fn notify(state: &Rc<RefCell<State>>, handle: u16, bytes: &[u8]) {
     let token = state.borrow().token;
     state.borrow_mut().events.push_back(Raw::Notification {
@@ -1047,301 +1124,578 @@ fn notify(state: &Rc<RefCell<State>>, handle: u16, bytes: &[u8]) {
         data: Data::new(bytes).unwrap(),
     });
 }
+
 fn release(state: &Rc<RefCell<State>>) {
     let mut s = state.borrow_mut();
     let held = std::mem::take(&mut s.held);
     s.events.extend(held);
 }
-fn hid_requests(state: &Rc<RefCell<State>>) -> usize {
-    state
-        .borrow()
-        .log
-        .iter()
-        .filter(|e| **e == ("services", 0x1812))
-        .count()
-}
-/// Polls long enough for setup, information, and verification to finish,
-/// returning every profile event in order.
+
 fn drain(b: &mut Backend<Mock>) -> Vec<Event> {
     let mut events = Vec::new();
-    for _ in 0..150 {
+    for _ in 0..40 {
         block_on(b.poll());
-        while let Some(e) = b.next_profile_event() {
+        while let Some(e) = b.next_event() {
             events.push(e);
         }
     }
     events
 }
-fn admitted_from_saved(b: &mut Backend<Mock>) {
-    block_on(b.poll());
+
+const SUBSCRIPTIONS: [Request; 2] = [Subscribe(15, 17, false), Subscribe(55, 57, false)];
+const SAVED_HASH: Request = Read(HASH_HANDLE, false);
+const MAPS: [Request; 2] = [Read(12, false), Read(52, false)];
+const INFO: [Request; 6] = [
+    Read(102, false),
+    Subscribe(102, 103, false),
+    Read(104, true),
+    Read(142, false),
+    Read(202, false),
+    Read(302, false),
+];
+const REFRESH: [Request; 5] = [
+    Read(102, false),
+    Read(104, true),
+    Read(142, false),
+    Read(202, false),
+    Read(302, false),
+];
+const DISCOVERY: [Request; 20] = [
+    Hash,
+    Services,
+    Includes(10, 29),
+    Characteristics(10, 29),
+    Descriptors(13, 13),
+    Descriptors(16, 19),
+    Descriptors(22, 29),
+    Read(16, true),
+    Read(22, true),
+    Includes(50, 69),
+    Characteristics(50, 69),
+    Descriptors(53, 53),
+    Descriptors(56, 59),
+    Descriptors(62, 69),
+    Read(56, true),
+    Read(62, true),
+    Read(12, false),
+    Read(52, false),
+    Subscribe(15, 17, false),
+    Subscribe(55, 57, false),
+];
+
+fn assert_connected(events: &[Event], expected: Option<&Layout>) {
     assert!(matches!(
-        b.next_profile_event(),
+        events.first(),
         Some(Event::Security { link: LINK, .. })
     ));
-    match b.next_profile_event() {
-        Some(Event::Connected {
-            link: LINK,
-            descriptors,
-            max_output: 244,
-            layout: None,
-        }) => assert_eq!(descriptors.len(), 2),
-        _ => panic!("expected admission from the saved layout"),
+    let Some(Event::Connected {
+        link: LINK,
+        descriptors,
+        max_output: 244,
+        layout,
+    }) = events.get(1)
+    else {
+        panic!("expected Connected");
+    };
+    assert_eq!(layout.as_ref(), expected);
+    assert_eq!(descriptors.len(), 2);
+}
+
+fn assert_closed(events: &[Event], expected: Error) {
+    assert!(
+        matches!(events.last(), Some(Event::Disconnected { link: LINK, error: Some(e) }) if *e == expected)
+    );
+}
+
+#[test]
+fn pairing_collects_the_whole_table_before_reading_maps() {
+    let (mut b, state) = setup(false);
+    {
+        let mut s = state.borrow_mut();
+        s.information = true;
+        s.hash = Some(HASH);
+        s.hash_characteristic = true;
+        s.read_error = Some((248, true));
+    }
+    b.connect(LINK, PEER.into(), true, Some(&layout())).unwrap();
+    assert!(matches!(
+        &drain(&mut b)[..],
+        [Event::Security { .. }, Event::Bonded { .. }]
+    ));
+    assert!(state.borrow().gatt.is_empty());
+    b.adopt(LINK).unwrap();
+    b.promote(LINK);
+    let events = drain(&mut b);
+    let expected = layout_for(&state.borrow());
+    assert!(
+        matches!(events.first(), Some(Event::Connected { layout: Some(layout), .. }) if *layout == expected)
+    );
+    let mut requests = vec![
+        Hash,
+        Services,
+        Includes(1, 4),
+        Characteristics(1, 4),
+        Includes(10, 29),
+        Characteristics(10, 29),
+        Descriptors(13, 13),
+        Descriptors(16, 19),
+        Descriptors(22, 24),
+        Descriptors(27, 29),
+        Read(16, true),
+        Read(22, true),
+        Includes(50, 69),
+        Characteristics(50, 69),
+        Descriptors(53, 53),
+        Descriptors(56, 59),
+        Descriptors(62, 64),
+        Descriptors(67, 69),
+        Read(56, true),
+        Read(62, true),
+        Includes(100, 119),
+        Characteristics(100, 119),
+        Descriptors(103, 119),
+        Includes(140, 159),
+        Characteristics(140, 159),
+        Descriptors(143, 159),
+        Includes(200, 219),
+        Characteristics(200, 219),
+        Descriptors(203, 219),
+        Includes(240, 259),
+        Includes(243, 259),
+        Includes(244, 259),
+        Characteristics(240, 259),
+        Descriptors(247, 259),
+        Read(248, true),
+        Includes(300, 319),
+        Characteristics(300, 319),
+        Descriptors(303, 319),
+        Read(12, false),
+        Write(26, true),
+        Read(52, false),
+        Write(66, false),
+    ];
+    requests.extend(SUBSCRIPTIONS);
+    requests.extend(INFO);
+    assert_eq!(state.borrow().gatt, requests);
+    assert_eq!(&state.borrow().writes[..2], &[(26, vec![1]), (66, vec![1])]);
+    let table = expected.table.unwrap();
+    for row in table.rows() {
+        let (handle, kind, value, _) = row.stored_parts();
+        match handle {
+            240 => assert_eq!(value, vendor().as_wire()),
+            241 => assert_eq!(value, [100, 0, 119, 0, 0x0f, 0x18]),
+            242 => assert_eq!(value, [200, 0, 219, 0, 0x0a, 0x18]),
+            243 => assert_eq!(value, [44, 1, 63, 1]),
+            247 => assert_eq!(kind, vendor().as_wire()),
+            248 => assert!(value.is_empty()),
+            _ => {}
+        }
     }
 }
 
 #[test]
-fn discovery_reports_the_complete_layout() {
-    let (mut b, _) = setup(true);
+fn hash_and_primary_services_each_admit_a_saved_layout_without_discovery() {
+    for hash in [None, Some(HASH)] {
+        let (mut b, state) = setup(true);
+        {
+            let mut s = state.borrow_mut();
+            s.hash = hash;
+            s.hash_characteristic = hash.is_some();
+            s.information = true;
+        }
+        let saved = layout_for(&state.borrow());
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+        let events = drain(&mut b);
+        assert_connected(&events, None);
+        assert!(
+            events[2..]
+                .iter()
+                .all(|e| matches!(e, Event::Information { .. }))
+        );
+        let mut requests = vec![if hash.is_some() { SAVED_HASH } else { Services }];
+        requests.extend(SUBSCRIPTIONS);
+        requests.extend(INFO);
+        requests.extend(MAPS);
+        assert_eq!(state.borrow().gatt, requests);
+    }
+}
+
+#[test]
+fn mismatching_or_unreadable_confirmation_restarts_full_discovery() {
+    for (probe, hash, hash_error, short, moved) in [
+        (SAVED_HASH, Some([1; 16]), None, false, false),
+        (
+            SAVED_HASH,
+            Some(HASH),
+            Some((Error::ConnectionFailed, true)),
+            false,
+            false,
+        ),
+        (SAVED_HASH, Some(HASH), None, true, false),
+        (Services, None, None, false, true),
+    ] {
+        let (mut b, state) = setup(true);
+        let saved = if probe == SAVED_HASH {
+            layout_with_hash()
+        } else {
+            layout()
+        };
+        {
+            let mut s = state.borrow_mut();
+            s.hash = hash;
+            s.hash_error = hash_error;
+            s.short_hash = short;
+            s.moved_service = moved;
+        }
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+        let events = drain(&mut b);
+        assert_connected(&events, Some(&layout_for(&state.borrow())));
+        let mut discovery = DISCOVERY;
+        if moved {
+            discovery[2] = Includes(10, 30);
+            discovery[3] = Characteristics(10, 30);
+            discovery[6] = Descriptors(22, 30);
+        }
+        assert_eq!(
+            state.borrow().gatt,
+            [&[probe], discovery.as_slice()].concat()
+        );
+    }
+}
+
+#[test]
+fn saved_hash_without_a_value_handle_uses_full_discovery() {
+    let (mut b, state) = setup(true);
+    let saved = Layout {
+        hash: Some(DatabaseHash(HASH)),
+        ..layout()
+    };
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+    assert_connected(&drain(&mut b), Some(&layout()));
+    assert_eq!(state.borrow().gatt, DISCOVERY);
+}
+
+#[test]
+fn att_error_on_saved_service_listing_triggers_discovery() {
+    let (mut b, state) = setup(true);
+    state.borrow_mut().services_error = Some((Error::ConnectionFailed, true));
+    let saved = layout();
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+    assert_connected(&drain(&mut b), Some(&saved));
+    assert_eq!(
+        state.borrow().gatt,
+        [&[Services], DISCOVERY.as_slice()].concat()
+    );
+}
+
+#[test]
+fn host_confirmation_failures_end_setup_without_full_discovery() {
+    for (probe, rejected) in [
+        (SAVED_HASH, true),
+        (SAVED_HASH, false),
+        (Services, true),
+        (Services, false),
+    ] {
+        let (mut b, state) = setup(true);
+        let saved = if probe == SAVED_HASH {
+            layout_with_hash()
+        } else {
+            layout()
+        };
+        let error = if rejected {
+            Error::Busy
+        } else {
+            Error::Timeout
+        };
+        {
+            let mut s = state.borrow_mut();
+            if probe == SAVED_HASH {
+                s.reject_hash = rejected;
+                s.hash_error = Some((error, false));
+            } else {
+                s.reject_services = rejected;
+                s.services_error = Some((error, false));
+            }
+        }
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+        let events = drain(&mut b);
+        assert_eq!(events.len(), 2);
+        assert_closed(&events, error);
+        assert_eq!(state.borrow().gatt, [probe]);
+    }
+}
+
+#[test]
+fn att_cccd_failure_rediscovers_and_host_cccd_failure_closes() {
+    for (saved, failure) in [
+        (true, Some(true)),
+        (true, Some(false)),
+        (true, None),
+        (false, Some(true)),
+        (false, Some(false)),
+        (false, None),
+    ] {
+        let (mut b, state) = setup(true);
+        state.borrow_mut().fail_subscribe = failure;
+        state.borrow_mut().reject_subscribe = failure.is_none();
+        let saved_layout = layout();
+        b.connect(LINK, PEER.into(), false, saved.then_some(&saved_layout))
+            .unwrap();
+        let events = drain(&mut b);
+        let mut requests = if saved {
+            vec![Services, SUBSCRIPTIONS[0]]
+        } else {
+            DISCOVERY[..19].to_vec()
+        };
+        if saved && failure == Some(true) {
+            assert_connected(&events, Some(&saved_layout));
+            requests.extend(DISCOVERY);
+        } else {
+            assert_eq!(events.len(), 2);
+            assert_closed(&events, Error::ConnectionFailed);
+        }
+        assert_eq!(state.borrow().gatt, requests);
+    }
+}
+
+#[test]
+fn discovery_rejects_malformed_characteristics_and_bounds_table_rows() {
+    // The table fills during the service listing, or later inside the first HID service.
+    for (malformed, completion_error, vendor_services) in [
+        (Some(240), None, 0),
+        (None, Some((240, true)), 0),
+        (None, None, MAX_ATTRIBUTES as u16),
+        (None, None, MAX_ATTRIBUTES as u16 - 6),
+    ] {
+        let overflow = vendor_services != 0;
+        let (mut b, state) = setup(true);
+        {
+            let mut s = state.borrow_mut();
+            s.information = !overflow;
+            s.vendor_services = vendor_services;
+            s.malformed = malformed;
+            s.characteristics_error = completion_error;
+        }
+        b.connect(LINK, PEER.into(), false, None).unwrap();
+        assert_narrowed_hid(&mut b, &state, 2);
+        let s = state.borrow();
+        assert_eq!(
+            s.gatt
+                .iter()
+                .filter(|r| **r == Characteristics(240, 259))
+                .count(),
+            usize::from(!overflow)
+        );
+        assert_eq!(s.gatt.contains(&Read(102, false)), !overflow);
+    }
+
+    // A fault in the HID service, or a host failure that ends a faulty listing, closes the link
+    // without a narrower attempt.
+    for (service, completion_error, expected) in [
+        (10, None, Error::UnsupportedHid),
+        (240, Some((240, false)), Error::Timeout),
+    ] {
+        let (mut b, state) = setup(true);
+        {
+            let mut s = state.borrow_mut();
+            s.information = service == 240;
+            s.malformed = Some(service);
+            s.characteristics_error = completion_error;
+        }
+        b.connect(LINK, PEER.into(), false, None).unwrap();
+        let events = drain(&mut b);
+        assert_eq!(events.len(), 2);
+        assert_closed(&events, expected);
+        let s = state.borrow();
+        assert_eq!(s.gatt.iter().filter(|r| **r == Services).count(), 1);
+        assert_eq!(s.gatt.last(), Some(&Characteristics(service, service + 19)));
+    }
+}
+
+fn assert_narrowed_hid(b: &mut Backend<Mock>, state: &Rc<RefCell<State>>, listings: usize) {
+    let events = drain(b);
+    assert_connected(&events, None);
+    assert!(
+        events[2..]
+            .iter()
+            .all(|e| matches!(e, Event::Information { .. }))
+    );
+    {
+        let s = state.borrow();
+        assert_eq!(s.gatt.iter().filter(|r| **r == Hash).count(), 1);
+        assert_eq!(s.gatt.iter().filter(|r| **r == Services).count(), listings);
+        assert!(!s.gatt.contains(&SAVED_HASH));
+        assert_eq!(s.gatt.iter().filter(|r| **r == MAPS[0]).count(), 1);
+        assert_eq!(s.gatt.iter().filter(|r| **r == MAPS[1]).count(), 1);
+    }
+    notify(state, 15, &[0x37]);
+    notify(state, 55, &[0x81]);
+    assert!(matches!(&drain(b)[..], [Event::Input(a), Event::Input(b)]
+        if a.service == ServiceId(0) && a.report_id == 9 && a.payload() == [0x37]
+        && b.service == ServiceId(1) && b.report_id == 9 && b.payload() == [0x81]));
+}
+
+#[test]
+fn include_below_the_current_page_start_narrows_discovery() {
+    let (mut b, state) = setup(true);
+    {
+        let mut s = state.borrow_mut();
+        s.information = true;
+        s.bad_include = true;
+    }
     b.connect(LINK, PEER.into(), false, None).unwrap();
+    assert_narrowed_hid(&mut b, &state, 2);
+    assert!(
+        state
+            .borrow()
+            .gatt
+            .windows(3)
+            .any(|page| page == [Includes(240, 259), Includes(243, 259), Services,])
+    );
+}
+
+#[test]
+fn a_battery_service_fault_narrows_discovery_to_hid() {
+    let (mut b, state) = setup(true);
+    {
+        let mut s = state.borrow_mut();
+        s.information = true;
+        s.malformed = Some(100);
+    }
+    b.connect(LINK, PEER.into(), false, None).unwrap();
+    assert_narrowed_hid(&mut b, &state, 2);
+    let s = state.borrow();
+    assert_eq!(
+        s.gatt
+            .iter()
+            .filter(|r| **r == Characteristics(100, 119))
+            .count(),
+        1
+    );
+    assert!(!s.gatt.contains(&Read(102, false)));
+    assert!(!s.gatt.contains(&Read(202, false)));
+}
+
+#[test]
+fn primary_services_without_hid_stop_after_one_listing() {
+    let (mut b, state) = setup(true);
+    {
+        let mut s = state.borrow_mut();
+        s.information = true;
+        s.no_hid = true;
+    }
+    b.connect(LINK, PEER.into(), false, None).unwrap();
+    let events = drain(&mut b);
+    assert_eq!(events.len(), 2);
+    assert_closed(&events, Error::UnsupportedHid);
+    assert_eq!(state.borrow().gatt, [Hash, Services]);
+}
+
+#[test]
+fn host_report_reference_failure_ends_discovery() {
+    let (mut b, state) = setup(true);
+    state.borrow_mut().read_error = Some((16, false));
+    b.connect(LINK, PEER.into(), false, None).unwrap();
+    let events = drain(&mut b);
+    assert_closed(&events, Error::Timeout);
+    assert_eq!(state.borrow().gatt, DISCOVERY[..8]);
+    state.borrow_mut().read_error = Some((16, true));
+    state.borrow_mut().gatt.clear();
+    b.connect(LINK, PEER.into(), false, None).unwrap();
+    assert_closed(&drain(&mut b), Error::UnsupportedHid);
+    assert_eq!(
+        state.borrow().gatt,
+        [&DISCOVERY[..16], &DISCOVERY[1..16], &DISCOVERY[1..16]].concat()
+    );
+}
+
+#[test]
+fn unusable_saved_layouts_use_full_discovery() {
+    let table = layout().table.unwrap();
+    let edit = |keep: fn(u32) -> bool, change_properties: bool| {
+        let rows = table
+            .rows()
+            .iter()
+            .filter_map(|row| {
+                let (handle, _, _, _) = row.stored_parts();
+                if !keep(handle) {
+                    return None;
+                }
+                if change_properties && handle == 14 {
+                    return Some(Attribute::characteristic(14, 2, 15, 0x2a4du16.into()).unwrap());
+                }
+                Some(*row)
+            })
+            .collect();
+        Layout {
+            table: Some(Table::new(rows).unwrap()),
+            ..layout()
+        }
+    };
+    for invalid in [
+        edit(|h| h != 57, false),
+        edit(|h| !matches!(h, 14..=17 | 54..=57), false),
+        edit(|_| true, true),
+        Layout {
+            table: None,
+            ..layout()
+        },
+        Layout {
+            maps: vec![ReportMap(MAP.to_vec())],
+            ..layout()
+        },
+        Layout {
+            maps: vec![ReportMap(vec![0xc0]); 2],
+            ..layout()
+        },
+    ] {
+        let (mut b, state) = setup(true);
+        b.connect(LINK, PEER.into(), false, Some(&invalid)).unwrap();
+        assert_connected(&drain(&mut b), Some(&layout()));
+        assert_eq!(state.borrow().gatt, DISCOVERY);
+    }
+}
+
+#[test]
+fn early_notifications_follow_connected_and_keep_the_newest_32_in_order() {
+    let (mut b, state) = setup(true);
+    state.borrow_mut().hold = true;
+    b.connect(LINK, PEER.into(), false, Some(&layout()))
+        .unwrap();
     block_on(b.poll());
     assert!(matches!(
         b.next_profile_event(),
         Some(Event::Security { .. })
     ));
-    match b.next_profile_event() {
-        Some(Event::Connected {
-            layout: Some(found),
-            ..
-        }) => {
-            assert_eq!(found, layout());
-            assert!(found.valid(Transport::Ble));
-        }
-        _ => panic!("expected a discovered layout"),
+    assert!(!b.can_write(LINK));
+    for value in 0..34 {
+        notify(&state, 15, &[value]);
     }
-}
-
-#[test]
-fn saved_layout_admits_at_security_and_rewrites_cccds_before_writes() {
-    let (mut b, state) = setup(true);
-    state.borrow_mut().hold = true;
-    b.connect(LINK, PEER.into(), false, Some(&layout()))
-        .unwrap();
-    // Input that arrives after encryption but before the host reports
-    // security is delivered once the link is admitted.
-    let token = state.borrow().token;
-    state.borrow_mut().events.insert(
-        1,
-        Raw::Notification {
-            token,
-            handle: 15,
-            data: Data::new(&[4]).unwrap(),
-        },
-    );
-    admitted_from_saved(&mut b);
-    assert!(
-        matches!(b.next_profile_event(), Some(Event::Input(r)) if r.service == ServiceId(0) && r.report_id == 9 && r.payload() == [4])
-    );
-    assert_eq!(state.borrow().log, [("subscribe", 17)]);
-    assert!(!b.can_write(LINK));
-
-    notify(&state, 55, &[5]);
     block_on(b.poll());
-    assert!(
-        matches!(b.next_profile_event(), Some(Event::Input(r)) if r.service == ServiceId(1) && r.payload() == [5])
-    );
-    assert!(!b.can_write(LINK));
+    assert!(b.next_profile_event().is_none());
     release(&state);
     block_on(b.poll());
-    assert_eq!(state.borrow().log.last(), Some(&("subscribe", 57)));
+    assert!(b.next_profile_event().is_none());
     assert!(!b.can_write(LINK));
     release(&state);
-    block_on(b.poll());
-    assert!(b.can_write(LINK));
-
-    // Verification follows the information pass and finds the same layout.
-    state.borrow_mut().hold = false;
-    for event in drain(&mut b) {
-        assert!(
-            matches!(event, Event::Information { .. }),
-            "an unchanged layout produces no events"
-        );
-    }
-    let log = state.borrow().log.clone();
-    let information = log.iter().position(|e| *e == ("services", 0x1800)).unwrap();
-    let verify = log.iter().position(|e| *e == ("services", 0x1812)).unwrap();
-    assert!(information < verify);
-    assert_eq!(hid_requests(&state), 1);
-    assert!(log[verify..].contains(&("subscribe", 17)));
-    assert!(log[verify..].contains(&("subscribe", 57)));
-    assert!(b.can_write(LINK));
-    notify(&state, 15, &[6]);
-    block_on(b.poll());
-    assert!(matches!(b.next_profile_event(), Some(Event::Input(r)) if r.report_id == 9));
-}
-
-#[test]
-fn verification_switches_to_a_changed_layout_before_later_input() {
-    let (mut b, state) = setup(true);
-    b.connect(LINK, PEER.into(), false, Some(&changed()))
-        .unwrap();
-    admitted_from_saved(&mut b);
-    let mut events = Vec::new();
-    for n in 0..150u8 {
-        notify(&state, 15, &[n]);
-        block_on(b.poll());
-        while let Some(e) = b.next_profile_event() {
-            events.push(e);
-        }
-    }
-    let switches: Vec<_> = events
+    let events = drain(&mut b);
+    assert!(matches!(
+        events.first(),
+        Some(Event::Connected { layout: None, .. })
+    ));
+    let input: Vec<_> = events
         .iter()
-        .enumerate()
-        .filter(|(_, e)| matches!(e, Event::Layout { .. }))
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(switches.len(), 1);
-    let switch = switches[0];
-    match &events[switch] {
-        Event::Layout {
-            link,
-            descriptors,
-            layout: found,
-        } => {
-            assert_eq!(*link, LINK);
-            assert_eq!(descriptors.len(), 2);
-            assert_eq!(*found, layout());
-        }
-        _ => unreachable!(),
-    }
-    let ids = |events: &[Event]| -> Vec<u8> {
-        events
-            .iter()
-            .filter_map(|e| match e {
-                Event::Input(r) => Some(r.report_id),
-                _ => None,
-            })
-            .collect()
-    };
-    let before = ids(&events[..switch]);
-    let after = ids(&events[switch + 1..]);
-    assert!(!before.is_empty() && before.iter().all(|&id| id == 7));
-    assert!(!after.is_empty() && after.iter().all(|&id| id == 9));
-    assert_eq!(before.len() + after.len(), 150);
-    assert_eq!(hid_requests(&state), 1);
-    assert!(b.can_write(LINK));
-}
-
-#[test]
-fn failed_verification_keeps_the_saved_layout() {
-    for case in 0..3 {
-        let (mut b, state) = setup(true);
-        match case {
-            0 => state.borrow_mut().reject_services = true,
-            1 => state.borrow_mut().services_error = Some(Error::Timeout),
-            _ => state.borrow_mut().read_error = Some(12),
-        }
-        b.connect(LINK, PEER.into(), false, Some(&changed()))
-            .unwrap();
-        admitted_from_saved(&mut b);
-        for event in drain(&mut b) {
-            assert!(matches!(event, Event::Information { .. }));
-        }
-        assert_eq!(hid_requests(&state), 1);
-        assert!(b.can_write(LINK));
-        notify(&state, 15, &[1]);
-        block_on(b.poll());
-        assert!(matches!(b.next_profile_event(), Some(Event::Input(r)) if r.report_id == 7));
-    }
-}
-
-#[test]
-fn cccd_failure_starts_verification_at_once() {
-    let (mut b, state) = setup(true);
-    state.borrow_mut().fail_subscribes = 1;
-    b.connect(LINK, PEER.into(), false, Some(&layout()))
-        .unwrap();
-    admitted_from_saved(&mut b);
-    // The remaining CCCDs are still written before verification starts.
-    assert_eq!(
-        state.borrow().log[..3],
-        [
-            ("subscribe", 17),
-            ("subscribe", 57),
-            ("read_by_uuid", 0x2b2a)
-        ]
-    );
-    for event in drain(&mut b) {
-        assert!(matches!(event, Event::Information { .. }));
-    }
-    let log = state.borrow().log.clone();
-    assert!(log[3..].contains(&("subscribe", 17)));
-    assert!(log[3..].contains(&("subscribe", 57)));
-    assert_eq!(hid_requests(&state), 1);
-    assert!(b.can_write(LINK));
-}
-
-#[test]
-fn unusable_saved_layouts_are_discovered_again() {
-    let mut no_cccd = layout();
-    no_cccd.reports[2].cccd = 0;
-    let mut no_input = layout();
-    no_input.reports.retain(|r| r.kind != ReportType::Input);
-    let mut no_notify = layout();
-    no_notify.reports[0].properties = 0x02;
-    // Valid by shape but not a compilable report map.
-    let bad_map = vec![0xa1, 0x01];
-    assert!(Descriptor::from_slice(ServiceId(0), &bad_map).is_err());
-    let mut uncompilable = layout();
-    uncompilable.maps[1] = ReportMap(bad_map);
-    for saved in [
-        Layout::default(),
-        no_cccd,
-        no_input,
-        no_notify,
-        uncompilable,
-    ] {
-        let (mut b, state) = setup(true);
-        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
-        block_on(b.poll());
-        assert!(matches!(
-            b.next_profile_event(),
-            Some(Event::Security { .. })
-        ));
-        assert!(
-            matches!(b.next_profile_event(), Some(Event::Connected { layout: Some(found), .. }) if found == layout())
-        );
-        assert_eq!(
-            state.borrow().log[..2],
-            [("read_by_uuid", 0x2b2a), ("services", 0x1812)]
-        );
-        for event in drain(&mut b) {
-            assert!(matches!(event, Event::Information { .. }));
-        }
-        assert_eq!(hid_requests(&state), 1);
-    }
-}
-
-#[test]
-fn early_notifications_wait_for_readiness_and_drop_the_oldest() {
-    let (mut b, state) = setup(true);
-    b.connect(LINK, PEER.into(), false, None).unwrap();
-    for n in 0..9 {
-        notify(&state, 15, &[n]);
-    }
-    notify(&state, 99, &[9]);
-    let mut events = Vec::new();
-    for _ in 0..3 {
-        block_on(b.poll());
-        while let Some(e) = b.next_profile_event() {
-            events.push(e);
-        }
-    }
-    assert!(matches!(events[0], Event::Security { .. }));
-    assert!(matches!(events[1], Event::Connected { .. }));
-    let payloads: Vec<u8> = events[2..]
-        .iter()
-        .map(|e| match e {
-            Event::Input(r) => r.payload()[0],
-            _ => panic!("expected buffered input"),
+        .filter_map(|e| match e {
+            Event::Input(report) => Some(report.payload()[0]),
+            _ => None,
         })
         .collect();
-    assert_eq!(payloads, [2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(input, (2..34).collect::<Vec<_>>());
 }
 
 #[test]
 fn incoming_connection_uses_the_saved_layout() {
     let (mut b, state) = setup(true);
-    b.reconnect(&[PEER.into()]).unwrap();
     state.borrow_mut().events.push_back(Raw::Incoming {
         attempt: 42,
         peer: PEER,
@@ -1349,319 +1703,217 @@ fn incoming_connection_uses_the_saved_layout() {
     block_on(b.poll());
     assert!(matches!(
         b.next_profile_event(),
-        Some(Event::Incoming { attempt: 42, .. })
+        Some(Event::Incoming { .. })
     ));
     b.incoming(42, Some(LINK), Some(&layout())).unwrap();
-    admitted_from_saved(&mut b);
-    assert_eq!(hid_requests(&state), 0);
+    assert_connected(&drain(&mut b), None);
+    assert_eq!(
+        state.borrow().gatt,
+        [
+            Services,
+            SUBSCRIPTIONS[0],
+            SUBSCRIPTIONS[1],
+            MAPS[0],
+            MAPS[1]
+        ]
+    );
 }
 
 #[test]
-fn verification_closes_a_link_whose_layout_is_unusable() {
-    for malformed in [false, true] {
+fn information_reads_subscribes_polls_and_refreshes_without_discovery() {
+    for fail in [false, true] {
         let (mut b, state) = setup(true);
-        b.connect(LINK, PEER.into(), false, Some(&changed()))
-            .unwrap();
-        admitted_from_saved(&mut b);
-        if malformed {
-            state.borrow_mut().malformed = true;
-        } else {
-            state.borrow_mut().bad_map = true;
-        }
-        let events: Vec<_> = drain(&mut b)
-            .into_iter()
-            .filter(|e| !matches!(e, Event::Information { .. }))
-            .collect();
-        assert_eq!(hid_requests(&state), 1);
-        assert!(matches!(
-            events[..],
-            [Event::Disconnected {
-                link: LINK,
-                error: Some(Error::UnsupportedHid)
-            }]
-        ));
-    }
-}
-
-#[test]
-fn hid_writes_run_between_verification_steps() {
-    let (mut b, state) = setup(true);
-    b.connect(LINK, PEER.into(), false, Some(&layout()))
-        .unwrap();
-    admitted_from_saved(&mut b);
-    let id = WriteId {
-        link: LINK,
-        sequence: 3,
-    };
-    let mut wrote = None;
-    let mut written = false;
-    for _ in 0..150 {
+        state.borrow_mut().information = true;
+        state.borrow_mut().fail_info_reads = fail;
+        let saved = layout_for(&state.borrow());
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
         block_on(b.poll());
-        while let Some(e) = b.next_profile_event() {
-            match e {
-                Event::Written {
-                    id: got,
-                    result: Ok(()),
-                } if got == id => written = true,
-                Event::Information { .. } => {}
-                _ => panic!("unexpected event"),
+        assert!(matches!(b.next_event(), Some(Event::Security { .. })));
+        assert!(matches!(b.next_event(), Some(Event::Connected { .. })));
+        assert!(b.info_busy(LINK));
+        let mut events: Vec<_> = b.next_event().into_iter().collect();
+        let mut wrote = false;
+        for _ in 0..20 {
+            block_on(b.poll());
+            while let Some(e) = b.next_event() {
+                events.push(e);
+            }
+            if !wrote && b.can_write(LINK) && b.info_busy(LINK) {
+                b.write(
+                    WriteId {
+                        link: LINK,
+                        sequence: 55,
+                    },
+                    ServiceId(1),
+                    ReportType::Output,
+                    Some(9),
+                    &[2],
+                )
+                .unwrap();
+                wrote = true;
             }
         }
-        if wrote.is_none() && hid_requests(&state) == 1 && b.can_write(LINK) {
-            b.write(id, ServiceId(1), ReportType::Output, Some(9), &[2])
-                .unwrap();
-            wrote = Some(state.borrow().log.len());
-        }
-    }
-    assert!(written);
-    let log = state.borrow().log.clone();
-    let wrote = wrote.unwrap();
-    assert_eq!(log[wrote - 1], ("write", 61));
-    // Verification resumes after the write and finishes its last report.
-    assert!(log[wrote..].contains(&("subscribe", 57)));
-    assert!(b.can_write(LINK));
-}
-
-const HASH: [u8; 16] = [7; 16];
-fn hashed(hash: [u8; 16]) -> Layout {
-    Layout {
-        hash: Some(DatabaseHash(hash)),
-        ..layout()
-    }
-}
-
-#[test]
-fn discovery_reads_the_database_hash() {
-    for (hash, short) in [(None, false), (Some(HASH), false), (Some(HASH), true)] {
-        let (mut b, state) = setup(true);
-        state.borrow_mut().hash = hash;
-        state.borrow_mut().short_hash = short;
-        b.connect(LINK, PEER.into(), false, None).unwrap();
-        block_on(b.poll());
-        assert!(matches!(
-            b.next_profile_event(),
-            Some(Event::Security { .. })
-        ));
-        match b.next_profile_event() {
-            Some(Event::Connected {
-                layout: Some(found),
-                ..
-            }) => assert_eq!(
-                found,
-                Layout {
-                    hash: hash.filter(|_| !short).map(DatabaseHash),
-                    ..layout()
-                }
-            ),
-            _ => panic!("expected a discovered layout"),
-        }
-        assert_eq!(state.borrow().log[0], ("read_by_uuid", 0x2b2a));
-    }
-}
-
-#[test]
-fn matching_hash_admits_the_saved_layout() {
-    let (mut b, state) = setup(true);
-    state.borrow_mut().hash = Some(HASH);
-    b.connect(LINK, PEER.into(), false, Some(&hashed(HASH)))
-        .unwrap();
-    admitted_from_saved(&mut b);
-    assert_eq!(
-        state.borrow().log[..2],
-        [("read_by_uuid", 0x2b2a), ("subscribe", 17)]
-    );
-    assert_eq!(hid_requests(&state), 0);
-    // Verification reads the same hash and layout again.
-    for event in drain(&mut b) {
-        assert!(matches!(event, Event::Information { .. }));
-    }
-    assert_eq!(hid_requests(&state), 1);
-    assert!(b.can_write(LINK));
-}
-
-#[test]
-fn changed_or_unreadable_hash_discovers_before_admission() {
-    for (device, error, short) in [
-        (Some([8; 16]), None, false),
-        (None, None, false),
-        // Any ATT error response, such as Read Not Permitted.
-        (Some(HASH), Some(Error::UnsupportedHid), false),
-        // A value that is not 16 bytes is no hash.
-        (Some(HASH), None, true),
-    ] {
-        let (mut b, state) = setup(true);
-        state.borrow_mut().hash = device;
-        state.borrow_mut().hash_error = error;
-        state.borrow_mut().short_hash = short;
-        b.connect(LINK, PEER.into(), false, Some(&hashed(HASH)))
-            .unwrap();
-        block_on(b.poll());
-        assert!(matches!(
-            b.next_profile_event(),
-            Some(Event::Security { .. })
-        ));
-        match b.next_profile_event() {
-            Some(Event::Connected {
-                layout: Some(found),
-                ..
-            }) => assert_eq!(
-                found,
-                Layout {
-                    hash: if error.is_some() || short {
-                        None
-                    } else {
-                        device.map(DatabaseHash)
-                    },
-                    ..layout()
-                }
-            ),
-            _ => panic!("expected discovery before admission"),
-        }
-        assert_eq!(
-            state.borrow().log[..2],
-            [("read_by_uuid", 0x2b2a), ("services", 0x1812)]
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Written { result: Ok(()), .. }))
         );
-        // The discovered layout is not verified again.
-        for event in drain(&mut b) {
-            assert!(matches!(event, Event::Information { .. }));
-        }
-        assert_eq!(hid_requests(&state), 1);
+        assert!(
+            matches!(events.first(), Some(Event::Information { uuid: 0x180f, instance: 0, bytes, success: true, .. }) if **bytes == [2])
+        );
+        let info: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Information {
+                    uuid,
+                    instance,
+                    bytes,
+                    success,
+                    ..
+                } if *uuid != 0x180f => Some((*uuid, *instance, &**bytes, *success)),
+                _ => None,
+            })
+            .collect();
+        let expected: &[(u16, u8, &[u8])] = &[
+            (0x2a19, 0, &[51]),
+            (0x2904, 0, &[4, 0, 0, 0, 0, 0, 0]),
+            (0x2a19, 1, &[80]),
+            (0x2a26, 0, b"1.2.3"),
+            (0x2a00, 0, b"Full device name"),
+        ];
+        assert!(
+            info.into_iter()
+                .eq(expected.iter().map(|&(uuid, instance, value)| (
+                    uuid,
+                    instance,
+                    if fail { &[] } else { value },
+                    !fail
+                )))
+        );
+        let mut initial = vec![Services];
+        initial.extend(SUBSCRIPTIONS);
+        initial.push(INFO[0]);
+        initial.push(Write(61, true));
+        initial.extend(&INFO[1..]);
+        initial.extend(MAPS);
+        assert_eq!(state.borrow().gatt, initial);
+        assert!(!b.info_busy(LINK));
+        assert!(b.can_write(LINK));
+        NOW.set(59_999);
+        assert!(drain(&mut b).is_empty());
+        assert_eq!(state.borrow().gatt, initial);
+        NOW.set(60_000);
+        assert!(matches!(
+            &drain(&mut b)[..],
+            [Event::Information {
+                uuid: 0x2a19,
+                instance: 1,
+                ..
+            }]
+        ));
+        initial.push(Read(142, false));
+        assert_eq!(state.borrow().gatt, initial);
+        b.refresh_info(LINK).unwrap();
+        assert!(b.info_busy(LINK));
+        let events = drain(&mut b);
+        assert_eq!(events.len(), REFRESH.len());
+        initial.extend(REFRESH);
+        assert_eq!(state.borrow().gatt, initial);
+        notify(&state, 102, &[50]);
+        notify(&state, 15, &[4]);
+        assert!(matches!(&drain(&mut b)[..], [
+            Event::Information { uuid: 0x2a19, instance: 0, bytes, success: true, .. },
+            Event::Input(_),
+        ] if **bytes == [50]));
     }
 }
 
 #[test]
-fn verification_reports_a_changed_hash() {
+fn background_map_check_yields_and_reports_new_maps_after_earlier_input() {
     let (mut b, state) = setup(true);
     state.borrow_mut().hash = Some(HASH);
-    // Without a saved hash the layout is admitted without a check.
-    b.connect(LINK, PEER.into(), false, Some(&layout()))
-        .unwrap();
-    admitted_from_saved(&mut b);
-    assert_eq!(state.borrow().log[0], ("subscribe", 17));
-    let events: Vec<_> = drain(&mut b)
-        .into_iter()
-        .filter(|e| !matches!(e, Event::Information { .. }))
-        .collect();
-    match &events[..] {
-        [Event::Layout { layout: found, .. }] => assert_eq!(*found, hashed(HASH)),
-        _ => panic!("expected the new hash to be reported"),
-    }
-}
-
-#[test]
-fn hash_read_failures_that_reveal_nothing_never_drop_the_hash() {
-    // Before admission from a saved layout, the link closes as a failed setup.
-    for (error, rejected) in [(Error::Timeout, false), (Error::Busy, true)] {
-        let (mut b, state) = setup(true);
-        state.borrow_mut().hash = Some(HASH);
-        state.borrow_mut().hash_error = (!rejected).then_some(error);
-        state.borrow_mut().reject_hash = rejected;
-        b.connect(LINK, PEER.into(), false, Some(&hashed(HASH)))
-            .unwrap();
-        block_on(b.poll());
-        assert!(matches!(
-            b.next_profile_event(),
-            Some(Event::Security { .. })
-        ));
-        assert!(matches!(
-            b.next_profile_event(),
-            Some(Event::Disconnected { link: LINK, error: Some(got) })
-                if got == error
-        ));
-        assert_eq!(hid_requests(&state), 0);
-    }
-
-    // Discovery fails like any other setup failure.
-    let (mut b, state) = setup(true);
-    state.borrow_mut().hash_error = Some(Error::Timeout);
-    b.connect(LINK, PEER.into(), false, None).unwrap();
+    state.borrow_mut().changed_map = true;
+    state.borrow_mut().hash_characteristic = true;
+    let saved = layout_with_hash();
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
     block_on(b.poll());
-    assert!(matches!(
-        b.next_profile_event(),
-        Some(Event::Security { .. })
-    ));
-    assert!(matches!(
-        b.next_profile_event(),
-        Some(Event::Disconnected {
-            error: Some(Error::Timeout),
-            ..
-        })
-    ));
-
-    // Verification is abandoned and the saved layout stays in use.
-    let (mut b, state) = setup(true);
-    b.connect(LINK, PEER.into(), false, Some(&layout()))
-        .unwrap();
-    admitted_from_saved(&mut b);
-    state.borrow_mut().hash_error = Some(Error::Timeout);
-    for event in drain(&mut b) {
-        assert!(matches!(event, Event::Information { .. }));
-    }
-    assert!(state.borrow().log.contains(&("read_by_uuid", 0x2b2a)));
-    assert_eq!(hid_requests(&state), 0);
-    assert!(b.can_write(LINK));
-    notify(&state, 15, &[1]);
-    block_on(b.poll());
-    assert!(matches!(b.next_profile_event(), Some(Event::Input(r)) if r.report_id == 9));
-}
-
-fn closed_deaf(b: &mut Backend<Mock>) {
-    let events: Vec<_> = drain(b)
-        .into_iter()
-        .filter(|e| !matches!(e, Event::Information { .. }))
-        .collect();
-    assert!(
-        matches!(
-            events[..],
-            [Event::Disconnected {
-                link: LINK,
-                error: Some(Error::ConnectionFailed)
-            }]
-        ),
-        "a link without its subscriptions reconnects"
+    let events: Vec<_> = std::iter::from_fn(|| b.next_event()).collect();
+    assert_connected(&events, None);
+    assert_eq!(
+        state.borrow().gatt,
+        [SAVED_HASH, SUBSCRIPTIONS[0], SUBSCRIPTIONS[1], MAPS[0]]
     );
-}
-
-#[test]
-fn failed_subscription_on_discovered_handles_closes_the_link() {
-    // During discovery before admission.
-    let (mut b, state) = setup(true);
-    state.borrow_mut().fail_subscribes = 1;
-    b.connect(LINK, PEER.into(), false, None).unwrap();
     block_on(b.poll());
-    assert!(matches!(
-        b.next_profile_event(),
-        Some(Event::Security { .. })
-    ));
-    assert!(matches!(
-        b.next_profile_event(),
-        Some(Event::Disconnected {
-            error: Some(Error::ConnectionFailed),
-            ..
-        })
-    ));
-
-    // During verification, for an unchanged and for a changed layout.
-    for saved in [layout(), changed()] {
-        let (mut b, state) = setup(true);
-        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
-        admitted_from_saved(&mut b);
-        assert!(b.can_write(LINK));
-        state.borrow_mut().fail_subscribes = 1;
-        closed_deaf(&mut b);
-        assert_eq!(hid_requests(&state), 1);
-    }
+    assert!(b.can_write(LINK));
+    b.write(
+        WriteId {
+            link: LINK,
+            sequence: 55,
+        },
+        ServiceId(1),
+        ReportType::Output,
+        Some(9),
+        &[2],
+    )
+    .unwrap();
+    notify(&state, 55, &[1]);
+    let events = drain(&mut b);
+    assert!(
+        matches!(&events[..], [Event::Written { .. }, Event::Input(input), Event::Layout { layout, .. }]
+        if input.payload() == [1] && *layout == layout_for(&state.borrow()))
+    );
+    assert_eq!(
+        state.borrow().gatt,
+        [
+            SAVED_HASH,
+            SUBSCRIPTIONS[0],
+            SUBSCRIPTIONS[1],
+            MAPS[0],
+            Write(61, true),
+            MAPS[1]
+        ]
+    );
+    notify(&state, 55, &[2]);
+    assert!(matches!(&drain(&mut b)[..], [Event::Input(input)] if input.payload() == [2]));
 }
 
 #[test]
-fn failed_saved_subscription_closes_when_verification_cannot_rewrite_it() {
-    let (mut b, state) = setup(true);
-    state.borrow_mut().fail_subscribes = 1;
-    state.borrow_mut().services_error = Some(Error::Timeout);
-    b.connect(LINK, PEER.into(), false, Some(&layout()))
-        .unwrap();
-    admitted_from_saved(&mut b);
-    closed_deaf(&mut b);
+fn an_invalid_map_closes_the_link_but_a_failed_read_does_not() {
+    for failure in [0, 1, 2, 3, 4] {
+        let (mut b, state) = setup(true);
+        {
+            let mut s = state.borrow_mut();
+            s.read_error = match failure {
+                0 => Some((12, true)),
+                1 => Some((52, false)),
+                _ => None,
+            };
+            s.reject_read = (failure == 2).then_some(12);
+            s.bad_map = failure == 3;
+            s.empty_map = failure == 4;
+        }
+        b.connect(LINK, PEER.into(), false, Some(&layout()))
+            .unwrap();
+        let events = drain(&mut b);
+        assert_connected(&events, None);
+        let mut requests = vec![Services, SUBSCRIPTIONS[0], SUBSCRIPTIONS[1], MAPS[0]];
+        if failure != 0 && failure != 2 {
+            requests.push(MAPS[1]);
+        }
+        assert_eq!(state.borrow().gatt, requests);
+        if failure >= 3 {
+            assert_closed(&events, Error::UnsupportedHid);
+        } else {
+            assert!(
+                events[2..]
+                    .iter()
+                    .all(|e| matches!(e, Event::Information { .. }))
+            );
+            assert!(b.can_write(LINK));
+            notify(&state, 15, &[4]);
+            assert!(matches!(&drain(&mut b)[..], [Event::Input(r)] if r.payload() == [4]));
+        }
+    }
 }
 
 #[test]

@@ -27,6 +27,15 @@ const REPORT_MAP: u16 = 0x2a4b;
 const REPORT: u16 = 0x2a4d;
 const PROTOCOL_MODE: u16 = 0x2a4e;
 
+/// The last discovery scope that needs this service: all (0), HID and information (1), or HID (2).
+pub fn service_rank(uuid: Uuid) -> u8 {
+    match uuid.as_u16() {
+        Some(HID) => 2,
+        Some(BATTERY | DEVICE_INFORMATION | GENERIC_ACCESS) => 1,
+        _ => 0,
+    }
+}
+
 /// A UUID in its original ATT width and byte order.
 #[derive(Clone, Copy, Debug, Eq)]
 pub struct Uuid {
@@ -201,7 +210,7 @@ pub struct PrimaryService {
 }
 
 /// The device's declarations and descriptors in ascending handle order.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Table(Vec<Attribute>);
 
 impl Table {
@@ -233,6 +242,14 @@ impl Table {
                 uuid: Uuid::from_wire(row.value()).ok()?,
             })
         })
+    }
+
+    /// Finds the first valid characteristic value handle for a standard UUID.
+    pub fn value_handle(&self, uuid: u16) -> Option<u16> {
+        self.primary_services()
+            .flat_map(|service| self.characteristics(service))
+            .find(|c| c.uuid == Some(uuid) && c.valid_handle())
+            .map(|c| c.value)
     }
 
     fn characteristics(&self, service: PrimaryService) -> impl Iterator<Item = Characteristic<'_>> {

@@ -97,6 +97,9 @@ pub enum Event {
     Complete {
         request: u32,
         result: Result<(), Error>,
+        /// The device caused the failure: it returned an ATT error response or a malformed
+        /// response. Host and transport failures leave this unset.
+        att_error: bool,
     },
     Notification {
         token: u32,
@@ -135,11 +138,11 @@ pub trait Host {
         accept: bool,
         value: Option<&str>,
     ) -> Result<(), Error>;
-    /// Lists all primary services, or only those matching `uuid`, then completes.
-    fn services(&mut self, token: u32, request: u32, uuid: Option<u16>) -> Result<(), Error>;
-    /// Lists included-service declarations in `start..=end` as Include events,
-    /// then completes. An ATT error response ends the listing successfully.
-    /// Host and transport failures complete with an error.
+    /// Lists all primary services in handle order, then completes.
+    fn services(&mut self, token: u32, request: u32) -> Result<(), Error>;
+    /// Issues one Read By Type request for 0x2802 in `start..=end`, emits the
+    /// page's Include events, then completes. Attribute Not Found completes
+    /// successfully with no rows.
     fn includes(&mut self, token: u32, request: u32, start: u16, end: u16) -> Result<(), Error>;
     fn characteristics(
         &mut self,
@@ -157,9 +160,7 @@ pub trait Host {
         descriptor: bool,
     ) -> Result<(), Error>;
     /// Reads the value of the first attribute of type `uuid` in the whole
-    /// database, delivering Data and Complete like `read`. Any ATT error
-    /// response from the device completes with `UnsupportedHid`; no other
-    /// failure does.
+    /// database, delivering Data and Complete like `read`.
     fn read_by_uuid(&mut self, token: u32, request: u32, uuid: u16) -> Result<(), Error>;
     fn subscribe(
         &mut self,

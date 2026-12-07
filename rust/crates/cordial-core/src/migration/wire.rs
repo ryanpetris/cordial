@@ -27,6 +27,7 @@ pub(super) enum Schema {
     Metadata,
     Range,
     Report,
+    Attribute,
     Rule,
     Remap,
     Output,
@@ -83,7 +84,9 @@ fn specs(schema: Schema) -> &'static [Spec] {
         Sequence => specs![1=>U32; 2=>U64; 3=>U64],
         Device => specs![1=>U32; 2=>Message(Policy); 3=>Message(Bond)],
         Settings => specs![1=>U32; 2=>Message(Preference),many],
-        Layout => specs![1=>U32; 2=>Bytes,many; 3=>Message(Report),many; 4=>Bytes],
+        Layout => {
+            specs![1=>U32; 2=>Bytes,many; 3=>Message(Report),many; 4=>Bytes; 5=>Message(Attribute),many]
+        }
         Profile => specs![1=>U32; 2=>Text; 3=>Enum,many],
         Rules => specs![1=>U32; 2=>Message(Rule),many],
         Transport => specs![1=>Enum; 2=>Bool],
@@ -102,6 +105,7 @@ fn specs(schema: Schema) -> &'static [Spec] {
         Metadata => specs![1=>Text; 2=>U32; 3=>U32; 4=>Enum; 5=>U32,many; 6=>Message(Range)],
         Range => specs![1=>U32; 2=>U32; 3=>U32],
         Report => specs![1=>U32; 2=>Enum; 3=>U32; 4=>U32; 5=>U32; 6=>U32],
+        Attribute => specs![1=>U32; 2=>Bytes; 3=>Bytes; 4=>U32],
         Rule => {
             specs![1=>U32; 2=>U32; 3=>Message(Remap),oneof; 4=>Message(Scale),oneof; 5=>Message(Axis),oneof]
         }
@@ -163,6 +167,9 @@ pub(super) fn validate(schema: Schema, mut bytes: &[u8], legacy: bool) -> Result
         } else {
             f.tag
         };
+        if legacy && matches!(schema, Schema::Layout) && tag == 5 {
+            return Err(Error::Corrupt);
+        }
         let Some((index, spec)) = specs.iter().enumerate().find(|(_, s)| s.tag == tag) else {
             if legacy {
                 return Err(Error::Corrupt);

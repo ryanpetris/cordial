@@ -2,7 +2,7 @@ use cordial_core::{
     bluetooth::{LayoutReport, ReportType},
     gatt::{
         Attribute, HidService, InformationEndpoint, MAX_ATTRIBUTES, PrimaryService, ProtocolMode,
-        Table, Uuid, is_battery_value, report_notifying,
+        Table, Uuid, is_battery_value, report_notifying, service_rank,
     },
     model::errors::ErrorCode::{Capacity, UnsupportedHid},
 };
@@ -635,6 +635,35 @@ fn long(uuid: u16) -> Uuid {
     ];
     bytes[12..14].copy_from_slice(&uuid.to_le_bytes());
     Uuid::from_wire(&bytes).unwrap()
+}
+
+#[test]
+fn ranks_services_for_narrower_discovery() {
+    for (uuid, rank) in [
+        (0x1812, 2),
+        (0x180f, 1),
+        (0x180a, 1),
+        (0x1800, 1),
+        (0x1801, 0),
+    ] {
+        assert_eq!(service_rank(uuid.into()), rank);
+        assert_eq!(service_rank(long(uuid)), rank);
+    }
+}
+
+#[test]
+fn looks_up_valid_characteristic_value_handles() {
+    let table = Table::new(vec![
+        service(1, 10, 0x1801),
+        Attribute::characteristic(2, 0x02, 2, 0x2b2a.into()).unwrap(),
+        characteristic(4, long(0x2b2a), 0x02),
+        descriptor(6, 0x2a19),
+        characteristic(11, 0x2a4b, 0x02),
+    ])
+    .unwrap();
+    assert_eq!(table.value_handle(0x2b2a), Some(5));
+    assert_eq!(table.value_handle(0x2a19), None);
+    assert_eq!(table.value_handle(0x2a4b), None);
 }
 
 #[test]

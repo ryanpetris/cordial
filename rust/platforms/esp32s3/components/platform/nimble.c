@@ -40,7 +40,6 @@ typedef struct {
     cordial_ble_peer peer;
     bool started;
     uint16_t connection, interval, create_interval, mtu, read_length;
-    uint16_t include_last, include_end;
     uint8_t prompt, error, settling;
     bool pairing, fast, adopted, closing, secure, mtu_done, reported, read_found;
 } link;
@@ -182,6 +181,15 @@ static uint8_t operation_error(int status) {
     if (status == BLE_HS_ETIMEOUT) return CORDIAL_BLE_TIMEOUT;
     return CORDIAL_BLE_CONNECTION;
 }
+static void complete_status(uint32_t request,int status,bool uuid) {
+    // NimBLE ends a listing with EBADDATA when the peer's response is malformed.
+    bool att_error=(status>BLE_HS_ERR_ATT_BASE && status<BLE_HS_ERR_HCI_BASE) || status==BLE_HS_EBADDATA;
+    uint8_t code=operation_error(status);
+    if(uuid && att_error) code=CORDIAL_BLE_UNSUPPORTED;
+    else if(uuid && code==CORDIAL_BLE_UNSUPPORTED) code=CORDIAL_BLE_CONNECTION;
+    cordial_ble_event e={.kind=CORDIAL_BLE_COMPLETE,.request=request,.code=code,.att_error=att_error};
+    emit(&e);
+}
 static uint8_t bond_error(int status) {
     if(!status)return CORDIAL_BLE_OK;
     if(status==BLE_HS_ENOMEM || status==BLE_HS_HCI_ERR(BLE_ERR_MEM_CAPACITY))return CORDIAL_BLE_CAPACITY;
@@ -197,7 +205,7 @@ static void bond_complete(const cordial_ble_command *c,int status) {
         .request=c->request,.code=bond_error(status)};emit(&e);
 }
 static void complete(uint32_t request,int status) {
-    cordial_ble_event e={.kind=CORDIAL_BLE_COMPLETE,.request=request,.code=operation_error(status)}; emit(&e);
+    complete_status(request,status,false);
 }
 static bool bonds(const ble_addr_t *absent) {
     ble_addr_t addresses[MYNEWT_VAL(BLE_STORE_MAX_BONDS)]; int count=0;
@@ -793,44 +801,25 @@ static int descriptor_callback(uint16_t conn,const struct ble_gatt_error *error,
     cordial_ble_event e={.kind=CORDIAL_BLE_DESCRIPTOR,.request=request,.handle=d->handle};
     return emit_uuid(&e,&d->uuid.u);
 }
-static int include_callback(uint16_t conn,const struct ble_gatt_error *error,struct ble_gatt_attr *attr,void *arg);
-static int read_includes(uint16_t conn,uint16_t start,uint16_t end,void *arg) {
-    // Read By Type returns the declaration handle with each value.
-    return ble_gattc_read_by_uuid(conn,start,end,BLE_UUID16_DECLARE(0x2802),include_callback,arg);
-}
 static int include_callback(uint16_t conn,const struct ble_gatt_error *error,struct ble_gatt_attr *attr,void *arg) {
     uint32_t request=(uint32_t)(uintptr_t)arg;
     link *l=by_handle(conn);
     if (!l || l->read_request!=request) return 0;
 
     int status=error->status;
-    if (status==BLE_HS_EDONE) {
-        // Each response covers only one page. Even a skipped value advances the range.
-        status=0;
-        if (l->read_found && l->include_last<l->include_end) {
-            l->read_found=false;
-            status=read_includes(conn,l->include_last+1,l->include_end,arg);
-            if (!status) return 0;
-        }
-    } else if (status>BLE_HS_ERR_ATT_BASE && status<BLE_HS_ERR_HCI_BASE) {
+    if (status==BLE_HS_EDONE || status==BLE_HS_ATT_ERR(BLE_ATT_ERR_ATTR_NOT_FOUND)) {
         status=0;
     } else if (!status) {
-        if (attr->handle<=l->include_last || attr->handle>l->include_end) {
-            status=BLE_HS_EBADDATA;
-        } else {
-            l->include_last=attr->handle;
-            l->read_found=true;
-            uint16_t length=OS_MBUF_PKTLEN(attr->om);
-            if (length!=4 && length!=6) return 0;
-            uint8_t data[6];
-            if (!os_mbuf_copydata(attr->om,0,length,data)) {
-                cordial_ble_event e={.kind=CORDIAL_BLE_INCLUDE,.request=request,.handle=attr->handle,
-                    .start=get_le16(data),.end=get_le16(data+2),.data=data+4,.length=length-4};
-                emit(&e);
-                return 0;
-            }
-            status=BLE_HS_EMSGSIZE;
+        uint16_t length=OS_MBUF_PKTLEN(attr->om);
+        if (length!=4 && length!=6) return 0;
+        uint8_t data[6];
+        if (!os_mbuf_copydata(attr->om,0,length,data)) {
+            cordial_ble_event e={.kind=CORDIAL_BLE_INCLUDE,.request=request,.handle=attr->handle,
+                .start=get_le16(data),.end=get_le16(data+2),.data=data+4,.length=length-4};
+            emit(&e);
+            return 0;
         }
+        status=BLE_HS_EMSGSIZE;
     }
     l->read_request=0;
     complete(request,status);
@@ -858,14 +847,8 @@ static int read_callback(uint16_t conn,const struct ble_gatt_error *error,struct
     cordial_ble_event e={.kind=CORDIAL_BLE_DATA,.request=request,.offset=attr->offset,.length=length,.data=data};emit(&e);return 0;
 }
 // Read Using Characteristic UUID delivers only the first matching attribute.
-// Any ATT error response from the peer, such as Attribute Not Found, means it
-// offers no readable value and completes as UNSUPPORTED. Host and transport
-// failures never do, so the owner can tell the two apart.
 static void complete_uuid(uint32_t request,int status) {
-    uint8_t code=operation_error(status);
-    if(status>BLE_HS_ERR_ATT_BASE && status<BLE_HS_ERR_HCI_BASE) code=CORDIAL_BLE_UNSUPPORTED;
-    else if(code==CORDIAL_BLE_UNSUPPORTED) code=CORDIAL_BLE_CONNECTION;
-    cordial_ble_event e={.kind=CORDIAL_BLE_COMPLETE,.request=request,.code=code}; emit(&e);
+    complete_status(request,status,true);
 }
 static int uuid_callback(uint16_t conn,const struct ble_gatt_error *error,struct ble_gatt_attr *attr,void *arg) {
     uint32_t request=(uint32_t)(uintptr_t)arg;
@@ -1008,15 +991,11 @@ static void command(const cordial_ble_command *c) {
     void *arg=(void *)(uintptr_t)c->request;
     switch(c->kind) {
     case CORDIAL_BLE_SERVICES:
-        if(c->enabled) {
-            ble_uuid16_t uuid=BLE_UUID16_INIT(c->number);
-            status=ble_gattc_disc_svc_by_uuid(l->connection,&uuid.u,service_callback,arg);
-        } else status=ble_gattc_disc_all_svcs(l->connection,service_callback,arg);
+        status=ble_gattc_disc_all_svcs(l->connection,service_callback,arg);
         break;
     case CORDIAL_BLE_INCLUDES:
-        l->read_request=c->request;l->read_found=false;
-        l->include_last=c->start-1;l->include_end=c->end;
-        status=read_includes(l->connection,c->start,c->end,arg);
+        l->read_request=c->request;
+        status=ble_gattc_read_by_uuid(l->connection,c->start,c->end,BLE_UUID16_DECLARE(0x2802),include_callback,arg);
         if(status) l->read_request=0;
         break;
     case CORDIAL_BLE_CHARACTERISTICS:status=ble_gattc_disc_all_chrs(l->connection,c->start,c->end,characteristic_callback,arg);break;
@@ -1161,7 +1140,7 @@ int cordial_ble_submit(const cordial_ble_command *c) {
 
 // The bond is committed before promotion. Wait for queue space so admission
 // cannot overtake the handoff or turn a saved bond into a failed pairing.
-// The native task never waits for the application to consume its callbacks.
+// Callback backpressure is bounded so the host can resume draining commands.
 void cordial_ble_promote(uint32_t token) {
     cordial_ble_command c={.kind=CORDIAL_BLE_PROMOTE,.token=token};
     xQueueSend(commands,&c,portMAX_DELAY);

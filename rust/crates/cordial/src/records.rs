@@ -192,13 +192,11 @@ mod tests {
         let layout = saved::Layout {
             format: cordial_protocol::storage::CURRENT_FORMAT,
             maps: vec![vec![5, 1, 9, 6]],
-            reports: vec![saved::Report {
-                service: 0,
-                r#type: saved::ReportType::Input.into(),
-                id: 1,
-                value_handle: 16,
-                properties: 18,
-                cccd_handle: 17,
+            attributes: vec![saved::Attribute {
+                handle: 16,
+                r#type: vec![0, 0x28],
+                value: vec![0x12, 0x18],
+                end_handle: 25,
             }],
             database_hash: Vec::new(),
         };
@@ -210,11 +208,11 @@ mod tests {
         assert_eq!(local, Path::new("out/layout.json"));
         assert_eq!(unconverted, None);
         let value: serde_json::Value = serde_json::from_slice(&text).unwrap();
-        // Bytes are base64 and enums are named, with the schema's field names.
+        // Bytes are base64, with the schema's field names.
         assert_eq!(value["format"], saved::CURRENT_FORMAT);
         assert_eq!(value["maps"][0], "BQEJBg==");
-        assert_eq!(value["reports"][0]["type"], "REPORT_TYPE_INPUT");
-        assert_eq!(value["reports"][0]["value_handle"], 16);
+        assert_eq!(value["attributes"][0]["type"], "ACg=");
+        assert_eq!(value["attributes"][0]["end_handle"], 25);
         // The JSON reads back as the same message.
         assert_eq!(
             serde_json::from_slice::<saved::Layout>(&text).unwrap(),

@@ -84,8 +84,8 @@ pub struct Layout {
     /// The raw report map of each HID service, indexed by `ServiceId`.
     /// Classic devices have exactly one.
     pub maps: Vec<ReportMap>,
-    /// BLE report characteristics. Classic devices have none.
-    pub reports: Vec<LayoutReport>,
+    /// The device's GATT table. Classic devices have none.
+    pub table: Option<crate::gatt::Table>,
     /// The device's GATT Database Hash when it exposes one. A backend given a
     /// layout with a hash reads the device's current hash before using the
     /// layout and discovers the device instead when they differ.
@@ -97,7 +97,7 @@ pub struct ReportMap(pub Vec<u8>);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DatabaseHash(pub [u8; 16]);
 
-/// One HID Report characteristic of a saved BLE layout.
+/// One HID Report characteristic of a BLE device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LayoutReport {
     /// Index of the owning service in `Layout::maps`.
@@ -122,19 +122,12 @@ impl Layout {
                 .iter()
                 .all(|m| !m.0.is_empty() && m.0.len() <= hid::DESCRIPTOR_BYTES)
             && match transport {
-                Transport::Classic => services == 1 && self.reports.is_empty(),
-                Transport::Ble => {
-                    self.reports.len() <= LAYOUT_REPORTS
-                        && self.reports.iter().any(|r| r.kind == ReportType::Input)
-                        && self.reports.iter().enumerate().all(|(i, r)| {
-                            usize::from(r.service) < services
-                                && r.value != 0
-                                && (r.cccd == 0 || r.cccd > r.value)
-                                && !self.reports[..i].iter().any(|o| {
-                                    o.service == r.service && o.kind == r.kind && o.id == r.id
-                                })
-                        })
-                }
+                Transport::Classic => services == 1 && self.table.is_none(),
+                Transport::Ble => self
+                    .table
+                    .as_ref()
+                    .and_then(|table| table.interpret().ok())
+                    .is_some_and(|handles| handles.services.len() == services),
             }
     }
 }

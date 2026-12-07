@@ -1,5 +1,6 @@
 //! Borrowed semantic checks. Repeated compatibility entries never accumulate in a decoder.
 use super::*;
+use crate::gatt::{Attribute, MAX_ATTRIBUTES, Table};
 use crate::model::{
     hidpp::{FeatureId, FeatureRevision},
     identifiers::Transport,
@@ -312,61 +313,63 @@ fn preference(key: SettingKey, bytes: &[u8], value: u16) -> Result<(), Error> {
         _ => Err(Error::Corrupt),
     }
 }
-pub(super) fn layout(bytes: &[u8], transport: Transport) -> Result<(), Error> {
-    use crate::bluetooth::{LAYOUT_REPORTS, LAYOUT_SERVICES};
-    let mut services = 0;
-    let mut reports = [saved::Report::default(); LAYOUT_REPORTS];
-    let mut count = 0;
+fn attribute(bytes: &[u8]) -> Result<Attribute, Error> {
+    Attribute::from_stored(
+        narrow(number(bytes, 1)?)?,
+        required(bytes, 2)?,
+        get(bytes, 3)?.unwrap_or_default(),
+        narrow(number(bytes, 4)?)?,
+    )
+    .map_err(|_| Error::Corrupt)
+}
+
+fn layout_shape(bytes: &[u8]) -> Result<(usize, usize), Error> {
+    let mut maps = 0;
+    let mut attributes = 0;
     for field in fields(bytes) {
         let f = field?;
         match f.tag {
             2 => {
-                services += 1;
+                maps += 1;
                 check(
-                    services <= LAYOUT_SERVICES
+                    maps <= crate::bluetooth::LAYOUT_SERVICES
                         && !f.contents.is_empty()
                         && f.contents.len() <= crate::hid::DESCRIPTOR_BYTES,
                 )?;
             }
-            3 => {
-                check(count < reports.len())?;
-                let report: saved::Report = leaf(f.contents)?;
-                check(
-                    (1..=3).contains(&report.r#type)
-                        && report.service <= u16::MAX.into()
-                        && report.id <= u8::MAX.into()
-                        && report.value_handle <= u16::MAX.into()
-                        && report.properties <= u8::MAX.into()
-                        && report.cccd_handle <= u16::MAX.into(),
-                )?;
-                reports[count] = report;
-                count += 1;
-            }
+            3 => return Err(Error::Corrupt),
             4 => check(f.contents.is_empty() || f.contents.len() == 16)?,
+            5 => {
+                attributes += 1;
+                check(attributes <= MAX_ATTRIBUTES)?;
+                attribute(f.contents)?;
+            }
             _ => {}
         }
     }
-    check(services != 0)?;
+    check(maps != 0 && (maps == 1 || attributes != 0))?;
+    Ok((maps, attributes))
+}
+
+pub(super) fn layout(bytes: &[u8], transport: Transport) -> Result<(), Error> {
+    let (maps, attributes) = layout_shape(bytes)?;
     if transport == Transport::Classic {
-        return check(services == 1 && count == 0);
+        return check(maps == 1 && attributes == 0);
     }
-    let reports = &reports[..count];
-    check(
-        reports
-            .iter()
-            .any(|r| r.r#type == saved::ReportType::Input as i32),
-    )?;
-    for (i, r) in reports.iter().enumerate() {
-        check(
-            (r.service as usize) < services
-                && r.value_handle != 0
-                && (r.cccd_handle == 0 || r.cccd_handle > r.value_handle)
-                && !reports[..i].iter().any(|other| {
-                    (other.service, other.r#type, other.id) == (r.service, r.r#type, r.id)
-                }),
-        )?;
+    check(attributes != 0)?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(attributes)
+        .map_err(|_| Error::Unavailable)?;
+    for field in fields(bytes) {
+        let f = field?;
+        if f.tag == 5 {
+            rows.push(attribute(f.contents)?);
+        }
     }
-    Ok(())
+    let handles = Table::new(rows)
+        .and_then(|table| table.interpret())
+        .map_err(|_| Error::Corrupt)?;
+    check(handles.services.len() == maps)
 }
 fn rules(bytes: &[u8]) -> Result<(), Error> {
     let mut previous = None;
@@ -437,7 +440,7 @@ pub(super) fn record(key: RecordKey, bytes: &[u8]) -> Result<(), Error> {
         2 => device(bytes, u64::from_be_bytes(key[1..].try_into().unwrap())).map(|_| ()),
         3 => identity(bytes),
         4 => settings(bytes),
-        5 => layout(bytes, Transport::Classic).or_else(|_| layout(bytes, Transport::Ble)),
+        5 => layout_shape(bytes).map(|_| ()),
         7 => sequence(bytes).map(|_| ()),
         8 => check(profiles::name_valid(text(bytes, 2)?)),
         9 => rules(bytes),

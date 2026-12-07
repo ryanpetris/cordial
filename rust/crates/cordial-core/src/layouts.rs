@@ -1,7 +1,8 @@
 //! Saved HID layouts. Each bonded device's file is an optional cache that lets
 //! a later connection admit input without rediscovering the device. A missing,
 //! unreadable, or unusable file means the backend discovers the device instead.
-use crate::bluetooth::{DatabaseHash, Layout, LayoutReport, ReportMap, ReportType};
+use crate::bluetooth::{DatabaseHash, Layout, ReportMap};
+use crate::gatt::{Attribute, MAX_ATTRIBUTES, Table};
 use crate::model::identifiers::Transport;
 use crate::storage::{self, Error, RecordKey, RecordStore, record_key};
 use alloc::vec::Vec;
@@ -12,35 +13,14 @@ fn key(device: u64) -> RecordKey {
     record_key(5, device)
 }
 
-fn saved_report(report: &LayoutReport) -> saved::Report {
-    saved::Report {
-        service: report.service.into(),
-        r#type: match report.kind {
-            ReportType::Input => saved::ReportType::Input,
-            ReportType::Output => saved::ReportType::Output,
-            ReportType::Feature => saved::ReportType::Feature,
-        }
-        .into(),
-        id: report.id.into(),
-        value_handle: report.value.into(),
-        properties: report.properties.into(),
-        cccd_handle: report.cccd.into(),
+fn saved_attribute(row: &Attribute) -> saved::Attribute {
+    let (handle, kind, value, end_handle) = row.stored_parts();
+    saved::Attribute {
+        handle,
+        r#type: kind.into(),
+        value: value.into(),
+        end_handle,
     }
-}
-fn report(report: &saved::Report) -> Result<LayoutReport, Error> {
-    Ok(LayoutReport {
-        service: storage::narrow(report.service)?,
-        kind: match saved::ReportType::try_from(report.r#type) {
-            Ok(saved::ReportType::Input) => ReportType::Input,
-            Ok(saved::ReportType::Output) => ReportType::Output,
-            Ok(saved::ReportType::Feature) => ReportType::Feature,
-            _ => return Err(Error::Corrupt),
-        },
-        id: storage::narrow(report.id)?,
-        value: storage::narrow(report.value_handle)?,
-        properties: storage::narrow(report.properties)?,
-        cccd: storage::narrow(report.cccd_handle)?,
-    })
 }
 
 /// The saved form of `layout`. After the format field, report maps are written straight from the
@@ -48,7 +28,9 @@ fn report(report: &saved::Report) -> Result<LayoutReport, Error> {
 pub fn encode(layout: &Layout) -> Result<Vec<u8>, Error> {
     let rest = saved::Layout {
         maps: Vec::new(),
-        reports: layout.reports.iter().map(saved_report).collect(),
+        attributes: layout.table.as_ref().map_or_else(Vec::new, |table| {
+            table.rows().iter().map(saved_attribute).collect()
+        }),
         database_hash: layout.hash.map_or_else(Vec::new, |hash| hash.0.into()),
         ..saved::Layout::default()
     };
@@ -75,9 +57,24 @@ pub fn encode(layout: &Layout) -> Result<Vec<u8>, Error> {
 /// The layout a saved file holds, not yet checked for use.
 pub fn decode(bytes: &[u8]) -> Result<Layout, Error> {
     let saved: saved::Layout = storage::decode(bytes)?;
+    let table = if saved.attributes.is_empty() {
+        None
+    } else {
+        if saved.attributes.len() > MAX_ATTRIBUTES {
+            return Err(Error::Corrupt);
+        }
+        let rows = saved
+            .attributes
+            .iter()
+            .map(|row| Attribute::from_stored(row.handle, &row.r#type, &row.value, row.end_handle));
+        Some(
+            Table::new(rows.collect::<Result<_, _>>().map_err(|_| Error::Corrupt)?)
+                .map_err(|_| Error::Corrupt)?,
+        )
+    };
     Ok(Layout {
         maps: saved.maps.into_iter().map(ReportMap).collect(),
-        reports: saved.reports.iter().map(report).collect::<Result<_, _>>()?,
+        table,
         hash: match saved.database_hash.as_slice() {
             [] => None,
             hash => Some(DatabaseHash(storage::array(hash)?)),
@@ -126,7 +123,7 @@ pub async fn save<S: RecordStore>(
 }
 
 /// A fingerprint of a layout's report maps. Layouts with equal maps differ at
-/// most in their report characteristics, which the backend routes by itself.
+/// most in their GATT table or hash, which the backend uses by itself.
 pub fn maps(layout: &Layout) -> u64 {
     // FNV-1a over each map's length and bytes.
     let mut hash = 0xcbf2_9ce4_8422_2325u64;

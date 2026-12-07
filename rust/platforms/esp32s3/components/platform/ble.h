@@ -22,6 +22,8 @@ typedef struct {
     uint8_t kind, code, properties, bonded, encrypted;
     // Optional properties: 0 not reported, 1 false, 2 true. Key size 0 is unknown.
     uint8_t authenticated, secure_connections, key_size;
+    // The peer caused the failure: an ATT error response or a malformed response.
+    uint8_t att_error;
     // Discovery events carry the UUID in ATT byte order when present.
     const uint8_t *data;
 } cordial_ble_event;

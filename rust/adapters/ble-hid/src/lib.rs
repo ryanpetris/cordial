@@ -3,95 +3,40 @@ extern crate alloc;
 
 mod information;
 pub mod native;
+mod setup;
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
     bluetooth::{
-        Bluetooth, Capabilities, ConnectionPeer, DatabaseHash, Descriptor, Event, InputReport,
-        Layout, LayoutReport, ReportMap, ReportType,
+        Bluetooth, Capabilities, ConnectionPeer, Descriptor, Event, InputReport, Layout,
+        LayoutReport, ReportMap, ReportType,
     },
     devices::Peer,
+    gatt::HidService,
     hid,
     link::{LinkId, ServiceId, WriteId},
 };
 use native::{Event as NativeEvent, Host};
 
 const EVENTS: usize = 8;
-const SERVICES: usize = 3;
-const CHARACTERISTICS: usize = 32;
-/// Most notifications a link holds until it can route them.
-const EARLY: usize = 8;
+/// Most notifications a link holds during admission or while the event queue is full.
+const EARLY: usize = 32;
 const SETUP_TIMEOUT: u64 = 120_000;
-#[derive(Clone, Copy)]
-struct Service {
-    start: u16,
-    end: u16,
-}
-#[derive(Clone, Copy)]
-struct Characteristic {
-    value: u16,
-    end: u16,
-    properties: u8,
-    uuid: u16,
-}
-#[derive(Clone, Copy, PartialEq)]
-struct Report {
-    service: ServiceId,
-    value: u16,
-    properties: u8,
-    id: u8,
-    kind: ReportType,
-    cccd: u16,
-}
-impl Report {
-    /// Input reports, and Feature reports that notify or indicate, deliver
-    /// data through their Client Characteristic Configuration descriptor.
-    fn notifying(kind: ReportType, properties: u8) -> bool {
-        kind == ReportType::Input || (kind == ReportType::Feature && properties & 0x30 != 0)
-    }
-    fn layout(&self) -> LayoutReport {
-        LayoutReport {
-            service: self.service.0,
-            kind: self.kind,
-            id: self.id,
-            value: self.value,
-            properties: self.properties,
-            cccd: self.cccd,
-        }
-    }
-}
-/// Admission phase of a link. Discovery of a supplied layout runs while the
-/// link is Ready.
+
 #[derive(Clone, Copy)]
 enum Stage {
     Security,
     Setup,
     Ready,
 }
-/// One ATT procedure of HID service discovery.
-#[derive(Clone, Copy, PartialEq)]
-enum Step {
-    /// Reads the GATT Database Hash, if the device has one.
-    Hash,
-    Services,
-    Characteristics,
-    Map,
-    Protocol,
-    Descriptors,
-    Reference,
-    Subscribe,
-}
+
 #[derive(Clone, Copy)]
 enum Operation {
     Information,
-    Discover(Step),
-    /// Rewrites the CCCD of the indexed report of a supplied layout.
-    Subscribe(usize),
+    Setup(setup::Step),
+    Verify(usize),
     Write(WriteId),
-    Read {
-        id: WriteId,
-        report: Report,
-    },
+    Read { id: WriteId, report: LayoutReport },
 }
 struct Pending {
     request: u32,
@@ -114,59 +59,22 @@ struct Link {
     max_output: usize,
     existing_bonds: Vec<Peer>,
     stage: Stage,
-    services: Vec<Service>,
-    service: usize,
-    characteristics: Vec<Characteristic>,
-    characteristic: usize,
-    reference: u16,
-    cccd: u16,
+    services: Vec<HidService>,
+    reports: Vec<LayoutReport>,
+    setup: setup::Discovery,
     descriptors: Vec<Descriptor>,
-    /// Raw report maps read by the current discovery.
-    maps: Vec<ReportMap>,
-    /// Reports found by the current discovery, in discovery order.
-    found: Vec<Report>,
-    /// The report table that routes notifications and HID requests.
-    reports: Vec<Report>,
-    /// The supplied layout while it awaits its hash check or verification.
-    saved: Option<Saved>,
-    /// The Database Hash read by the current discovery.
-    hash: Option<DatabaseHash>,
-    /// The next verification step, started when the link is idle.
-    verify: Option<Step>,
-    /// Lets one poll pass between verification steps so HID requests can run.
+    /// The layout being discovered or checked against the saved table.
+    layout: Layout,
+    saved: bool,
+    verify: Option<usize>,
+    verified_maps: Vec<ReportMap>,
     verify_yield: bool,
-    /// A CCCD write of the supplied layout failed. Verification rewrites every
-    /// CCCD; until it finishes, the link cannot rely on its subscriptions.
-    cccd_failed: bool,
     /// Notifications not yet routed, oldest first: those received before the
     /// link is Ready, and those that arrive while the event queue is full.
     early: VecDeque<(u16, Box<[u8]>)>,
     pending: Option<Pending>,
     info: information::Information,
 }
-/// The parts of a supplied layout that its report table does not hold.
-struct Saved {
-    maps: Vec<ReportMap>,
-    hash: Option<DatabaseHash>,
-}
-impl Link {
-    fn clear_discovery(&mut self) {
-        self.hash = None;
-        self.services = Vec::new();
-        self.characteristics = Vec::new();
-        self.descriptors = Vec::new();
-        self.maps = Vec::new();
-        self.found = Vec::new();
-    }
-    /// Verification failed without learning the device's layout. The supplied
-    /// layout remains in use.
-    fn abandon_verify(&mut self) {
-        self.saved = None;
-        self.verify = None;
-        self.clear_discovery();
-    }
-}
-
 pub struct Backend<H> {
     host: H,
     now: fn() -> u64,
@@ -193,30 +101,6 @@ fn push<T>(values: &mut Vec<T>, value: T, limit: usize) -> Result<(), Error> {
     values.try_reserve(1).map_err(|_| Error::Capacity)?;
     values.push(value);
     Ok(())
-}
-/// The report table of a layout this profile can admit without discovery.
-fn saved_reports(layout: &Layout) -> Option<Vec<Report>> {
-    if !layout.valid(Transport::Ble)
-        || layout.maps.len() > SERVICES
-        || layout.reports.len() > CHARACTERISTICS
-        || layout.reports.iter().any(|r| {
-            (r.kind == ReportType::Input && r.properties & 0x30 == 0)
-                || (Report::notifying(r.kind, r.properties) && r.cccd == 0)
-        })
-    {
-        return None;
-    }
-    let mut reports = Vec::new();
-    reports.try_reserve_exact(layout.reports.len()).ok()?;
-    reports.extend(layout.reports.iter().map(|r| Report {
-        service: ServiceId(r.service),
-        value: r.value,
-        properties: r.properties,
-        id: r.id,
-        kind: r.kind,
-        cccd: r.cccd,
-    }));
-    Some(reports)
 }
 fn compile(maps: &[ReportMap]) -> Result<Vec<Descriptor>, Error> {
     let mut descriptors = Vec::new();
@@ -281,30 +165,28 @@ impl<H: Host> Backend<H> {
         if !pairing && !bonds.contains(&peer) {
             return Err(Error::AuthenticationFailed);
         }
-        // A layout the profile cannot use is discovered again instead.
-        let (reports, saved) = match layout.filter(|_| !pairing).and_then(|l| {
-            let reports = saved_reports(l)?;
-            let mut maps = Vec::new();
-            maps.try_reserve_exact(l.maps.len()).ok()?;
-            maps.extend(l.maps.iter().cloned());
-            Some((reports, maps))
-        }) {
-            Some((reports, maps)) => (
-                reports,
-                Some(Saved {
-                    maps,
-                    hash: layout.and_then(|l| l.hash),
-                }),
-            ),
-            None => (Vec::new(), None),
-        };
+        let cached = layout.filter(|_| !pairing).and_then(|layout| {
+            let handles = layout.table.as_ref()?.interpret().ok()?;
+            if handles.services.len() != layout.maps.len()
+                || layout.maps.iter().any(|map| map.0.is_empty())
+            {
+                return None;
+            }
+            let descriptors = compile(&layout.maps).ok()?;
+            Some((layout.clone(), descriptors, handles))
+        });
         let token = self.sequence()?;
         if let Some(attempt) = attempt {
             self.host.incoming(attempt, Some(token))?;
         } else {
             self.host.connect(token, target, pairing)?;
         }
-        self.links[slot] = Some(Link {
+        let saved = cached.is_some();
+        let (layout, descriptors, handles) = match cached {
+            Some((layout, descriptors, handles)) => (layout, descriptors, Some(handles)),
+            None => (Layout::default(), Vec::new(), None),
+        };
+        let mut link = Link {
             id,
             token,
             peer,
@@ -320,24 +202,22 @@ impl<H: Host> Backend<H> {
             existing_bonds: if pairing { bonds } else { Vec::new() },
             stage: Stage::Security,
             services: Vec::new(),
-            service: 0,
-            characteristics: Vec::new(),
-            characteristic: 0,
-            reference: 0,
-            cccd: 0,
-            descriptors: Vec::new(),
-            maps: Vec::new(),
-            found: Vec::new(),
-            reports,
+            reports: Vec::new(),
+            setup: setup::Discovery::default(),
+            layout,
+            descriptors,
             saved,
-            hash: None,
             verify: None,
+            verified_maps: Vec::new(),
             verify_yield: false,
-            cccd_failed: false,
             early: VecDeque::new(),
             pending: None,
             info: information::Information::default(),
-        });
+        };
+        if let Some(handles) = handles {
+            link.use_handles(handles);
+        }
+        self.links[slot] = Some(link);
         Ok(())
     }
     /// Gives the host the application's accept list while BLE is enabled, and
@@ -530,8 +410,8 @@ impl<H: Host> Backend<H> {
             | NativeEvent::Prompt { token, .. }
             | NativeEvent::Disconnected { token, .. }
             | NativeEvent::Notification { token, .. } => (Some(*token), None),
-            NativeEvent::Include { .. } => return,
-            NativeEvent::Service { request, .. }
+            NativeEvent::Include { request, .. }
+            | NativeEvent::Service { request, .. }
             | NativeEvent::Characteristic { request, .. }
             | NativeEvent::Descriptor { request, .. }
             | NativeEvent::Data { request, .. }
@@ -586,6 +466,7 @@ impl<H: Host> Backend<H> {
         let attribute = matches!(
             &event,
             NativeEvent::Service { .. }
+                | NativeEvent::Include { .. }
                 | NativeEvent::Characteristic { .. }
                 | NativeEvent::Descriptor { .. }
                 | NativeEvent::Data { .. }
@@ -596,8 +477,11 @@ impl<H: Host> Backend<H> {
                 self.information_event(link, event);
                 return Ok(());
             }
-            Some(Operation::Discover(step)) if attribute => {
-                return self.discover_event(link, step, event);
+            Some(Operation::Setup(step)) if attribute => {
+                return self.setup_event(link, step, event);
+            }
+            Some(Operation::Verify(index)) if attribute => {
+                return self.verify_event(link, index, event);
             }
             _ => {}
         }
@@ -624,12 +508,7 @@ impl<H: Host> Backend<H> {
                         identity,
                     });
                 } else if link.adopted && matches!(link.stage, Stage::Security) {
-                    // A saved layout with a hash waits for the device's current
-                    // hash before it is used.
-                    let check = link.saved.as_ref().is_some_and(|s| s.hash.is_some());
-                    if check || !self.admit(link) {
-                        self.setup(link, Step::Hash)?;
-                    }
+                    self.begin_setup(link)?;
                 }
             }
             NativeEvent::Prompt { method, value, .. } => {
@@ -643,34 +522,28 @@ impl<H: Host> Backend<H> {
                 });
             }
             NativeEvent::Service { .. }
+            | NativeEvent::Include { .. }
             | NativeEvent::Characteristic { .. }
             | NativeEvent::Descriptor { .. } => return Err(Error::UnsupportedHid),
             NativeEvent::Data { offset, data, .. } => {
                 let pending = link.pending.as_mut().unwrap();
-                let bytes = data.bytes();
-                if usize::from(offset) != pending.data.len()
-                    || pending.data.len() + bytes.len() > hid::REPORT_BYTES
-                {
-                    return Err(Error::InputOverflow);
-                }
-                pending
-                    .data
-                    .try_reserve(bytes.len())
-                    .map_err(|_| Error::Capacity)?;
-                pending.data.extend_from_slice(bytes);
+                pending.append(offset, data.bytes(), hid::REPORT_BYTES)?;
             }
             NativeEvent::Complete { result, .. } => {
                 let pending = link.pending.take().unwrap();
                 match pending.operation {
-                    Operation::Information | Operation::Discover(_) => unreachable!(),
-                    Operation::Subscribe(index) => {
-                        link.cccd_failed |= result.is_err();
-                        self.subscribe_saved(link, index + 1);
+                    Operation::Information | Operation::Setup(_) | Operation::Verify(_) => {
+                        unreachable!()
                     }
                     Operation::Write(id) => self.events.push_back(Event::Written { id, result }),
                     Operation::Read { id, report } => {
                         let result = result.and_then(|()| {
-                            InputReport::new(link.id, report.service, report.id, &pending.data)
+                            InputReport::new(
+                                link.id,
+                                ServiceId(report.service),
+                                report.id,
+                                &pending.data,
+                            )
                         });
                         self.events.push_back(Event::Read {
                             id,
@@ -727,492 +600,10 @@ impl<H: Host> Backend<H> {
         {
             self.events.push_back(Event::Input(InputReport::new(
                 link.id,
-                report.service,
+                ServiceId(report.service),
                 report.id,
                 bytes,
             )?));
-        }
-        Ok(())
-    }
-    /// Admits a link through its supplied layout, then rewrites its CCCDs and
-    /// queues background verification. Returns false when discovery must run.
-    fn admit(&mut self, link: &mut Link) -> bool {
-        let Some(saved) = &link.saved else {
-            return false;
-        };
-        let descriptors = match compile(&saved.maps) {
-            Ok(descriptors) => descriptors,
-            Err(_) => {
-                link.saved = None;
-                link.reports = Vec::new();
-                return false;
-            }
-        };
-        link.stage = Stage::Ready;
-        link.existing_bonds = Vec::new();
-        link.verify = Some(Step::Hash);
-        self.events.push_back(Event::Connected {
-            link: link.id,
-            descriptors,
-            max_output: link.max_output,
-            layout: None,
-        });
-        self.subscribe_saved(link, 0);
-        true
-    }
-    /// Writes the CCCD of the next notifying report at or after `start`. After
-    /// the last one, verification starts at once if any write failed.
-    fn subscribe_saved(&mut self, link: &mut Link, start: usize) {
-        for index in start..link.reports.len() {
-            let r = link.reports[index];
-            if !Report::notifying(r.kind, r.properties) {
-                continue;
-            }
-            let Ok(request) = self.sequence() else {
-                link.cccd_failed = true;
-                break;
-            };
-            link.pending = Some(Pending {
-                request,
-                operation: Operation::Subscribe(index),
-                data: Vec::new(),
-            });
-            if self
-                .host
-                .subscribe(
-                    link.token,
-                    request,
-                    r.value,
-                    r.cccd,
-                    r.properties & 0x10 == 0,
-                )
-                .is_ok()
-            {
-                return;
-            }
-            link.pending = None;
-            link.cccd_failed = true;
-        }
-        if link.cccd_failed {
-            self.verify_step(link, Step::Hash);
-        }
-    }
-    /// Verification is a low-priority job. It starts after the supplied CCCDs
-    /// are written and the initial information pass has finished, and each
-    /// step waits until no other ATT operation is pending on the link. A
-    /// device layout the profile cannot use closes the link with the error a
-    /// new connection would report. An error response, or a request the host
-    /// cannot submit, leaves the supplied layout in use.
-    fn verify_poll(&mut self, link: &mut Link) {
-        let Some(step) = link.verify else {
-            return;
-        };
-        if !matches!(link.stage, Stage::Ready) || link.closing || link.pending.is_some() {
-            return;
-        }
-        if core::mem::take(&mut link.verify_yield) {
-            return;
-        }
-        if step == Step::Hash && !link.info.settled() {
-            return;
-        }
-        self.verify_step(link, step);
-    }
-    /// Verification failed without learning the device's layout, so the
-    /// supplied layout stays in use. A link with a failed CCCD write would
-    /// miss input, so it closes instead and the device reconnects.
-    fn abandon(&mut self, link: &mut Link) {
-        if link.cccd_failed {
-            self.close(link, Error::ConnectionFailed);
-        } else {
-            link.abandon_verify();
-        }
-    }
-    fn verify_step(&mut self, link: &mut Link, step: Step) {
-        if link.verify.take().is_none() {
-            return;
-        }
-        if let Err(error) = self.setup(link, step) {
-            self.close(link, error);
-        }
-    }
-    /// Discovery before admission chains its steps. Verification queues each
-    /// next step for `verify_poll`.
-    fn advance(&mut self, link: &mut Link, step: Step) -> Result<(), Error> {
-        if matches!(link.stage, Stage::Ready) {
-            link.verify = Some(step);
-            link.verify_yield = true;
-            Ok(())
-        } else {
-            self.setup(link, step)
-        }
-    }
-    /// Starts a discovery step. Errors describe a layout the profile cannot
-    /// use, except that a request the host cannot submit during verification
-    /// abandons the verification instead.
-    fn setup(&mut self, link: &mut Link, step: Step) -> Result<(), Error> {
-        let request = self.sequence()?;
-        let token = link.token;
-        if !matches!(link.stage, Stage::Ready) {
-            link.stage = Stage::Setup;
-        }
-        link.pending = Some(Pending {
-            request,
-            operation: Operation::Discover(step),
-            data: Vec::new(),
-        });
-        let submitted = match step {
-            Step::Hash => {
-                link.clear_discovery();
-                self.host.read_by_uuid(token, request, 0x2b2a)
-            }
-            Step::Services => {
-                link.service = 0;
-                self.host.services(token, request, Some(0x1812))
-            }
-            Step::Characteristics => {
-                link.characteristics.clear();
-                let service = link.services[link.service];
-                self.host
-                    .characteristics(token, request, service.start, service.end)
-            }
-            Step::Map => {
-                let c = link
-                    .characteristics
-                    .iter()
-                    .find(|c| c.uuid == 0x2a4b)
-                    .ok_or(Error::UnsupportedHid)?;
-                self.host.read(token, request, c.value, false)
-            }
-            Step::Protocol => {
-                let c = link
-                    .characteristics
-                    .iter()
-                    .find(|c| c.uuid == 0x2a4e)
-                    .ok_or(Error::UnsupportedHid)?;
-                if c.properties & 0x0c == 0 {
-                    return Err(Error::UnsupportedHid);
-                }
-                self.host
-                    .write(token, request, c.value, &[1], c.properties & 0x04 == 0)
-            }
-            Step::Descriptors => {
-                link.reference = 0;
-                link.cccd = 0;
-                let c = link.characteristics[link.characteristic];
-                if c.value >= c.end {
-                    return Err(Error::UnsupportedHid);
-                }
-                self.host.descriptors(token, request, c.value + 1, c.end)
-            }
-            Step::Reference => {
-                if link.reference == 0 {
-                    return Err(Error::UnsupportedHid);
-                }
-                self.host.read(token, request, link.reference, true)
-            }
-            Step::Subscribe => {
-                let c = link.characteristics[link.characteristic];
-                if link.cccd == 0 || c.properties & 0x30 == 0 {
-                    return Err(Error::UnsupportedHid);
-                }
-                self.host
-                    .subscribe(token, request, c.value, link.cccd, c.properties & 0x10 == 0)
-            }
-        };
-        if submitted.is_err() && step == Step::Subscribe {
-            return Err(Error::ConnectionFailed);
-        }
-        if submitted.is_err() && matches!(link.stage, Stage::Ready) {
-            link.pending = None;
-            self.abandon(link);
-            return Ok(());
-        }
-        submitted
-    }
-    fn discover_event(
-        &mut self,
-        link: &mut Link,
-        step: Step,
-        event: NativeEvent,
-    ) -> Result<(), Error> {
-        match event {
-            NativeEvent::Service { start, end, .. } => {
-                if step != Step::Services
-                    || start == 0
-                    || end < start
-                    || link
-                        .services
-                        .iter()
-                        .any(|s| start <= s.end && end >= s.start)
-                {
-                    return Err(Error::UnsupportedHid);
-                }
-                push(&mut link.services, Service { start, end }, SERVICES)?;
-            }
-            NativeEvent::Characteristic {
-                declaration,
-                value,
-                properties,
-                uuid,
-                ..
-            } => {
-                if step != Step::Characteristics {
-                    return Err(Error::UnsupportedHid);
-                }
-                let service = link.services[link.service];
-                if declaration < service.start
-                    || declaration >= value
-                    || value > service.end
-                    || link
-                        .characteristics
-                        .last()
-                        .is_some_and(|c| c.value >= declaration)
-                {
-                    return Err(Error::UnsupportedHid);
-                }
-                if let Some(last) = link.characteristics.last_mut() {
-                    last.end = declaration - 1;
-                }
-                push(
-                    &mut link.characteristics,
-                    Characteristic {
-                        value,
-                        end: service.end,
-                        properties,
-                        uuid: uuid.as_u16().unwrap_or_default(),
-                    },
-                    CHARACTERISTICS,
-                )?;
-            }
-            NativeEvent::Descriptor { handle, uuid, .. } => {
-                if step != Step::Descriptors {
-                    return Err(Error::UnsupportedHid);
-                }
-                let c = link.characteristics[link.characteristic];
-                if handle <= c.value || handle > c.end {
-                    return Err(Error::UnsupportedHid);
-                }
-                match uuid.as_u16() {
-                    Some(0x2908) if link.reference == 0 => link.reference = handle,
-                    Some(0x2902) if link.cccd == 0 => link.cccd = handle,
-                    Some(0x2908 | 0x2902) => return Err(Error::UnsupportedHid),
-                    _ => {}
-                }
-            }
-            NativeEvent::Data { offset, data, .. } => {
-                let pending = link.pending.as_mut().unwrap();
-                let bytes = data.bytes();
-                let limit = if step == Step::Map {
-                    hid::DESCRIPTOR_BYTES
-                } else {
-                    hid::REPORT_BYTES
-                };
-                if usize::from(offset) != pending.data.len()
-                    || pending.data.len() + bytes.len() > limit
-                {
-                    return Err(Error::InputOverflow);
-                }
-                pending
-                    .data
-                    .try_reserve(bytes.len())
-                    .map_err(|_| Error::Capacity)?;
-                pending.data.extend_from_slice(bytes);
-            }
-            NativeEvent::Complete { result, .. } => {
-                let pending = link.pending.take().unwrap();
-                let result = if step == Step::Hash {
-                    // The host reports an ATT error response as UnsupportedHid:
-                    // the device offers no readable hash, as it does when its
-                    // value is not 16 bytes. Any other failure reveals nothing.
-                    match result {
-                        Ok(()) => {
-                            link.hash = <[u8; 16]>::try_from(pending.data.as_slice())
-                                .ok()
-                                .map(DatabaseHash);
-                            Ok(())
-                        }
-                        Err(Error::UnsupportedHid) => Ok(()),
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    result
-                };
-                // Without a CCCD on a discovered handle the report's input would
-                // never arrive; the device reconnects instead.
-                if step == Step::Subscribe && result.is_err() {
-                    return Err(Error::ConnectionFailed);
-                }
-                if let Err(error) = result {
-                    // A failed procedure says nothing about the device's layout.
-                    if matches!(link.stage, Stage::Ready) {
-                        self.abandon(link);
-                        return Ok(());
-                    }
-                    return Err(error);
-                }
-                self.setup_complete(link, step, pending.data)?;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-    /// Before admission, a supplied layout is used only when the device's
-    /// hash matches its saved one. Otherwise the device is discovered.
-    fn hashed(&mut self, link: &mut Link) -> Result<(), Error> {
-        if !matches!(link.stage, Stage::Ready)
-            && let Some(saved) = &link.saved
-        {
-            if saved.hash.is_some() && saved.hash == link.hash && self.admit(link) {
-                return Ok(());
-            }
-            link.saved = None;
-            link.reports = Vec::new();
-        }
-        self.advance(link, Step::Services)
-    }
-    fn setup_complete(&mut self, link: &mut Link, step: Step, data: Vec<u8>) -> Result<(), Error> {
-        match step {
-            Step::Hash => self.hashed(link),
-            Step::Services => {
-                if link.services.is_empty() {
-                    return Err(Error::UnsupportedHid);
-                }
-                self.advance(link, Step::Characteristics)
-            }
-            Step::Characteristics => self.advance(link, Step::Map),
-            Step::Map => {
-                if data.is_empty() {
-                    return Err(Error::UnsupportedHid);
-                }
-                let mut data = data;
-                data.shrink_to_fit();
-                // Verification compiles maps only when the layout changed.
-                if !matches!(link.stage, Stage::Ready) {
-                    push(
-                        &mut link.descriptors,
-                        Descriptor::from_slice(ServiceId(link.service as u16), &data)?,
-                        SERVICES,
-                    )?;
-                }
-                push(&mut link.maps, ReportMap(data), SERVICES)?;
-                if link.characteristics.iter().any(|c| c.uuid == 0x2a4e) {
-                    self.advance(link, Step::Protocol)
-                } else {
-                    self.next_report(link, 0)
-                }
-            }
-            Step::Protocol => self.next_report(link, 0),
-            Step::Descriptors => self.advance(link, Step::Reference),
-            Step::Reference => {
-                if data.len() != 2 {
-                    return Err(Error::UnsupportedHid);
-                }
-                let kind = match data[1] {
-                    1 => ReportType::Input,
-                    2 => ReportType::Output,
-                    3 => ReportType::Feature,
-                    _ => return Err(Error::UnsupportedHid),
-                };
-                let service = ServiceId(link.service as u16);
-                if link
-                    .found
-                    .iter()
-                    .any(|r| r.service == service && r.kind == kind && r.id == data[0])
-                {
-                    return Err(Error::UnsupportedHid);
-                }
-                let c = link.characteristics[link.characteristic];
-                push(
-                    &mut link.found,
-                    Report {
-                        service,
-                        value: c.value,
-                        properties: c.properties,
-                        id: data[0],
-                        kind,
-                        cccd: link.cccd,
-                    },
-                    CHARACTERISTICS,
-                )?;
-                if Report::notifying(kind, c.properties) {
-                    self.advance(link, Step::Subscribe)
-                } else {
-                    self.next_report(link, link.characteristic + 1)
-                }
-            }
-            Step::Subscribe => self.next_report(link, link.characteristic + 1),
-        }
-    }
-    fn next_report(&mut self, link: &mut Link, start: usize) -> Result<(), Error> {
-        if let Some(index) =
-            (start..link.characteristics.len()).find(|&i| link.characteristics[i].uuid == 0x2a4d)
-        {
-            link.characteristic = index;
-            return self.advance(link, Step::Descriptors);
-        }
-        link.service += 1;
-        if link.service < link.services.len() {
-            return self.advance(link, Step::Characteristics);
-        }
-        if !link.found.iter().any(|r| r.kind == ReportType::Input) {
-            return Err(Error::UnsupportedHid);
-        }
-        self.discovered(link)
-    }
-    /// Admits a newly discovered layout, or finishes verification of a
-    /// supplied one by switching to the discovered layout when it differs.
-    fn discovered(&mut self, link: &mut Link) -> Result<(), Error> {
-        link.characteristics = Vec::new();
-        link.services = Vec::new();
-        let maps = core::mem::take(&mut link.maps);
-        let found = core::mem::take(&mut link.found);
-        let verifying = matches!(link.stage, Stage::Ready);
-        // Verification has written every CCCD of the device's layout.
-        link.cccd_failed = false;
-        let hash = link.hash.take();
-        if verifying
-            && link
-                .saved
-                .take()
-                .is_some_and(|s| s.maps == maps && s.hash == hash)
-            && found == link.reports
-        {
-            return Ok(());
-        }
-        let mut reports = Vec::new();
-        reports
-            .try_reserve_exact(found.len())
-            .map_err(|_| Error::Capacity)?;
-        reports.extend(found.iter().map(Report::layout));
-        if verifying {
-            let descriptors = compile(&maps)?;
-            // Notifications routed before this point precede the event in the
-            // queue; every later one is routed by the new table.
-            link.reports = found;
-            self.events.push_back(Event::Layout {
-                link: link.id,
-                descriptors,
-                layout: Layout {
-                    maps,
-                    reports,
-                    hash,
-                },
-            });
-        } else {
-            link.stage = Stage::Ready;
-            link.existing_bonds = Vec::new();
-            link.reports = found;
-            self.events.push_back(Event::Connected {
-                link: link.id,
-                descriptors: core::mem::take(&mut link.descriptors),
-                max_output: link.max_output,
-                layout: Some(Layout {
-                    maps,
-                    reports,
-                    hash,
-                }),
-            });
         }
         Ok(())
     }
@@ -1222,7 +613,7 @@ impl<H: Host> Backend<H> {
         service: ServiceId,
         kind: ReportType,
         report_id: Option<u8>,
-    ) -> Result<(usize, Report), Error> {
+    ) -> Result<(usize, LayoutReport), Error> {
         let slot = self.slot(id.link)?;
         let link = self.links[slot].as_ref().unwrap();
         if link.closing || !matches!(link.stage, Stage::Ready) {
@@ -1234,7 +625,7 @@ impl<H: Host> Backend<H> {
         let report = *link
             .reports
             .iter()
-            .find(|r| r.service == service && r.kind == kind && r.id == report_id.unwrap_or(0))
+            .find(|r| r.service == service.0 && r.kind == kind && r.id == report_id.unwrap_or(0))
             .ok_or(Error::UnsupportedHid)?;
         Ok((slot, report))
     }
@@ -1247,9 +638,10 @@ impl<H: Host> Bluetooth for Backend<H> {
         Ok(())
     }
     fn info_busy(&self, id: LinkId) -> bool {
-        self.slot(id)
-            .ok()
-            .is_some_and(|s| self.links[s].as_ref().unwrap().info.busy())
+        self.slot(id).ok().is_some_and(|s| {
+            let link = self.links[s].as_ref().unwrap();
+            matches!(link.stage, Stage::Ready) && link.info.busy()
+        })
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1348,7 +740,7 @@ impl<H: Host> Bluetooth for Backend<H> {
                 self.links[slot] = Some(link);
                 return Err(error);
             }
-            self.setup(&mut link, Step::Hash).map(|()| {
+            self.begin_setup(&mut link).map(|()| {
                 link.adopted = true;
             })
         };

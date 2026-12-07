@@ -1,11 +1,11 @@
 //! BTstack callbacks own their bytes before returning to the vendor stack.
 use crate::{ffi, storage::Storage, transport::Io};
-use alloc::{boxed::Box, collections::VecDeque, format, vec::Vec};
+use alloc::{collections::VecDeque, format, vec::Vec};
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
     bluetooth::{
-        Bluetooth, Capabilities, ConnectionPeer, ConnectionSecurity, DatabaseHash, Descriptor,
-        Event, InputReport, LAYOUT_SERVICES, Layout, LayoutReport, ReportMap, ReportType,
+        Bluetooth, Capabilities, ConnectionPeer, ConnectionSecurity, Descriptor, Event,
+        InputReport, LAYOUT_SERVICES, Layout, ReportMap, ReportType,
     },
     devices::{Peer, display_name},
     hid,
@@ -33,76 +33,27 @@ struct Pending {
     layouts: [Option<Layout>; cordial_core::devices::ACTIVE_CONNECTIONS],
     generations: [u64; cordial_core::devices::ACTIVE_CONNECTIONS],
 }
-/// A saved layout lent to C for one call.
-struct Native {
-    _reports: Vec<ffi::LayoutReport>,
-    // A heap copy: the supplied layout moves into its slot before the call.
-    _hash: Option<Box<[u8; 16]>>,
-    raw: ffi::Layout,
-}
-impl Native {
-    fn new(layout: &Layout) -> Self {
-        let reports: Vec<_> = layout
-            .reports
-            .iter()
-            .map(|r| ffi::LayoutReport {
-                value: r.value,
-                cccd: r.cccd,
-                properties: r.properties,
-                service: r.service as u8,
-                id: r.id,
-                kind: raw_type(r.kind),
-            })
-            .collect();
-        let hash = layout.hash.map(|h| Box::new(h.0));
-        let map = if reports.is_empty() {
-            layout.maps.first().map_or(&[][..], |m| &m.0)
-        } else {
-            &[]
-        };
-        let raw = ffi::Layout {
-            reports: if reports.is_empty() {
-                core::ptr::null()
-            } else {
-                reports.as_ptr()
-            },
-            descriptor: if map.is_empty() {
-                core::ptr::null()
-            } else {
-                map.as_ptr()
-            },
-            hash: hash.as_ref().map_or(core::ptr::null(), |h| h.as_ptr()),
-            count: reports.len() as u16,
-            length: map.len() as u16,
-        };
-        Self {
-            _reports: reports,
-            _hash: hash,
-            raw,
-        }
+/// A Classic layout lent to C for one call. Moving the layout keeps the map's buffer in place.
+fn native_layout(layout: &Layout) -> ffi::Layout {
+    let map = &layout.maps[0].0;
+    ffi::Layout {
+        reports: core::ptr::null(),
+        descriptor: map.as_ptr(),
+        hash: core::ptr::null(),
+        count: 0,
+        length: map.len() as u16,
     }
 }
-/// A saved layout is used when it is valid for the link and its maps compile.
+
 fn cached(layout: Option<&Layout>, transport: Option<Transport>) -> Option<Cached> {
     let layout = layout?;
-    let valid = match transport {
-        Some(transport) => layout.valid(transport),
-        None => layout.valid(Transport::Ble) || layout.valid(Transport::Classic),
-    };
-    if !valid {
+    if transport == Some(Transport::Ble) || !layout.valid(Transport::Classic) {
         return None;
     }
+    let descriptor = Descriptor::from_slice(ServiceId(0), &layout.maps[0].0).ok()?;
     let mut descriptors = heapless::Vec::new();
-    for (service, map) in layout.maps.iter().enumerate() {
-        let descriptor = Descriptor::from_slice(ServiceId(service as u16), &map.0).ok()?;
-        descriptors.push(descriptor).ok()?;
-    }
+    descriptors.push(descriptor).ok()?;
     Some((layout.clone(), descriptors))
-}
-/// The Database Hash C reports with a layout.
-fn hash(raw: &ffi::Event) -> Option<DatabaseHash> {
-    // SAFETY: C passes either null or 16 readable bytes that outlive the callback.
-    unsafe { raw.hash.cast::<[u8; 16]>().as_ref() }.map(|h| DatabaseHash(*h))
 }
 fn compile(maps: &[ReportMap]) -> Result<Vec<Descriptor>, Error> {
     let mut descriptors = Vec::new();
@@ -113,31 +64,6 @@ fn compile(maps: &[ReportMap]) -> Result<Vec<Descriptor>, Error> {
         descriptors.push(Descriptor::from_slice(ServiceId(service as u16), &map.0)?);
     }
     Ok(descriptors)
-}
-/// Decodes C's packed report table.
-fn layout_reports(bytes: &[u8]) -> Option<Vec<LayoutReport>> {
-    let (reports, rest) = bytes.as_chunks::<8>();
-    if !rest.is_empty() {
-        return None;
-    }
-    let mut decoded = Vec::new();
-    decoded.try_reserve_exact(reports.len()).ok()?;
-    for r in reports {
-        decoded.push(LayoutReport {
-            value: u16::from_ne_bytes([r[0], r[1]]),
-            cccd: u16::from_ne_bytes([r[2], r[3]]),
-            properties: r[4],
-            service: r[5].into(),
-            id: r[6],
-            kind: match r[7] {
-                1 => ReportType::Input,
-                2 => ReportType::Output,
-                3 => ReportType::Feature,
-                _ => return None,
-            },
-        });
-    }
-    Some(decoded)
 }
 /// Moves the first `count` maps out of a slot.
 fn take_maps(maps: &mut Maps, count: usize) -> Option<Vec<ReportMap>> {
@@ -289,14 +215,16 @@ impl<S: RecordStore + 'static> State<S> {
             {
                 return 0;
             }
-            let mut map = Vec::new();
-            if map.try_reserve_exact(bytes.len()).is_err() {
-                return -2;
+            if raw.peer.transport == 0 {
+                let mut map = Vec::new();
+                if map.try_reserve_exact(bytes.len()).is_err() {
+                    return -2;
+                }
+                map.extend_from_slice(bytes);
+                pending.maps[slot][service] = Some(map);
             }
-            map.extend_from_slice(bytes);
             if raw.code != 0 {
                 // Verification compares raw maps; only a changed layout compiles.
-                pending.maps[slot][service] = Some(map);
                 return 1;
             }
             // Discovery means C could not use a supplied layout.
@@ -317,7 +245,6 @@ impl<S: RecordStore + 'static> State<S> {
             if descriptors.push(descriptor).is_err() {
                 return -2;
             }
-            pending.maps[slot][service] = Some(map);
             return 1;
         }
         if raw.kind == 16 && raw.code != 0 {
@@ -416,23 +343,19 @@ impl<S: RecordStore + 'static> State<S> {
                 {
                     return -2;
                 }
-                // C reports whether the supplied layout is in use or delivers
-                // the discovered report table for the maps it reported.
-                let layout = if raw.code != 0 {
-                    None
-                } else {
-                    let count = pending.descriptors[slot].len();
-                    let (Some(maps), Some(reports)) = (
-                        take_maps(&mut pending.maps[slot], count),
-                        layout_reports(bytes),
-                    ) else {
+                let layout = if raw.code == 0 && raw.peer.transport == 0 {
+                    if pending.descriptors[slot].len() != 1 {
+                        return -5;
+                    }
+                    let Some(maps) = take_maps(&mut pending.maps[slot], 1) else {
                         return -5;
                     };
                     Some(Layout {
                         maps,
-                        reports,
-                        hash: hash(raw),
+                        ..Layout::default()
                     })
+                } else {
+                    None
                 };
                 descriptors.extend(core::mem::take(&mut pending.descriptors[slot]));
                 Event::Connected {
@@ -451,13 +374,12 @@ impl<S: RecordStore + 'static> State<S> {
                 };
                 let maps = take_maps(&mut pending.maps[slot], raw.service.into());
                 pending.maps[slot] = Default::default();
-                let (Some(maps), Some(reports)) = (maps, layout_reports(bytes)) else {
+                let Some(maps) = maps else {
                     return -5;
                 };
                 let layout = Layout {
                     maps,
-                    reports,
-                    hash: hash(raw),
+                    ..Layout::default()
                 };
                 if layout == supplied {
                     return 1;
@@ -751,14 +673,16 @@ impl<S: RecordStore + 'static> Bluetooth for Backend<S> {
             self.state.pairing.set(Some(link));
         }
         let cached = cached(layout.filter(|_| !pairing), Some(peer.transport));
-        let native = cached.as_ref().map(|(layout, _)| Native::new(layout));
+        let native = cached.as_ref().map(|(layout, _)| native_layout(layout));
         let previous = self.state.activate(link, cached);
         let result = self.checked(|| unsafe {
             ffi::cordial_profiles_connect(
                 raw_link(link),
                 raw_peer(peer),
                 pairing,
-                native.as_ref().map_or(core::ptr::null(), |n| &n.raw),
+                native
+                    .as_ref()
+                    .map_or(core::ptr::null(), core::ptr::from_ref),
             )
         });
         if result.is_err() {
@@ -783,13 +707,15 @@ impl<S: RecordStore + 'static> Bluetooth for Backend<S> {
         // supplied layout must already be owned. C picks the layout matching
         // the attempt's transport.
         let cached = accept.and_then(|_| cached(layout, None));
-        let native = cached.as_ref().map(|(layout, _)| Native::new(layout));
+        let native = cached.as_ref().map(|(layout, _)| native_layout(layout));
         let previous = accept.map(|link| self.state.activate(link, cached));
         let result = self.checked(|| unsafe {
             ffi::cordial_profiles_incoming(
                 attempt,
                 id.as_ref().map_or(core::ptr::null(), core::ptr::from_ref),
-                native.as_ref().map_or(core::ptr::null(), |n| &n.raw),
+                native
+                    .as_ref()
+                    .map_or(core::ptr::null(), core::ptr::from_ref),
             )
         });
         if result.is_err()
@@ -993,26 +919,6 @@ mod tests {
             ..raw(7, generation)
         }
     }
-    fn table(reports: &[ffi::LayoutReport]) -> Vec<u8> {
-        reports
-            .iter()
-            .flat_map(|r| {
-                let mut bytes = [0; 8];
-                bytes[..2].copy_from_slice(&r.value.to_ne_bytes());
-                bytes[2..4].copy_from_slice(&r.cccd.to_ne_bytes());
-                bytes[4..].copy_from_slice(&[r.properties, r.service, r.id, r.kind]);
-                bytes
-            })
-            .collect()
-    }
-    const INPUT: ffi::LayoutReport = ffi::LayoutReport {
-        value: 5,
-        cccd: 7,
-        properties: 0x12,
-        service: 0,
-        id: 1,
-        kind: 1,
-    };
     fn state() -> State<support::Store> {
         let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
         let io = Box::leak(Box::new(Io::new()));
@@ -1050,7 +956,7 @@ mod tests {
     fn saved(maps: &[&[u8]]) -> Layout {
         Layout {
             maps: maps.iter().map(|m| ReportMap(m.to_vec())).collect(),
-            reports: layout_reports(&table(&[INPUT])).unwrap(),
+            table: None,
             hash: None,
         }
     }
@@ -1085,176 +991,101 @@ mod tests {
         );
     }
     #[test]
-    fn discovered_links_report_their_layout() {
+    fn only_classic_discovery_reports_a_layout() {
         let state = state();
+        let peer = raw_peer(Peer {
+            transport: Transport::Ble,
+            ..peer(ffi::Peer::default())
+        });
         state.activate(LINK, None);
-        assert_eq!(state.copy_event(&map_event(1, 0, 0), &KEYBOARD), 1);
-        assert_eq!(state.copy_event(&map_event(1, 1, 0), &MOUSE), 1);
-        let output = ffi::LayoutReport {
-            value: 9,
-            cccd: 0,
-            properties: 0x08,
-            service: 1,
-            id: 2,
-            kind: 2,
-        };
-        let digest = [9; 16];
+        for (index, bytes) in [KEYBOARD, MOUSE].iter().enumerate() {
+            let event = ffi::Event {
+                peer,
+                ..map_event(1, index as u16, 0)
+            };
+            assert_eq!(state.copy_event(&event, bytes), 1);
+        }
         let connected = ffi::Event {
+            peer,
             number: 512,
-            hash: digest.as_ptr(),
             ..raw(8, 1)
         };
-        assert_eq!(state.copy_event(&connected, &table(&[INPUT, output])), 1);
-        let Some(Event::Connected {
-            descriptors,
-            layout: Some(layout),
-            ..
-        }) = pop(&state)
-        else {
-            panic!("missing discovered layout");
-        };
-        assert_eq!(descriptors.len(), 2);
-        assert_eq!(
-            layout.maps,
-            [ReportMap(KEYBOARD.to_vec()), ReportMap(MOUSE.to_vec())]
-        );
-        assert_eq!(
-            layout.reports,
-            [
-                LayoutReport {
-                    service: 0,
-                    kind: ReportType::Input,
-                    id: 1,
-                    value: 5,
-                    properties: 0x12,
-                    cccd: 7,
-                },
-                LayoutReport {
-                    service: 1,
-                    kind: ReportType::Output,
-                    id: 2,
-                    value: 9,
-                    properties: 0x08,
-                    cccd: 0,
-                },
-            ]
-        );
-        assert!(layout.valid(Transport::Ble));
-        assert_eq!(
-            layout.hash,
-            Some(cordial_core::bluetooth::DatabaseHash(digest))
-        );
-        // A Classic link's layout is its one report map.
+        assert_eq!(state.copy_event(&connected, &[1; 8]), 1);
+        assert!(matches!(
+            pop(&state),
+            Some(Event::Connected { descriptors, layout: None, .. }) if descriptors.len() == 2
+        ));
+        assert!(state.pending.borrow().maps[0].iter().all(Option::is_none));
         state.activate(LINK, None);
         assert_eq!(state.copy_event(&map_event(1, 0, 0), &KEYBOARD), 1);
         assert_eq!(state.copy_event(&raw(8, 1), &[]), 1);
-        let Some(Event::Connected {
-            layout: Some(layout),
-            ..
-        }) = pop(&state)
-        else {
-            panic!("missing Classic layout");
-        };
-        assert!(layout.valid(Transport::Classic));
-        // A table that does not match the reported maps is refused.
+        assert!(matches!(
+            pop(&state),
+            Some(Event::Connected { layout: Some(layout), .. }) if layout == saved(&[&KEYBOARD])
+        ));
         state.activate(LINK, None);
         assert_eq!(state.copy_event(&map_event(1, 1, 0), &KEYBOARD), 1);
         assert_eq!(state.copy_event(&raw(8, 1), &[]), -5);
-        state.activate(LINK, None);
-        assert_eq!(state.copy_event(&map_event(1, 0, 0), &KEYBOARD), 1);
-        assert_eq!(state.copy_event(&raw(8, 1), &[0; 7]), -5);
     }
+
     #[test]
-    fn saved_layouts_connect_at_once_and_report_verified_changes() {
+    fn only_classic_saved_layouts_are_admitted_and_verified() {
         let state = state();
         let supplied = saved(&[&KEYBOARD]);
-        // Unusable layouts leave discovery on.
-        assert!(cached(Some(&supplied), Some(Transport::Classic)).is_none());
-        assert!(cached(Some(&saved(&[&[0xc0]])), Some(Transport::Ble)).is_none());
-        assert!(cached(Some(&Layout::default()), None).is_none());
-        let classic = Layout {
-            maps: supplied.maps.clone(),
-            reports: Vec::new(),
-            hash: None,
+        use cordial_core::gatt::{Attribute, Table};
+        let ble = Layout {
+            table: Some(
+                Table::new(alloc::vec![
+                    Attribute::primary_service(1, 7, 0x1812u16.into()).unwrap(),
+                    Attribute::characteristic(2, 2, 3, 0x2a4bu16.into()).unwrap(),
+                    Attribute::characteristic(4, 0x12, 5, 0x2a4du16.into()).unwrap(),
+                    Attribute::descriptor(6, 0x2902u16.into(), &[]).unwrap(),
+                    Attribute::descriptor(7, 0x2908u16.into(), &[0, 1]).unwrap(),
+                ])
+                .unwrap(),
+            ),
+            ..supplied.clone()
         };
-        assert!(cached(Some(&classic), None).is_some());
-        let native = Native::new(&classic);
-        assert!(native.raw.reports.is_null() && native.raw.length == KEYBOARD.len() as u16);
-        let native = Native::new(&supplied);
-        assert!(native.raw.descriptor.is_null() && native.raw.count == 1);
-        assert_eq!(unsafe { *native.raw.reports }, INPUT);
+        assert!(ble.valid(Transport::Ble));
+        assert!(cached(Some(&ble), None).is_none());
+        assert!(cached(Some(&ble), Some(Transport::Ble)).is_none());
+        assert!(cached(Some(&supplied), Some(Transport::Ble)).is_none());
+        assert!(cached(Some(&saved(&[&[0xc0]])), Some(Transport::Classic)).is_none());
+        assert!(cached(Some(&Layout::default()), None).is_none());
+        assert!(cached(Some(&supplied), None).is_some());
+        let native = native_layout(&supplied);
+        assert!(native.reports.is_null() && native.length == KEYBOARD.len() as u16);
 
-        state.activate(LINK, cached(Some(&supplied), Some(Transport::Ble)));
+        state.activate(LINK, cached(Some(&supplied), Some(Transport::Classic)));
         let connected = ffi::Event {
             code: 1,
             ..raw(8, 1)
         };
         assert_eq!(state.copy_event(&connected, &[]), 1);
-        let Some(Event::Connected {
-            descriptors,
-            layout: None,
-            ..
-        }) = pop(&state)
-        else {
-            panic!("missing Connected");
-        };
-        assert_eq!(descriptors[0].map.roles, hid::KEYBOARD);
-        // An equal verification result needs no event.
+        assert!(matches!(
+            pop(&state),
+            Some(Event::Connected { descriptors, layout: None, .. })
+                if descriptors[0].map.roles == hid::KEYBOARD
+        ));
         assert_eq!(state.copy_event(&map_event(1, 0, 1), &KEYBOARD), 1);
         let verified = ffi::Event {
             service: 1,
             ..raw(16, 1)
         };
-        assert_eq!(state.copy_event(&verified, &table(&[INPUT])), 1);
+        assert_eq!(state.copy_event(&verified, &[]), 1);
         assert!(pop(&state).is_none());
         assert!(state.pending.borrow().layouts[0].is_none());
 
-        // The Database Hash is part of the layout: the same hash needs no
-        // event, and a hash-only change is reported.
-        let digest = [7; 16];
-        let hashed = Layout {
-            hash: Some(cordial_core::bluetooth::DatabaseHash(digest)),
-            ..supplied.clone()
-        };
-        let with_hash = ffi::Event {
-            hash: digest.as_ptr(),
-            ..verified
-        };
-        state.activate(LINK, cached(Some(&hashed), Some(Transport::Ble)));
-        assert_eq!(state.copy_event(&connected, &[]), 1);
-        pop(&state);
-        assert_eq!(state.copy_event(&map_event(1, 0, 1), &KEYBOARD), 1);
-        assert_eq!(state.copy_event(&with_hash, &table(&[INPUT])), 1);
-        assert!(pop(&state).is_none());
-        state.activate(LINK, cached(Some(&hashed), Some(Transport::Ble)));
-        assert_eq!(state.copy_event(&connected, &[]), 1);
-        pop(&state);
-        assert_eq!(state.copy_event(&map_event(1, 0, 1), &KEYBOARD), 1);
-        assert_eq!(state.copy_event(&verified, &table(&[INPUT])), 1);
-        assert!(matches!(
-            pop(&state),
-            Some(Event::Layout { layout, .. }) if layout == supplied
-        ));
-        let native = {
-            let moved = hashed.clone();
-            Native::new(&moved)
-        };
-        assert_eq!(
-            unsafe { *native.raw.hash.cast::<[u8; 16]>() },
-            digest,
-            "C receives the saved hash"
-        );
-
         // A changed layout waits for queue room, then precedes later input.
-        state.activate(LINK, cached(Some(&supplied), Some(Transport::Ble)));
+        state.activate(LINK, cached(Some(&supplied), Some(Transport::Classic)));
         assert_eq!(state.copy_event(&connected, &[]), 1);
         assert_eq!(state.copy_event(&map_event(1, 0, 1), &MOUSE), 1);
         for _ in 0..EVENTS - 1 {
             assert_eq!(state.copy_event(&raw(10, 1), &[1]), 1);
         }
-        assert_eq!(state.copy_event(&verified, &table(&[INPUT])), 0);
+        assert_eq!(state.copy_event(&verified, &[]), 0);
         state.pending.borrow_mut().events.clear();
-        assert_eq!(state.copy_event(&verified, &table(&[INPUT])), 1);
+        assert_eq!(state.copy_event(&verified, &[]), 1);
         assert_eq!(state.copy_event(&raw(10, 1), &[2]), 1);
         let Some(Event::Layout {
             descriptors,
@@ -1269,16 +1100,16 @@ mod tests {
         assert!(matches!(pop(&state), Some(Event::Input(report)) if report.payload() == [2]));
 
         // A changed layout Cordial cannot use is refused with its error.
-        state.activate(LINK, cached(Some(&supplied), Some(Transport::Ble)));
+        state.activate(LINK, cached(Some(&supplied), Some(Transport::Classic)));
         assert_eq!(state.copy_event(&connected, &[]), 1);
         pop(&state);
         assert_eq!(state.copy_event(&map_event(1, 0, 1), &[0xc0]), 1);
-        assert_eq!(state.copy_event(&verified, &table(&[INPUT])), -5);
+        assert_eq!(state.copy_event(&verified, &[]), -5);
         assert!(pop(&state).is_none());
 
         // Abandoned verification releases the supplied layout, even under
         // queue pressure.
-        state.activate(LINK, cached(Some(&supplied), Some(Transport::Ble)));
+        state.activate(LINK, cached(Some(&supplied), Some(Transport::Classic)));
         assert_eq!(state.copy_event(&connected, &[]), 1);
         assert_eq!(state.copy_event(&map_event(1, 0, 1), &KEYBOARD), 1);
         for _ in 0..EVENTS - 1 {
@@ -1297,7 +1128,7 @@ mod tests {
         // Discovery replaces a supplied layout C did not use.
         state.activate(LINK, cached(Some(&supplied), None));
         assert_eq!(state.copy_event(&map_event(1, 0, 0), &MOUSE), 1);
-        assert_eq!(state.copy_event(&raw(8, 1), &table(&[INPUT])), 1);
+        assert_eq!(state.copy_event(&raw(8, 1), &[]), 1);
         assert!(matches!(
             pop(&state),
             Some(Event::Connected { layout: Some(layout), .. }) if layout == saved(&[&MOUSE])

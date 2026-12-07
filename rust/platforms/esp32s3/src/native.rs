@@ -10,7 +10,7 @@ use embassy_sync::{
     channel::Channel,
     signal::Signal,
 };
-use esp_idf_sys::platform as ffi;
+use esp_idf_sys::{self as sys, platform as ffi};
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicBool, Ordering},
@@ -18,6 +18,8 @@ use std::{
 
 static EVENTS: Channel<Raw, Event, 40> = Channel::new();
 static FAULT: AtomicBool = AtomicBool::new(false);
+/// The host has failed and its events are no longer read.
+static FAILED: AtomicBool = AtomicBool::new(false);
 static TAKEN: AtomicBool = AtomicBool::new(false);
 static BOND_RESULT: Signal<Raw, (u32, Result<Vec<u8>, Error>)> = Signal::new();
 static FORGOTTEN: Signal<Raw, (u32, Result<(), Error>)> = Signal::new();
@@ -175,6 +177,7 @@ fn copy_event(e: &ffi::cordial_ble_event) -> Result<(), Error> {
         ffi::cordial_ble_kind_CORDIAL_BLE_COMPLETE => Event::Complete {
             request,
             result: result(i32::from(e.code)),
+            att_error: e.att_error != 0,
         },
         ffi::cordial_ble_kind_CORDIAL_BLE_NOTIFICATION => Event::Notification {
             token,
@@ -208,11 +211,31 @@ fn copy_event(e: &ffi::cordial_ble_event) -> Result<(), Error> {
         }
         _ => return Err(Error::RadioUnavailable),
     };
+    wait_for_room();
     EVENTS.try_send(event).map_err(|_| Error::Capacity)
+}
+/// Gives the application up to 100 ms to make room in a full event channel. One ATT response can
+/// carry more rows than the channel holds, and the host task delivers them without yielding.
+/// The wait happens before the event is queued so the host task's stack holds one copy of it.
+#[inline(never)]
+fn wait_for_room() {
+    if !EVENTS.is_full() {
+        return;
+    }
+    CHANGED.signal(());
+    let deadline = unsafe { sys::esp_timer_get_time() } + 100_000;
+    // A host that has already failed is never drained again, and after an overflow the
+    // application may be waiting for a host command slot. Neither case can make room.
+    while EVENTS.is_full()
+        && !FAULT.load(Ordering::Acquire)
+        && !FAILED.load(Ordering::Acquire)
+        && unsafe { sys::esp_timer_get_time() } < deadline
+    {
+        unsafe { sys::vTaskDelay(1) };
+    }
 }
 
 pub struct Native {
-    failed: bool,
     sequence: u32,
 }
 impl Native {
@@ -235,10 +258,7 @@ impl Native {
         if TAKEN.swap(true, Ordering::AcqRel) {
             return Err(Error::Busy);
         }
-        Ok(Self {
-            failed: false,
-            sequence: 0,
-        })
+        Ok(Self { sequence: 0 })
     }
     fn command(kind: u32, token: u32, request: u32) -> ffi::cordial_ble_command {
         // A C command consists entirely of integers and an inline byte array.
@@ -276,17 +296,16 @@ impl Host for Native {
         result(unsafe { ffi::cordial_ble_start(Some(receive)) })
     }
     fn next_event(&mut self) -> Option<Event> {
-        if FAULT.swap(false, Ordering::AcqRel) && !self.failed {
-            self.failed = true;
+        if FAULT.swap(false, Ordering::AcqRel) && !FAILED.swap(true, Ordering::AcqRel) {
             while EVENTS.try_receive().is_ok() {}
             return Some(Event::Failed(Error::Capacity));
         }
-        if self.failed {
+        if FAILED.load(Ordering::Acquire) {
             return None;
         }
         let event = EVENTS.try_receive().ok();
         if matches!(event, Some(Event::Failed(_))) {
-            self.failed = true;
+            FAILED.store(true, Ordering::Release);
         }
         event
     }
@@ -360,17 +379,12 @@ impl Host for Native {
         }
         Self::submit(&c)
     }
-    fn services(&mut self, token: u32, request: u32, uuid: Option<u16>) -> Result<(), Error> {
-        let mut c = Self::command(
+    fn services(&mut self, token: u32, request: u32) -> Result<(), Error> {
+        Self::submit(&Self::command(
             ffi::cordial_ble_command_kind_CORDIAL_BLE_SERVICES,
             token,
             request,
-        );
-        if let Some(uuid) = uuid {
-            c.enabled = 1;
-            c.number = uuid.into();
-        }
-        Self::submit(&c)
+        ))
     }
     fn includes(&mut self, token: u32, request: u32, start: u16, end: u16) -> Result<(), Error> {
         let mut c = Self::command(

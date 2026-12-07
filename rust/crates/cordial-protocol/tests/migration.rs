@@ -238,25 +238,15 @@ fn v1_payloads_shift_only_outer_tags_and_keep_nested_bytes() {
             preferences: vec![nested(preference)]
         }
     );
-    let report = v1::Report {
-        service: 1,
-        r#type: 1,
-        id: 2,
-        value_handle: 3,
-        properties: 4,
-        cccd_handle: 5,
-    };
     same!(
         v1::Layout {
             maps: vec![vec![1, 2, 3]],
-            reports: vec![report],
-            database_hash: vec![4; 16]
+            ..Default::default()
         },
         v2::Layout {
             format,
             maps: vec![vec![1, 2, 3]],
-            reports: vec![nested(report)],
-            database_hash: vec![4; 16]
+            ..Default::default()
         }
     );
     same!(

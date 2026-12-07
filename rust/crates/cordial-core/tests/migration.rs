@@ -842,6 +842,50 @@ fn ble_bonds_require_complete_security_matching_the_policy() {
             peer: Some(security),
         }));
     });
+    let path = "/devices/1/layout.pb";
+    let released = [8, 2, 18, 1, 1, 26, 8, 16, 1, 32, 5, 40, 18, 48, 6];
+    for root in [1, 2] {
+        let mut source = store.clone();
+        if root == 1 {
+            historical(&mut source);
+        }
+        for bytes in [legacy(&released), released.to_vec()] {
+            source.files.insert(path.into(), bytes);
+            assert_eq!(validate(&mut source).unwrap().obsolete_files, 1);
+            assert_eq!(
+                inspect(&mut source, root, path),
+                Disposition::Obsolete(Obsolete::LayoutCache)
+            );
+        }
+    }
+    use cordial_core::gatt::{Attribute, Table};
+    let layout = cordial_core::bluetooth::Layout {
+        maps: vec![cordial_core::bluetooth::ReportMap(vec![1])],
+        table: Some(
+            Table::new(vec![
+                Attribute::primary_service(1, 9, 0x1812u16.into()).unwrap(),
+                Attribute::characteristic(2, 2, 3, 0x2a4bu16.into()).unwrap(),
+                Attribute::characteristic(4, 0x12, 5, 0x2a4du16.into()).unwrap(),
+                Attribute::descriptor(6, 0x2902u16.into(), &[]).unwrap(),
+                Attribute::descriptor(7, 0x2908u16.into(), &[0, 1]).unwrap(),
+            ])
+            .unwrap(),
+        ),
+        hash: None,
+    };
+    let payload = cordial_core::layouts::encode(&layout).unwrap();
+    store.files.insert(path.into(), payload.clone());
+    for root in [1, 2] {
+        let mut source = store.clone();
+        if root == 1 {
+            historical(&mut source);
+            source.files.insert(path.into(), payload.clone());
+        }
+        assert_eq!(validate(&mut source).unwrap().obsolete_files, 0);
+        assert!(
+            matches!(inspect(&mut source, root, path), Disposition::Record(record) if record.bytes == payload)
+        );
+    }
     store.files.remove("/devices/1/layout.pb");
     assert!(validate(&mut store).is_ok());
     let base = store.clone();
@@ -1036,12 +1080,13 @@ fn interrupted_relationship_updates_preserve_committed_bytes_and_list_cache_clea
     for invalid in [
         vec![0xff],
         vec![8, 2],
+        vec![8, 2, 18, 1, 1, 26, 8, 16, 1, 32, 5, 40, 18, 48, 6],
         saved::Layout {
             format: 2,
             maps: vec![vec![1]],
-            reports: vec![saved::Report {
-                r#type: saved::ReportType::Input.into(),
-                value_handle: 1,
+            attributes: vec![saved::Attribute {
+                handle: 1,
+                r#type: vec![0x02, 0x29],
                 ..Default::default()
             }],
             ..Default::default()
