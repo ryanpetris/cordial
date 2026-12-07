@@ -27,6 +27,8 @@ pub struct Connection {
     pub peer: Peer,
     pub device: Option<usize>,
     pub runtime: Option<Box<Link>>,
+    /// The backend has completed setup and can admit another connection.
+    pub(crate) setup_complete: bool,
     /// The last operation on a link whose runtime is suspended for discovery.
     layout_sequence: Option<u32>,
     pub security: Option<ConnectionSecurity>,
@@ -183,7 +185,7 @@ impl Manager {
         let connected = |id| {
             self.find(id)
                 .and_then(|slot| self.devices[slot].as_ref())
-                .is_some_and(|d| d.state == State::Connected)
+                .is_some_and(|d| d.usb_active())
         };
         let mut demand = crate::usb::Demand::default();
         let mut counts = [0usize; 2];
@@ -202,9 +204,12 @@ impl Manager {
             active[mode] += usize::from(live);
         }
         // A newly admitted device can report its roles before its policy is hydrated.
-        if self.devices.iter().flatten().any(|d| {
-            d.state == State::Connected && d.live.as_ref().is_some_and(|l| l.roles & 31 != 0)
-        }) {
+        if self
+            .devices
+            .iter()
+            .flatten()
+            .any(|d| d.usb_active() && d.live.as_ref().is_some_and(|l| l.roles & 31 != 0))
+        {
             demand.desktop = 0x41;
         }
         for (mode, priorities) in [&mut demand.hid, &mut demand.xinput]
@@ -238,8 +243,7 @@ impl Manager {
                 }
                 demand.interfaces = editor.interface.bit();
                 demand.editor = if self.devices.iter().flatten().any(|d| {
-                    d.state == State::Connected
-                        && editor.profile.is_some_and(|id| d.layers.contains(&id))
+                    d.usb_active() && editor.profile.is_some_and(|id| d.layers.contains(&id))
                 }) {
                     0x44
                 } else {
@@ -329,7 +333,7 @@ impl Manager {
                     !d.retiring
                         && !d.deleting
                         && !d.paused
-                        && d.state == State::Connected
+                        && d.usb_active()
                         && self.supports(d.peer.transport)
                         && self.preference.transports.contains(d.peer.transport)
                 })
@@ -923,6 +927,7 @@ impl Manager {
             peer,
             device,
             runtime: None,
+            setup_complete: false,
             layout_sequence: None,
             security: None,
             closing: false,
@@ -1220,7 +1225,7 @@ impl Manager {
         self.connection_room(Transport::Ble)
             && !connections.any(|c| {
                 c.closing
-                    || (c.runtime.is_none()
+                    || (!c.setup_complete
                         && (c.peer.transport == Transport::Ble || c.device.is_none()))
             })
     }
@@ -1450,6 +1455,35 @@ impl Manager {
         max_output: usize,
         now: u64,
     ) -> Result<Option<usize>, Error> {
+        let slot = self.prepare_input(id, descriptors, max_output, now)?;
+        if slot.is_some() {
+            self.finish_input_setup(id, now);
+        }
+        Ok(slot)
+    }
+
+    pub(crate) fn finish_input_setup(&mut self, id: LinkId, now: u64) -> Option<usize> {
+        let c = self.connection_mut(id)?;
+        if c.closing || c.runtime.is_none() {
+            return None;
+        }
+        c.deadline = 0;
+        c.setup_complete = true;
+        let slot = c.device?;
+        let d = self.devices[slot].as_mut()?;
+        if d.state != State::Connected {
+            d.connection(State::Connected, None, now);
+        }
+        Some(slot)
+    }
+
+    pub(crate) fn prepare_input(
+        &mut self,
+        id: LinkId,
+        descriptors: Vec<Descriptor>,
+        max_output: usize,
+        now: u64,
+    ) -> Result<Option<usize>, Error> {
         let Some(c) = self.connection(id) else {
             return Ok(None);
         };
@@ -1483,10 +1517,8 @@ impl Manager {
         runtime.gamepad_transport = d.peer.transport;
         runtime.forward(crate::hid::Input::default(), &mut self.forward)?;
         d.live = Some(live);
-        d.connection(State::Connected, None, now);
         let c = self.connections[id.slot as usize].as_mut().unwrap();
         c.runtime = Some(runtime);
-        c.deadline = 0;
         c.starting = Some(now.saturating_add(FIRST_INPUT_WAIT_MS));
         self.reconcile_outputs();
         Ok(Some(slot))
@@ -1517,6 +1549,7 @@ impl Manager {
         let slot = c.device?;
         c.layout = None;
         c.maps = None;
+        c.setup_complete = false;
         c.starting = None;
         if c.runtime.is_some()
             && let Ok(sequence) = self.release_layout(id, slot)

@@ -251,6 +251,23 @@ fn builtin_works_without_saved_profile_budget_and_late_slot_uses_mapped_state() 
 }
 
 #[test]
+fn a_gamepad_with_an_input_runtime_can_use_its_usb_slot_during_setup() {
+    let (mut manager, _, _, link) = runtime(descriptors::LUNA_BLE, Transport::Ble);
+    let slot = manager.connection(link).unwrap().device.unwrap();
+    manager.devices[slot].as_mut().unwrap().state =
+        cordial_core::model::identifiers::ConnectionState::Connecting;
+    enumerate(&mut manager);
+    let mut report = [0; 16];
+    for buttons in [8, 0] {
+        report[13] = buttons;
+        input(&mut manager, link, 1, &report);
+        let usb = manager.gamepad_outputs().hid[0];
+        assert_eq!(usb.occupant, Some(link));
+        assert_eq!(usb.gamepad.buttons, u32::from(buttons));
+    }
+}
+
+#[test]
 fn luna_fresh_identity_settles_held_buttons_and_independent_consumer_reports() {
     let (mut manager, _, mut radio, link) = runtime(descriptors::LUNA_BLE, Transport::Ble);
     let mut report = [0; 16];

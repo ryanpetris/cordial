@@ -282,6 +282,29 @@ impl Table {
             .filter(|c| c.properties & 0x0a == 0x0a)
             .map(|c| c.value)
     }
+
+    /// Returns a Report's declaration, Report Reference handle, and expected reference bytes.
+    pub fn report_binding(&self, report: LayoutReport) -> Option<(u16, u16, [u8; 2])> {
+        let service = self
+            .primary_services()
+            .filter(|s| s.uuid.as_u16() == Some(HID))
+            .nth(usize::from(report.service))?;
+        let c = self
+            .characteristics(service)
+            .find(|c| c.uuid == Some(REPORT) && c.value == report.value && c.valid_handle())?;
+        let mut references = c
+            .descriptors()
+            .filter(|row| row.kind.as_u16() == Some(REPORT_REFERENCE));
+        let reference = references.next()?;
+        let bytes: [u8; 2] = reference.value().try_into().ok()?;
+        if references.next().is_some()
+            || parse_report_reference(&bytes)? != (report.id, report.kind)
+        {
+            return None;
+        }
+        Some((c.declaration, reference.handle, bytes))
+    }
+
     fn characteristics(&self, service: PrimaryService) -> impl Iterator<Item = Characteristic<'_>> {
         let start = self.0.partition_point(|row| row.handle <= service.start);
         let end = self.0.partition_point(|row| row.handle <= service.end);
@@ -531,6 +554,15 @@ impl<'a> Characteristic<'a> {
     }
 }
 
+fn parse_report_reference(bytes: &[u8]) -> Option<(u8, ReportType)> {
+    Some(match *bytes {
+        [id, 1] => (id, ReportType::Input),
+        [id, 2] => (id, ReportType::Output),
+        [id, 3] => (id, ReportType::Feature),
+        _ => return None,
+    })
+}
+
 fn add_report(
     reports: &mut Vec<LayoutReport>,
     service: u16,
@@ -546,12 +578,9 @@ fn add_report(
             _ => {}
         }
     }
-    let (id, kind) = match reference {
-        Some(&[id, 1]) => (id, ReportType::Input),
-        Some(&[id, 2]) => (id, ReportType::Output),
-        Some(&[id, 3]) => (id, ReportType::Feature),
-        _ => return Err(ErrorCode::UnsupportedHid),
-    };
+    let (id, kind) = reference
+        .and_then(parse_report_reference)
+        .ok_or(ErrorCode::UnsupportedHid)?;
     if kind == ReportType::Input && c.properties & 0x30 == 0
         || report_notifying(kind, c.properties) && cccd == 0
         || reports

@@ -171,7 +171,7 @@ impl<H: Host> Backend<H> {
 
     pub(super) fn information_notification(
         &mut self,
-        link: &Link,
+        link: &mut Link,
         handle: u16,
         bytes: &[u8],
     ) -> bool {
@@ -182,6 +182,9 @@ impl<H: Host> Backend<H> {
             .map(|e| e.handles)
             .find(|e| e.value == handle)
         {
+            if !link.descriptors.is_empty() {
+                self.publish_input(link, None);
+            }
             self.events.push_back(Event::Information {
                 success: true,
                 link: link.id,

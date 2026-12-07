@@ -206,11 +206,28 @@ pub enum Event {
     /// Security and all report-map setup have completed. Descriptors belong to
     /// their service, and all reports below exclude any prefixed report ID.
     /// `layout` is the newly discovered layout when the backend could not use
-    /// a supplied one; it is `None` when the supplied layout is in use.
+    /// a supplied one. BLE can deliver a discovered layout separately after subscriptions finish.
     Connected {
         link: LinkId,
         descriptors: Vec<Descriptor>,
         max_output: usize,
+        layout: Option<Layout>,
+    },
+    /// The backend can route input while it completes HID setup.
+    InputReady {
+        link: LinkId,
+        descriptors: Vec<Descriptor>,
+        max_output: usize,
+    },
+    /// HID setup failed after the backend started forwarding input.
+    SetupFailed {
+        link: LinkId,
+        error: Error,
+    },
+    /// BLE subscriptions have finished for a link that already forwards input.
+    SubscriptionsReady {
+        reused: bool,
+        link: LinkId,
         layout: Option<Layout>,
     },
     /// Background verification of a supplied layout found a different one.

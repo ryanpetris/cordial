@@ -93,6 +93,7 @@ struct State {
     /// Hold CCCD write completions until the test releases them.
     hold: bool,
     held: VecDeque<Raw>,
+    hold_disconnect: bool,
     fail_subscribe: Option<bool>,
     reject_subscribe: bool,
     services_error: Option<(Error, bool)>,
@@ -102,6 +103,7 @@ struct State {
     no_hid: bool,
     bad_map: bool,
     changed_map: bool,
+    changed_reference: bool,
     empty_map: bool,
     read_error: Option<(u16, bool)>,
     reject_read: Option<u16>,
@@ -248,10 +250,13 @@ impl Host for Mock {
         if self.queue_full() {
             return Err(Error::Capacity);
         }
-        self.0
-            .borrow_mut()
-            .events
-            .push_back(Raw::Disconnected { token, error: None });
+        let mut s = self.0.borrow_mut();
+        let queue = if s.hold_disconnect {
+            &mut s.held
+        } else {
+            &mut s.events
+        };
+        queue.push_back(Raw::Disconnected { token, error: None });
         Ok(())
     }
     fn pair_reply(
@@ -334,7 +339,14 @@ impl Host for Mock {
             });
             return Ok(());
         }
-        let rows = chars(&s, start);
+        let service = primary_services(&s)
+            .into_iter()
+            .find(|(first, last, _)| (*first..=*last).contains(&start));
+        let rows = service
+            .into_iter()
+            .flat_map(|(first, _, _)| chars(&s, first))
+            .filter(|(declaration, _, _, _)| (start..=end).contains(declaration));
+        let rows: Vec<_> = rows.collect();
         for (declaration, value, properties, uuid) in rows {
             s.events.push_back(Raw::Characteristic {
                 request,
@@ -401,6 +413,7 @@ impl Host for Mock {
             202 => b"1.2.3",
             302 => b"Full device name",
             12 | 52 => &map,
+            16 if s.changed_reference => &[8, 1],
             16 if !s.moved_report => &[9, 1],
             17 if s.moved_report => &[9, 1],
             22 if !s.moved_report => &[9, 2],
@@ -1966,13 +1979,18 @@ fn pending_fresh_subscription(failure: Option<bool>) -> (Backend<Mock>, Rc<RefCe
 }
 
 #[test]
-fn fresh_reports_during_subscription_wait_for_the_rebuilt_runtime() {
+fn fresh_reports_use_the_rebuilt_runtime_during_subscriptions() {
     let (mut b, state) = pending_fresh_subscription(None);
-    notify(&state, 15, &[4]);
+    notify(&state, 15, &[4]); // The old input handle.
     notify(&state, 16, &[1]);
-    notify(&state, 55, &[8]);
+    notify(&state, 55, &[8]); // Its mapping is known even before its CCCD write.
     notify(&state, 16, &[0]);
-    assert!(drain(&mut b).is_empty());
+    let events = drain(&mut b);
+    assert!(matches!(
+        events.first(),
+        Some(Event::InputReady { link: LINK, .. })
+    ));
+    assert_eq!(input_values(&events), [(0, 1), (1, 8), (0, 0)]);
     release(&state);
     assert!(drain(&mut b).is_empty());
     assert_eq!(state.borrow().gatt.last(), Some(&SUBSCRIPTIONS[1]));
@@ -1980,35 +1998,30 @@ fn fresh_reports_during_subscription_wait_for_the_rebuilt_runtime() {
     notify(&state, 55, &[4]);
     notify(&state, 16, &[0]);
     notify(&state, 55, &[0]);
-    assert!(drain(&mut b).is_empty());
+    assert_eq!(
+        input_values(&drain(&mut b)),
+        [(0, 2), (1, 4), (0, 0), (1, 0)]
+    );
     release(&state);
     let events = drain(&mut b);
-    assert!(matches!(
-        events.first(),
-        Some(Event::Connected { link: LINK, .. })
-    ));
-    let input: Vec<_> = events
+    assert!(
+        matches!(events.first(), Some(Event::SubscriptionsReady { link: LINK, layout: Some(layout), reused: false }) if *layout == layout_for(&state.borrow()))
+    );
+    assert!(input_values(&events).is_empty());
+}
+
+fn input_values(events: &[Event]) -> Vec<(u16, u8)> {
+    events
         .iter()
         .filter_map(|e| match e {
-            Event::Input(report) => Some((report.service.0, report.payload())),
+            Event::Input(report) => Some((report.service.0, report.payload()[0])),
             _ => None,
         })
-        .collect();
-    assert_eq!(
-        input,
-        [
-            (0, &[1][..]),
-            (0, &[0]),
-            (0, &[2]),
-            (1, &[4]),
-            (0, &[0]),
-            (1, &[0])
-        ]
-    );
+        .collect()
 }
 
 #[test]
-fn pending_fresh_reports_are_discarded_on_failure_another_change_or_close() {
+fn early_input_stops_on_failure_another_change_or_close() {
     enum End {
         Fail,
         Invalidate,
@@ -2017,26 +2030,31 @@ fn pending_fresh_reports_are_discarded_on_failure_another_change_or_close() {
     for end in [End::Fail, End::Invalidate, End::Close] {
         let (mut b, state) = pending_fresh_subscription(matches!(end, End::Fail).then_some(true));
         notify(&state, 16, &[1]);
-        notify(&state, 16, &[0]);
-        assert!(drain(&mut b).is_empty());
+        assert_eq!(input_values(&drain(&mut b)), [(0, 1)]);
         match end {
             End::Fail => {}
-            End::Invalidate => {
-                notify(&state, CHANGE, CHANGED);
-                notify(&state, 16, &[2]);
-                notify(&state, 16, &[0]);
-            }
+            End::Invalidate => notify(&state, CHANGE, CHANGED),
             End::Close => b.disconnect(LINK),
         }
         release(&state);
+        notify(&state, 16, &[2]);
         state.borrow_mut().hold = false;
         let events = drain(&mut b);
-        assert!(events.iter().all(|e| !matches!(e, Event::Input(_))));
+        assert!(input_values(&events).is_empty());
         if matches!(end, End::Invalidate) {
             assert!(matches!(
                 events.first(),
-                Some(Event::Connected { link: LINK, layout: Some(layout), .. })
-                    if *layout == layout_for(&state.borrow())
+                Some(Event::LayoutInvalidated { link: LINK })
+            ));
+            assert!(events.iter().any(|e| matches!(e,
+                Event::Connected { link: LINK, layout: Some(layout), .. } if *layout == layout_for(&state.borrow()))));
+        } else if matches!(end, End::Fail) {
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    Event::SetupFailed { link: LINK, .. },
+                    Event::Disconnected { link: LINK, .. }
+                ]
             ));
         } else {
             assert!(matches!(
@@ -2494,27 +2512,12 @@ fn early_notifications_follow_connected_and_keep_the_newest_32_in_order() {
     state.borrow_mut().hold = true;
     b.connect(LINK, PEER.into(), false, Some(&layout()))
         .unwrap();
-    block_on(b.poll());
-    assert!(matches!(
-        b.next_profile_event(),
-        Some(Event::Security { .. })
-    ));
-    assert!(!b.can_write(LINK));
+    // The mock has queued security but has not answered the primary-service check.
     for value in 0..34 {
         notify(&state, 15, &[value]);
     }
-    block_on(b.poll());
-    assert!(b.next_profile_event().is_none());
-    release(&state);
-    block_on(b.poll());
-    assert!(b.next_profile_event().is_none());
-    assert!(!b.can_write(LINK));
-    release(&state);
     let events = drain(&mut b);
-    assert!(matches!(
-        events.first(),
-        Some(Event::Connected { layout: None, .. })
-    ));
+    assert!(matches!(events.get(1), Some(Event::InputReady { .. })));
     let input: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
@@ -2523,6 +2526,8 @@ fn early_notifications_follow_connected_and_keep_the_newest_32_in_order() {
         })
         .collect();
     assert_eq!(input, (2..34).collect::<Vec<_>>());
+    assert_eq!(state.borrow().gatt.last(), Some(&SUBSCRIPTIONS[0]));
+    assert!(!b.can_write(LINK));
 }
 
 #[test]
@@ -2866,45 +2871,152 @@ impl RecordStore for Store {
     }
 }
 
+async fn saved_keyboard() -> (Application, Store, Backend<Mock>, Rc<RefCell<State>>) {
+    let state = Rc::new(RefCell::new(State::default()));
+    let mut radio = Backend::new(Mock(state.clone()), || 0).unwrap();
+    let mut store = Store::default();
+    storage::open(&mut store).await.unwrap();
+    use cordial_core::profiles::{self, Effect, KEYBOARD, Output, Rule, Rules, usage};
+    let mut policy = Policy::paired(1, PEER, b"Keyboard");
+    let rules = Rules::new(vec![Rule {
+        input: usage(7, 0xe0),
+        collection: KEYBOARD,
+        effect: Effect::Remap(vec![Output {
+            usage: usage(7, 0xe2),
+            collection: KEYBOARD,
+        }]),
+    }])
+    .unwrap();
+    profiles::save_rules(&mut store, 1, &rules).await.unwrap();
+    profiles::save_metadata(
+        &mut store,
+        1,
+        &profiles::Metadata {
+            name: "Modifiers".into(),
+            roles: cordial_core::devices::Roles(rules.roles()),
+        },
+    )
+    .await
+    .unwrap();
+    policy.profiles.push(1);
+    let bond = Bond {
+        owner: policy.id,
+        identity: PEER,
+        complete: true,
+        keys: Keys::Ble {
+            local: Security::default(),
+            peer: Security {
+                flags: 1,
+                key_size: 16,
+                ltk: [42; 16],
+                ..Security::default()
+            },
+        },
+    };
+    bonds::commit(&mut store, &policy, &bond).await.unwrap();
+    let mut app = Application::new(Build {
+        development: false,
+        version: "test",
+        board: "test",
+        default_adapter_name: "Test adapter",
+        adapter_id: "adapter".into(),
+        profile_memory_budget: Some(24 * 1024),
+        restart: || panic!("restarted"),
+        bootloader: None,
+    });
+    radio.start().unwrap();
+    radio.poll().await;
+    let ready = radio.next_profile_event().unwrap();
+    assert!(matches!(ready, Event::Ready));
+    app.event(ready, &mut store, &mut radio, 0).await;
+    app.operate(&mut store, &mut radio, 0, 0).await;
+    (app, store, radio, state)
+}
+
+async fn deliver(app: &mut Application, store: &mut Store, radio: &mut Backend<Mock>) {
+    for event in drain(radio) {
+        app.event(event, store, radio, 1).await;
+    }
+}
+
+fn usb_modifiers(app: &mut Application) -> Vec<u8> {
+    let usb = &mut app.manager.forward;
+    let mut modifiers = Vec::new();
+    while let Some(packet) = usb.packet() {
+        if packet.id == cordial_core::forward::REPORT_KEYBOARD {
+            modifiers.push(packet.bytes()[0xe0 / 8]);
+        }
+        usb.complete();
+    }
+    modifiers
+}
+
+#[test]
+fn saved_keyboard_forwards_to_usb_while_a_later_subscription_is_pending() {
+    block_on(async {
+        for failure in [None, Some(false), Some(true)] {
+            let (mut app, mut store, mut radio, state) = saved_keyboard().await;
+            assert!(
+                cordial_core::layouts::save(&mut store, 1, Transport::Ble, &layout_with_hash())
+                    .await
+            );
+            app.manager.forward.enable(true);
+            usb_modifiers(&mut app);
+            state.borrow_mut().hold = true;
+            state.borrow_mut().hash = Some(HASH);
+            state.borrow_mut().events.push_back(Raw::Incoming {
+                attempt: 1,
+                peer: PEER,
+            });
+            deliver(&mut app, &mut store, &mut radio).await;
+            deliver(&mut app, &mut store, &mut radio).await;
+            assert_eq!(state.borrow().gatt, [Hash, SUBSCRIPTIONS[0]]);
+            state.borrow_mut().fail_subscribe = failure;
+            release(&state);
+            deliver(&mut app, &mut store, &mut radio).await;
+            assert_eq!(state.borrow().gatt.last(), Some(&SUBSCRIPTIONS[1]));
+            for (modifier, mapped) in [(1, 4), (0, 0), (2, 2)] {
+                notify(&state, 15, &[modifier]);
+                deliver(&mut app, &mut store, &mut radio).await;
+                assert_eq!(usb_modifiers(&mut app), [mapped]);
+            }
+            assert_eq!(state.borrow().held.len(), 1);
+            assert!(!app.manager.ble_admission());
+            if failure == Some(false) {
+                state.borrow_mut().hold_disconnect = true;
+            }
+            release(&state);
+            deliver(&mut app, &mut store, &mut radio).await;
+            if failure.is_none() {
+                assert!(app.manager.ble_admission());
+                assert!(usb_modifiers(&mut app).is_empty());
+                continue;
+            }
+            assert_eq!(usb_modifiers(&mut app), [0]);
+            if failure == Some(false) {
+                let link = app.manager.connections.iter().flatten().next().unwrap();
+                assert!(link.closing);
+                assert_eq!(link.error, Some(Error::ConnectionFailed));
+                release(&state);
+                deliver(&mut app, &mut store, &mut radio).await;
+                assert!(app.manager.connections.iter().all(Option::is_none));
+                assert_eq!(
+                    app.manager.devices[0].as_ref().unwrap().error,
+                    Some(cordial_core::wire::error(
+                        Error::ConnectionFailed,
+                        None,
+                        false
+                    ))
+                );
+            }
+        }
+    });
+}
+
 #[test]
 fn restart_restores_saved_bonds_before_rearming_reconnect() {
     block_on(async {
-        let state = Rc::new(RefCell::new(State::default()));
-        let mut radio = Backend::new(Mock(state.clone()), || 0).unwrap();
-        let mut store = Store::default();
-        storage::open(&mut store).await.unwrap();
-        let policy = Policy::paired(1, PEER, b"Keyboard");
-        let bond = Bond {
-            owner: policy.id,
-            identity: PEER,
-            complete: true,
-            keys: Keys::Ble {
-                local: Security::default(),
-                peer: Security {
-                    flags: 1,
-                    key_size: 16,
-                    ltk: [42; 16],
-                    ..Security::default()
-                },
-            },
-        };
-        bonds::commit(&mut store, &policy, &bond).await.unwrap();
-        let mut app = Application::new(Build {
-            development: false,
-            version: "test",
-            board: "test",
-            default_adapter_name: "Test adapter",
-            adapter_id: "adapter".into(),
-            profile_memory_budget: None,
-            restart: || panic!("restarted"),
-            bootloader: None,
-        });
-        radio.start().unwrap();
-        radio.poll().await;
-        let ready = radio.next_profile_event().unwrap();
-        assert!(matches!(ready, Event::Ready));
-        app.event(ready, &mut store, &mut radio, 0).await;
-        app.operate(&mut store, &mut radio, 0, 0).await;
+        let (mut app, mut store, mut radio, state) = saved_keyboard().await;
         assert_eq!(state.borrow().reconnect, [vec![PEER]]);
 
         {
@@ -3011,6 +3123,73 @@ fn transport_changes_finish_once_the_host_queue_drains() {
     block_on(b.poll());
     assert_eq!(state.borrow().reconnect.last(), Some(&vec![PEER]));
     b.connect(LINK, PEER.into(), false, None).unwrap();
+}
+
+#[test]
+fn bonded_security_must_match_the_admitted_identity() {
+    let (mut b, state) = setup(true);
+    b.connect(LINK, PEER.into(), false, Some(&layout()))
+        .unwrap();
+    for event in &mut state.borrow_mut().events {
+        if let Raw::Security { identity, .. } = event {
+            identity.address[0] ^= 1;
+        }
+    }
+    assert!(matches!(
+        drain(&mut b).as_slice(),
+        [Event::Disconnected {
+            link: LINK,
+            error: Some(Error::AuthenticationFailed)
+        }]
+    ));
+    assert!(state.borrow().gatt.is_empty());
+}
+
+#[test]
+fn hashless_early_input_checks_its_live_report_reference() {
+    for (changed, final_write) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut b, state) = setup(true);
+        state.borrow_mut().hold = true;
+        b.connect(LINK, PEER.into(), false, Some(&layout()))
+            .unwrap();
+        drain(&mut b);
+        if final_write {
+            release(&state);
+            drain(&mut b);
+        }
+        let before = state.borrow().gatt.len();
+        notify(&state, 15, &[1]);
+        notify(&state, 15, &[0]);
+        assert!(drain(&mut b).is_empty());
+        assert_eq!(state.borrow().gatt.len(), before);
+        state.borrow_mut().changed_reference = changed;
+        release(&state);
+        let events = drain(&mut b);
+        assert_eq!(
+            &state.borrow().gatt[before..before + 3],
+            &[Characteristics(14, 16), Descriptors(16, 16), Read(16, true)]
+        );
+        if changed {
+            assert!(input_values(&events).is_empty());
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::LayoutInvalidated { link: LINK }))
+            );
+        } else {
+            assert_eq!(input_values(&events), [(0, 1), (0, 0)]);
+            if final_write {
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, Event::SubscriptionsReady { reused: true, .. }))
+                );
+            } else {
+                assert_eq!(state.borrow().gatt.last(), Some(&SUBSCRIPTIONS[1]));
+                assert_eq!(state.borrow().held.len(), 1);
+            }
+        }
+    }
 }
 
 #[test]

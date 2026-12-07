@@ -1,11 +1,13 @@
 use super::*;
 use cordial_core::{
-    bluetooth::{DatabaseHash, LAYOUT_SERVICES},
+    bluetooth::{DatabaseHash, LAYOUT_REPORTS, LAYOUT_SERVICES},
     gatt::{
         self, Attribute, DATABASE_HASH, GENERIC_ATTRIBUTE, Handles, MAX_ATTRIBUTES, PrimaryService,
         SERVICE_CHANGED, Table, Uuid,
     },
 };
+
+const _: () = assert!(LAYOUT_REPORTS <= u32::BITS as usize);
 
 #[derive(Clone, Copy)]
 pub(super) enum Step {
@@ -23,6 +25,23 @@ pub(super) enum Step {
     Map(usize),
     Protocol(usize),
     Subscribe(usize),
+    CheckBinding(BindingCheck, BindingStep),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BindingCheck {
+    index: u8,
+    resume: u8,
+    declaration: u16,
+    reference: u16,
+    expected: [u8; 2],
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BindingStep {
+    Characteristic,
+    Descriptor,
+    Reference,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -49,9 +68,22 @@ pub(super) struct Discovery {
     pub(super) change_known: bool,
     change_subscription_failed: bool,
     cache_read_invalid: bool,
+    check_early_bindings: bool,
+    checked_bindings: u32,
+    binding_row: Option<bool>,
 }
 
 impl Link {
+    pub(super) fn input_binding_ready(&self, handle: u16) -> bool {
+        !self.setup.check_early_bindings
+            || matches!(self.stage, Stage::Ready)
+            || self.reports.iter().enumerate().all(|(i, report)| {
+                report.value != handle
+                    || report.kind == ReportType::Output
+                    || self.setup.checked_bindings & (1 << i) != 0
+            })
+    }
+
     pub(super) fn use_handles(&mut self, handles: Handles) {
         self.services = handles.services;
         self.reports = handles.reports;
@@ -62,6 +94,12 @@ impl Link {
         self.verify = None;
         self.verified_maps = Vec::new();
         self.layout = Layout::default();
+    }
+}
+
+impl Discovery {
+    fn record_binding_row(&mut self, expected: bool) {
+        self.binding_row = Some(expected && self.binding_row.is_none());
     }
 }
 
@@ -97,7 +135,6 @@ impl<H: Host> Backend<H> {
         link.descriptors = Vec::new();
         link.services = Vec::new();
         link.reports = Vec::new();
-        link.subscriptions_started = 0;
         link.info = information::Information::default();
         link.setup = Discovery {
             scope,
@@ -204,12 +241,26 @@ impl<H: Host> Backend<H> {
                     )
                     .map_err(|_| Error::ConnectionFailed)
             }
+            Step::CheckBinding(check, phase) => {
+                link.setup.binding_row = None;
+                let report = link.reports[usize::from(check.index)];
+                match phase {
+                    // Include the descriptor handle so an intervening declaration conflicts.
+                    BindingStep::Characteristic => self.host.characteristics(
+                        token,
+                        request,
+                        check.declaration,
+                        check.reference,
+                    ),
+                    BindingStep::Descriptor => {
+                        self.host
+                            .descriptors(token, request, report.value + 1, check.reference)
+                    }
+                    BindingStep::Reference => self.host.read(token, request, check.reference, true),
+                }
+            }
         };
         result?;
-        if let Step::Subscribe(i) = step {
-            // An already enabled CCCD can deliver reports before the write completes.
-            link.subscriptions_started = i + 1;
-        }
         link.pending = Some(Pending {
             request,
             operation: Operation::Setup(step),
@@ -276,14 +327,51 @@ impl<H: Host> Backend<H> {
                 Ok(())
             }
             NativeEvent::Descriptor { .. } if matches!(step, Step::ChangeDescriptor(..)) => Ok(()),
-            NativeEvent::Data { offset, data, .. }
-                if matches!(step, Step::Hash | Step::ReadFeatures(_)) =>
+            NativeEvent::Characteristic {
+                declaration,
+                value,
+                properties,
+                uuid,
+                ..
+            } if let Step::CheckBinding(check, BindingStep::Characteristic) = step => {
+                let report = link.reports[usize::from(check.index)];
+                link.setup.record_binding_row(
+                    declaration == check.declaration
+                        && value == report.value
+                        && properties == report.properties
+                        && uuid.as_u16() == Some(0x2a4d),
+                );
+                Ok(())
+            }
+            NativeEvent::Descriptor { handle, uuid, .. }
+                if let Step::CheckBinding(check, BindingStep::Descriptor) = step =>
             {
+                let value = link.reports[usize::from(check.index)].value;
+                let is_reference = uuid.as_u16() == Some(0x2908);
+                if is_reference || handle <= value || handle >= check.reference {
+                    link.setup
+                        .record_binding_row(handle == check.reference && is_reference);
+                }
+                Ok(())
+            }
+            NativeEvent::Data { offset, data, .. }
+                if matches!(
+                    step,
+                    Step::Hash
+                        | Step::ReadFeatures(_)
+                        | Step::CheckBinding(_, BindingStep::Reference)
+                ) =>
+            {
+                let limit = if matches!(step, Step::CheckBinding(..)) {
+                    2
+                } else {
+                    512
+                };
                 link.setup.cache_read_invalid |= link
                     .pending
                     .as_mut()
                     .unwrap()
-                    .append(offset, data.bytes(), 512)
+                    .append(offset, data.bytes(), limit)
                     .is_err();
                 Ok(())
             }
@@ -470,6 +558,12 @@ impl<H: Host> Backend<H> {
                 return self.hid_setup(link);
             }
             Step::WriteFeatures(_) => return self.hid_setup(link),
+            Step::CheckBinding(check, phase) => {
+                if !att_error {
+                    result?;
+                }
+                return self.complete_binding_check(link, check, phase, result.is_ok(), &data);
+            }
             _ => {}
         }
         if let Err(error) = result {
@@ -497,6 +591,7 @@ impl<H: Host> Backend<H> {
                 };
                 if link.saved {
                     if hash == link.layout.hash {
+                        link.stage = Stage::InputReady;
                         return self.cache_setup(link);
                     }
                     self.invalidate(link);
@@ -514,6 +609,7 @@ impl<H: Host> Backend<H> {
                     .primary_services()
                     .eq(link.setup.services.iter().copied())
                 {
+                    link.setup.check_early_bindings = true;
                     self.cache_setup(link)
                 } else {
                     self.invalidate(link);
@@ -598,9 +694,74 @@ impl<H: Host> Backend<H> {
                 }
             }
             Step::Protocol(i) => self.next_map(link, i),
-            Step::Subscribe(i) => self.subscribe_from(link, i + 1),
-            Step::ServiceChanged | Step::ReadFeatures(_) | Step::WriteFeatures(_) => unreachable!(),
+            Step::Subscribe(i) => self.check_early_bindings(link, i + 1),
+            Step::ServiceChanged
+            | Step::ReadFeatures(_)
+            | Step::WriteFeatures(_)
+            | Step::CheckBinding(..) => unreachable!(),
         }
+    }
+
+    fn check_early_bindings(&mut self, link: &mut Link, resume: usize) -> Result<(), Error> {
+        if link.setup.check_early_bindings
+            && !link.early.is_empty()
+            && let Some((index, report)) = link.early.iter().find_map(|(handle, _)| {
+                link.reports.iter().copied().enumerate().find(|(i, r)| {
+                    r.value == *handle
+                        && r.kind != ReportType::Output
+                        && link.setup.checked_bindings & (1 << i) == 0
+                })
+            })
+        {
+            let Some((declaration, reference, expected)) = link
+                .layout
+                .table
+                .as_ref()
+                .and_then(|table| table.report_binding(report))
+            else {
+                self.invalidate(link);
+                return Ok(());
+            };
+            let check = BindingCheck {
+                index: index as u8,
+                resume: resume as u8,
+                declaration,
+                reference,
+                expected,
+            };
+            return self.setup(link, Step::CheckBinding(check, BindingStep::Characteristic));
+        }
+        self.subscribe_from(link, resume)
+    }
+
+    fn complete_binding_check(
+        &mut self,
+        link: &mut Link,
+        check: BindingCheck,
+        phase: BindingStep,
+        success: bool,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        let matches = match phase {
+            BindingStep::Characteristic | BindingStep::Descriptor => {
+                link.setup.binding_row == Some(true)
+            }
+            BindingStep::Reference => data == check.expected,
+        };
+        if !success || !matches {
+            self.invalidate(link);
+            return Ok(());
+        }
+        let next = match phase {
+            BindingStep::Characteristic => BindingStep::Descriptor,
+            BindingStep::Descriptor => BindingStep::Reference,
+            BindingStep::Reference => {
+                link.setup.checked_bindings |= 1 << check.index;
+                self.flush(link)?;
+                return self.check_early_bindings(link, usize::from(check.resume));
+            }
+        };
+        self.setup(link, Step::CheckBinding(check, next))
     }
 
     fn include_from(&mut self, link: &mut Link, service: usize) -> Result<(), Error> {
@@ -687,7 +848,9 @@ impl<H: Host> Backend<H> {
     }
 
     fn change_subscription(&mut self, link: &mut Link, subscribed: bool) -> Result<(), Error> {
-        if !subscribed {
+        if subscribed {
+            link.setup.check_early_bindings = false;
+        } else {
             // Without a working change channel, a matching service list does not validate handles.
             if link.saved && link.layout.hash.is_none() {
                 self.invalidate(link);
@@ -699,6 +862,9 @@ impl<H: Host> Backend<H> {
     }
 
     fn cache_features(&mut self, link: &mut Link) -> Result<(), Error> {
+        if link.saved {
+            link.stage = Stage::InputReady;
+        }
         if !link.features_checked
             && link.layout.hash.is_some()
             && let Some(handle) = link
@@ -717,7 +883,7 @@ impl<H: Host> Backend<H> {
 
     fn hid_setup(&mut self, link: &mut Link) -> Result<(), Error> {
         if link.saved {
-            self.subscribe_from(link, 0)
+            self.check_early_bindings(link, 0)
         } else {
             self.setup(link, Step::Map(0))
         }
@@ -735,8 +901,29 @@ impl<H: Host> Backend<H> {
         if index + 1 < link.services.len() {
             self.setup(link, Step::Map(index + 1))
         } else {
+            link.stage = Stage::InputReady;
             self.subscribe_from(link, 0)
         }
+    }
+
+    pub(super) fn publish_input(&mut self, link: &mut Link, layout: Option<Layout>) {
+        link.invalidated = false;
+        let descriptors = core::mem::take(&mut link.descriptors);
+        let event = if matches!(link.stage, Stage::Ready) {
+            Event::Connected {
+                link: link.id,
+                descriptors,
+                max_output: link.max_output,
+                layout,
+            }
+        } else {
+            Event::InputReady {
+                link: link.id,
+                descriptors,
+                max_output: link.max_output,
+            }
+        };
+        self.events.push_back(event);
     }
 
     fn subscribe_from(&mut self, link: &mut Link, start: usize) -> Result<(), Error> {
@@ -757,24 +944,22 @@ impl<H: Host> Backend<H> {
             None
         } else {
             let layout = core::mem::take(&mut link.layout);
-            if discovery.scope == Scope::All && !discovery.change_subscription_failed {
-                Some(layout)
-            } else {
-                // A prior boot's layout can still be on disk even if none was supplied.
-                if !link.invalidated {
-                    self.events
-                        .push_back(Event::LayoutInvalidated { link: link.id });
-                }
-                None
-            }
+            (discovery.scope == Scope::All && !discovery.change_subscription_failed)
+                .then_some(layout)
         };
-        link.invalidated = false;
-        self.events.push_back(Event::Connected {
-            link: link.id,
-            descriptors: core::mem::take(&mut link.descriptors),
-            max_output: link.max_output,
-            layout,
-        });
+        if !link.descriptors.is_empty() {
+            if !link.saved && layout.is_none() && !link.invalidated {
+                self.events
+                    .push_back(Event::LayoutInvalidated { link: link.id });
+            }
+            self.publish_input(link, layout);
+        } else {
+            self.events.push_back(Event::SubscriptionsReady {
+                reused: link.saved,
+                link: link.id,
+                layout,
+            });
+        }
         self.flush(link)
     }
 

@@ -3184,6 +3184,8 @@ impl Application {
             | Event::Restarting(_)
             | Event::Prompt { .. } => Some(p::SessionEndingReason::DeviceDisconnection),
             Event::Connected { .. }
+            | Event::InputReady { .. }
+            | Event::SubscriptionsReady { .. }
             | Event::Incoming { .. }
             | Event::Bonded { .. }
             | Event::Layout { .. } => Some(p::SessionEndingReason::DeviceConnection),
@@ -3483,6 +3485,41 @@ impl Application {
                     self.close(link, Some(e), radio);
                 }
             },
+            Event::InputReady {
+                link,
+                descriptors,
+                max_output,
+            } => {
+                match self
+                    .manager
+                    .prepare_input(link, descriptors, max_output, now)
+                {
+                    Ok(Some(slot)) => {
+                        self.manager.load_profiles(slot, store).await;
+                        self.manager.reconcile_outputs();
+                        self.mark_slot(slot, DEVICE | SETTINGS);
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.close(link, Some(error), radio),
+                }
+            }
+            Event::SetupFailed { link, error } => self.close(link, Some(error), radio),
+            Event::SubscriptionsReady {
+                link,
+                layout,
+                reused,
+            } => {
+                if let Some(slot) = self.manager.finish_input_setup(link, now) {
+                    self.mark_slot(slot, DEVICE | SETTINGS);
+                    let c = self.manager.connection_mut(link).unwrap();
+                    if let Some(layout) = layout {
+                        c.maps = Some(crate::layouts::maps(&layout));
+                        c.layout = Some(layout);
+                    } else if !reused {
+                        self.remove_layout(slot, store).await;
+                    }
+                }
+            }
             Event::Layout {
                 link,
                 descriptors,
@@ -4409,7 +4446,7 @@ impl Application {
             .connections
             .iter()
             .flatten()
-            .any(|c| c.closing || c.runtime.is_none())
+            .any(|c| c.closing || !c.setup_complete)
     }
 
     /// Whether syncing the stack's bonds can go ahead: not while a pairing attempt's link holds
@@ -5314,14 +5351,7 @@ impl Application {
         }
         if self.pair.is_none() && self.manager.storage_ready && self.manager.radio_ready {
             for slot in 0..self.manager.devices.len() {
-                if !self.manager.connection_room(Transport::Classic)
-                    || self
-                        .manager
-                        .connections
-                        .iter()
-                        .flatten()
-                        .any(|c| c.runtime.is_none() || c.closing)
-                {
+                if !self.manager.connection_room(Transport::Classic) || !self.links_settled() {
                     break;
                 }
                 let Some(d) = self.manager.devices[slot]

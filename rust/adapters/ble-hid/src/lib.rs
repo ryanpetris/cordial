@@ -27,6 +27,7 @@ const SETUP_TIMEOUT: u64 = 120_000;
 enum Stage {
     Security,
     Setup,
+    InputReady,
     Ready,
 }
 
@@ -70,14 +71,13 @@ struct Link {
     verified_maps: Vec<ReportMap>,
     verify_yield: bool,
     change_handle: Option<u16>,
-    subscriptions_started: usize,
     early_changes: Vec<u16>,
     early_change_lost: bool,
     invalidated: bool,
     rediscover: bool,
     features_checked: bool,
     /// Notifications not yet routed, oldest first: those received before the
-    /// link is Ready, and those that arrive while the event queue is full.
+    /// report mappings are ready, and those that arrive while the event queue is full.
     early: VecDeque<(u16, Box<[u8]>)>,
     /// Keeps the request ID through close to identify the peer on a late ATT error.
     pending: Option<Pending>,
@@ -217,7 +217,6 @@ impl<H: Host> Backend<H> {
                 .as_ref()
                 .and_then(|t| t.service_changed())
                 .map(|c| c.0),
-            subscriptions_started: 0,
             layout,
             descriptors,
             saved,
@@ -310,6 +309,13 @@ impl<H: Host> Backend<H> {
     }
     fn close(&mut self, link: &mut Link, error: Error) {
         if !link.closing {
+            if self.ready && matches!(link.stage, Stage::InputReady) && link.descriptors.is_empty()
+            {
+                self.events.push_back(Event::SetupFailed {
+                    link: link.id,
+                    error,
+                });
+            }
             link.error = Some(error);
             link.closing = true;
             link.early = VecDeque::new();
@@ -625,7 +631,10 @@ impl<H: Host> Backend<H> {
             NativeEvent::Security {
                 identity, security, ..
             } => {
-                if security.encrypted != Some(true) || security.bonded != Some(true) {
+                if security.encrypted != Some(true)
+                    || security.bonded != Some(true)
+                    || ((link.adopted || link.bonded) && link.peer != identity)
+                {
                     return Err(Error::AuthenticationFailed);
                 }
                 self.events.push_back(Event::Security {
@@ -712,16 +721,15 @@ impl<H: Host> Backend<H> {
         if !early && matches!(link.stage, Stage::Setup) && native::service_changed(bytes) {
             Self::remember_change(link, Some(handle));
         }
-        if link.invalidated
-            && !link.reports[..link.subscriptions_started].iter().any(|r| {
-                r.value == handle && cordial_core::gatt::report_notifying(r.kind, r.properties)
-            })
-        {
+        if link.invalidated && !matches!(link.stage, Stage::InputReady) {
             return Ok(());
         }
-        if matches!(link.stage, Stage::Ready) {
+        if matches!(link.stage, Stage::InputReady | Stage::Ready) {
             self.flush(link)?;
-            if link.early.is_empty() && self.events.len() < EVENTS {
+            if link.early.is_empty()
+                && self.room_for_input(link)
+                && link.input_binding_ready(handle)
+            {
                 return self.route(link, handle, bytes);
             }
         }
@@ -740,6 +748,8 @@ impl<H: Host> Backend<H> {
         self.events.retain(|event| match event {
             Event::Input(report) => report.link != id,
             Event::Connected { link, .. }
+            | Event::InputReady { link, .. }
+            | Event::SubscriptionsReady { link, .. }
             | Event::Layout { link, .. }
             | Event::Information { link, .. } => *link != id,
             Event::Read { id: write, .. } | Event::Written { id: write, .. } => write.link != id,
@@ -754,7 +764,6 @@ impl<H: Host> Backend<H> {
         }
         link.stage = Stage::Setup;
         link.rediscover = true;
-        link.subscriptions_started = 0;
         link.early.clear();
         link.early_changes.clear();
         link.early_change_lost = false;
@@ -763,7 +772,14 @@ impl<H: Host> Backend<H> {
         link.verify_yield = false;
     }
     fn flush(&mut self, link: &mut Link) -> Result<(), Error> {
-        while matches!(link.stage, Stage::Ready) && self.events.len() < EVENTS {
+        while matches!(link.stage, Stage::InputReady | Stage::Ready) && self.room_for_input(link) {
+            if link
+                .early
+                .front()
+                .is_some_and(|(handle, _)| !link.input_binding_ready(*handle))
+            {
+                break;
+            }
             let Some((handle, bytes)) = link.early.pop_front() else {
                 break;
             };
@@ -771,7 +787,10 @@ impl<H: Host> Backend<H> {
         }
         Ok(())
     }
-    fn route(&mut self, link: &Link, handle: u16, bytes: &[u8]) -> Result<(), Error> {
+    fn room_for_input(&self, link: &Link) -> bool {
+        self.events.len() + usize::from(!link.descriptors.is_empty()) < EVENTS
+    }
+    fn route(&mut self, link: &mut Link, handle: u16, bytes: &[u8]) -> Result<(), Error> {
         if link.change_handle == Some(handle) || self.information_notification(link, handle, bytes)
         {
             return Ok(());
@@ -780,7 +799,11 @@ impl<H: Host> Backend<H> {
             .reports
             .iter()
             .find(|r| r.value == handle && r.kind != ReportType::Output)
+            .copied()
         {
+            if !link.descriptors.is_empty() {
+                self.publish_input(link, None);
+            }
             self.events.push_back(Event::Input(InputReport::new(
                 link.id,
                 ServiceId(report.service),
@@ -799,10 +822,10 @@ impl<H: Host> Backend<H> {
     ) -> Result<(usize, LayoutReport), Error> {
         let slot = self.slot(id.link)?;
         let link = self.links[slot].as_ref().unwrap();
-        if link.closing || !matches!(link.stage, Stage::Ready) {
+        if link.closing || !matches!(link.stage, Stage::Ready | Stage::InputReady) {
             return Err(Error::NotConnected);
         }
-        if link.pending.is_some() {
+        if !matches!(link.stage, Stage::Ready) || link.pending.is_some() {
             return Err(Error::Busy);
         }
         let report = *link
@@ -907,9 +930,11 @@ impl<H: Host> Bluetooth for Backend<H> {
     fn disconnect(&mut self, id: LinkId) {
         if let Ok(slot) = self.slot(id) {
             let mut link = self.links[slot].take().unwrap();
-            link.closing = true;
-            link.early = VecDeque::new();
-            self.send_disconnect(&mut link);
+            if !link.closing {
+                link.closing = true;
+                link.early = VecDeque::new();
+                self.send_disconnect(&mut link);
+            }
             self.links[slot] = Some(link);
         }
     }

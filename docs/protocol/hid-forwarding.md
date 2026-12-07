@@ -12,6 +12,7 @@ Firmware compiles each Bluetooth HID report map independently, forwarding keyboa
 - **Relative Volume (`0x00E0`)**: Occupies field 6 (payload offset 20, logical range `-1..1`). Nonzero contributions reduce to direction (`-1` or `+1`) before clamping to `-1..1` without building a backlog of steps.
 - **Errors and suspend**: Truncated reports are rejected without mutating held state; bounded trailing padding is ignored. During USB suspend or unconfigured state, input switches to current-state tracking: on resume, currently held controls and latest absolute axes publish while stale motion and taps are discarded.
 - **Unsupported syntax**: HID delimiters, reserved long items, and Buffered Bytes fields are unsupported; malformed descriptors fail profile setup explicitly. BLE keeps up to 3 separate HID service maps.
+- **Bonded BLE forwarding**: On a bonded BLE connection, input can reach USB once the adapter knows the reporting handle's mapping and loads the device's assigned profiles, even if other HID notifications are still enabling. When a saved layout has only matching primary service ranges and no working Service Changed subscription, the adapter checks the incoming report's live binding before forwarding it early. Saved report maps are rechecked in the background.
 
 Report decoding follows [USB HID 1.11](https://www.usb.org/sites/default/files/hid1_11.pdf) and [USB HID Usage Tables 1.7](https://usb.org/sites/default/files/hut1_7.pdf).
 

@@ -398,6 +398,11 @@ pub struct Device {
     rapid_drops: u32,
 }
 impl Device {
+    pub(crate) fn usb_active(&self) -> bool {
+        self.state == ConnectionState::Connected
+            || (self.state == ConnectionState::Connecting && self.live.is_some())
+    }
+
     pub fn new(policy: &Policy) -> Self {
         Self {
             id: policy.id,
