@@ -129,22 +129,40 @@ fn main() {
     let client = std::fs::read_to_string(&gatt).expect("read BTstack GATT client");
     let run_point = "static bool gatt_client_run_for_gatt_client(gatt_client_t * gatt_client){\n";
     let send_point = "    // check MTU for writes\n";
+    let error_point = "            att_status = packet[4];\n            switch (att_status) {";
     assert_eq!(client.matches(run_point).count(), 1);
     assert_eq!(client.matches(send_point).count(), 1);
-    let guarded = output.join("gatt_client.c");
+    assert_eq!(client.matches(error_point).count(), 1);
+    let gatt_copy = output.join("gatt_client.c");
     std::fs::write(
-        &guarded,
+        &gatt_copy,
         client
             .replace(run_point, concat!(include_str!("c/gatt_cache_guard.inc"), "\n",
                 "static bool gatt_client_run_for_gatt_client(gatt_client_t * gatt_client){\n"))
             .replace(
                 send_point,
                 "    if (cordial_cancel_stale_request(gatt_client)) return false;\n\n    // check MTU for writes\n",
+            )
+            .replace(
+                error_point,
+                r#"            att_status = packet[4];
+            // An unsupported Exchange MTU request leaves the fixed bearer at the default MTU.
+            if (gatt_client->bearer_type == ATT_BEARER_UNENHANCED_LE &&
+                gatt_client->mtu_state == SENT_MTU_EXCHANGE && size == 5u &&
+                packet[1] == ATT_EXCHANGE_MTU_REQUEST && little_endian_read_16(packet, 2) == 0u &&
+                att_status == ATT_ERROR_REQUEST_NOT_SUPPORTED){
+                gatt_client->mtu = ATT_DEFAULT_MTU;
+                gatt_client->mtu_state = MTU_EXCHANGED;
+                emit_gatt_mtu_exchanged_result_event(gatt_client, gatt_client->mtu);
+                gatt_client_notify_can_send_query(gatt_client);
+                break;
+            }
+            switch (att_status) {"#,
             ),
     )
-    .expect("write BTstack client with its send guard");
+    .expect("write generated BTstack GATT client");
     println!("cargo:rerun-if-changed={}", gatt.display());
-    build.include(source.join("src/ble")).file(guarded);
+    build.include(source.join("src/ble")).file(gatt_copy);
     if classic {
         build.define("ENABLE_CLASSIC", None);
         println!(

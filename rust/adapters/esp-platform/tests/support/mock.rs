@@ -71,12 +71,14 @@ pub struct State {
     pub connects: usize,
     pub cancels: usize,
     pub terminates: Vec<u16>,
+    pub resets: Vec<i32>,
     pub intervals: Vec<u16>,
     pub updates: Vec<(u16, u16)>,
     pub whitelist: Vec<ble_addr_t>,
     pub connections: Vec<Connection>,
     pub queue: VecDeque<Box<Command>>,
     pub timers: HashMap<usize, (bool, u32)>,
+    timer_callbacks: HashMap<usize, ble_npl_event_fn>,
     pub events: Vec<(Event, Vec<u8>)>,
 }
 thread_local! { pub static STATE: RefCell<State> = RefCell::new(State::default()); }
@@ -258,7 +260,14 @@ pub unsafe fn ble_gap_security_initiate(conn_handle: u16) -> ::core::ffi::c_int 
 pub unsafe fn ble_gap_terminate(conn_handle: u16, hci_reason: u8) -> ::core::ffi::c_int {
     with(|s| {
         s.terminates.push(conn_handle);
-        s.terminate_status
+        if s.connections
+            .iter()
+            .any(|c| c.desc.conn_handle == conn_handle)
+        {
+            s.terminate_status
+        } else {
+            BLE_HS_ENOTCONN as i32
+        }
     })
 }
 pub unsafe fn ble_gap_update_params(
@@ -617,8 +626,19 @@ pub unsafe fn npl_freertos_callout_init(
 ) -> ::core::ffi::c_int {
     with(|s| {
         s.timers.insert(co as usize, (false, 0));
+        s.timer_callbacks.insert(co as usize, ev_cb);
     });
     0
+}
+pub fn fire_timer(key: usize) {
+    let callback = with(|s| {
+        let (active, deadline) = s.timers.get_mut(&key).unwrap();
+        assert!(*active);
+        *active = false;
+        s.now = *deadline;
+        s.timer_callbacks[&key].unwrap()
+    });
+    unsafe { callback(std::ptr::null_mut()) };
 }
 pub unsafe fn npl_freertos_callout_is_active(co: *mut ble_npl_callout) -> bool {
     with(|s| s.timers.get(&(co as usize)).is_some_and(|t| t.0))

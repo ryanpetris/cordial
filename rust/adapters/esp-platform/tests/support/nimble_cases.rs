@@ -20,6 +20,12 @@ fn pass() {
     mock::with(|s| s.scheduled = false);
     unsafe { process_commands(ptr::null_mut()) };
 }
+fn expire_radio_wake() {
+    let key = with_host(|h| &*h.radio_wake.0 as *const _ as usize);
+    mock::fire_timer(key);
+    mock::with(|s| assert!(s.scheduled));
+    pass();
+}
 fn list(fast: &[bool]) {
     let mut c = Command {
         kind: RECONNECT as u8,
@@ -173,6 +179,7 @@ fn pairing_and_closing_links_hold_capacity() {
             })
         });
     }
+    pass();
     with_host(|h| {
         h.command(&Command {
             kind: CONNECT as u8,
@@ -180,7 +187,7 @@ fn pairing_and_closing_links_hold_capacity() {
             ..Default::default()
         });
         assert!(h.by_token(99).is_none());
-        h.links[0].started = true;
+        assert!(h.links[0].started);
         h.fail(0, Error::Connection);
         assert!(h.links[0].closing);
         h.command(&Command {
@@ -189,8 +196,9 @@ fn pairing_and_closing_links_hold_capacity() {
             ..Default::default()
         });
         assert!(h.by_token(100).is_none());
-        h.links[0].started = false;
-        h.fail(0, Error::Connection);
+    });
+    finish_create(sys::BLE_HS_EAPP as i32);
+    with_host(|h| {
         h.command(&Command {
             kind: CONNECT as u8,
             token: 101,
@@ -242,13 +250,22 @@ fn accept_list_serializes_scan_manual_connect_and_incoming_admission() {
     let count = mock::with(|s| s.connects);
     unsafe {
         incoming_expired(ptr::null_mut());
+    }
+    mock::with(|s| assert!(s.terminates.is_empty()));
+    mock::with(|s| s.terminate_status = sys::BLE_HS_EBUSY as i32);
+    let key = with_host(|h| &*h.incoming_timeout.0 as *const _ as usize);
+    mock::fire_timer(key);
+    unsafe {
         incoming_expired(ptr::null_mut());
     }
     pass();
     mock::with(|s| {
         assert_eq!(s.connects, count);
-        assert_eq!(s.terminates, [42, 42]);
+        assert_eq!(s.terminates, [42]);
+        s.terminate_status = 0;
     });
+    expire_radio_wake();
+    mock::with(|s| assert_eq!(s.terminates, [42, 42]));
     drop_handle(42, 0);
     pass();
     with_host(|h| assert!(h.auto_active));
@@ -494,27 +511,170 @@ fn adopted_reserve_rejects_repeat_pairing_and_authentication_failure() {
     });
     mock::with(|s| assert_eq!(s.terminates, [42]));
 }
-#[test]
-fn encryption_failure_never_publishes_connected() {
-    let _guard = setup();
-    resident(0, 42, 12, false);
+fn encryption_failure(handle: u16) {
     let mut event = sys::ble_gap_event {
         type_: sys::BLE_GAP_EVENT_ENC_CHANGE as u8,
         ..Default::default()
     };
-    event.__bindgen_anon_1.enc_change.conn_handle = 42;
+    event.__bindgen_anon_1.enc_change.conn_handle = handle;
     event.__bindgen_anon_1.enc_change.status = 0x205;
     unsafe { gap(&mut event, ptr::null_mut()) };
+}
+#[test]
+fn refused_encryption_teardown_retries_without_peer_or_host_activity() {
+    let _guard = setup();
+    resident(0, 42, 12, false);
+    resident(1, 10, 12, false);
+    mock::with(|s| s.terminate_status = sys::BLE_HS_EBUSY as i32);
+    encryption_failure(42);
     with_host(|h| assert!(!h.links[0].secure && h.links[0].closing));
-    mock::with(|s| assert!(!s.events.iter().any(|(e, _)| u32::from(e.kind) == CONNECTED)));
-    drop_handle(42, 0x205);
+    mock::with(|s| assert!(s.scheduled));
+    pass();
+    // A queued wake before the retry deadline cannot resubmit the close.
+    unsafe { wake(ptr::null_mut()) };
+    pass();
     mock::with(|s| {
+        assert_eq!(s.terminates, [42]);
+        s.terminate_status = 0;
+    });
+    expire_radio_wake();
+    pass();
+    with_host(|h| assert!(h.links[0].closing && !h.radio_wake.active()));
+    mock::with(|s| {
+        assert_eq!(s.terminates, [42, 42]);
+        assert!(s.events.is_empty() && s.resets.is_empty());
+    });
+    drop_handle(42, 0x205);
+    with_host(|h| assert!(h.by_handle(42).is_none() && !h.links[1].closing));
+    mock::with(|s| {
+        assert_eq!(s.connections[0].desc.conn_handle, 10);
         assert!(
             s.events
                 .iter()
                 .any(|(e, _)| u32::from(e.kind) == DISCONNECTED && e.code == Error::Auth as u8)
         )
     });
+}
+#[test]
+fn a_late_connect_does_not_offer_a_link_already_terminating() {
+    let _guard = setup();
+    list(&[true]);
+    pass();
+    hci_complete(42, 6);
+    pass();
+    let deadline = with_host(|h| h.create_deadline);
+    mock::with(|s| s.now = deadline);
+    pass();
+    connected_event(42);
+    with_host(|h| assert_eq!(h.incoming.handle, NONE));
+    mock::with(|s| assert_eq!(s.terminates, [42]));
+}
+#[test]
+fn failed_completion_of_a_live_disconnect_requests_one_reset() {
+    for cordial_requested in [true, false] {
+        let _guard = setup();
+        resident(0, 42, 12, false);
+        if cordial_requested {
+            encryption_failure(42);
+        }
+        let mut event = sys::ble_gap_event {
+            type_: sys::BLE_GAP_EVENT_TERM_FAILURE as u8,
+            ..Default::default()
+        };
+        event.__bindgen_anon_1.term_failure.status = 0x20c;
+        event.__bindgen_anon_1.term_failure.conn_handle = 10;
+        unsafe { gap(&mut event, ptr::null_mut()) };
+        mock::with(|s| assert!(s.resets.is_empty()));
+        event.__bindgen_anon_1.term_failure.conn_handle = 42;
+        unsafe { gap(&mut event, ptr::null_mut()) };
+        unsafe { gap(&mut event, ptr::null_mut()) };
+        mock::with(|s| {
+            assert_eq!(s.terminates.len(), usize::from(cordial_requested));
+            assert_eq!(s.resets, [sys::BLE_HS_ECONTROLLER as i32]);
+        });
+    }
+}
+#[test]
+fn a_disconnect_before_the_retry_preserves_a_new_owner_of_the_handle() {
+    let _guard = setup();
+    resident(0, 42, 12, false);
+    mock::with(|s| s.terminate_status = sys::BLE_HS_EBUSY as i32);
+    encryption_failure(42);
+    pass();
+    drop_handle(42, 0);
+    resident(1, 42, 12, false);
+    mock::with(|s| s.now = 250);
+    unsafe { wake(ptr::null_mut()) };
+    pass();
+    with_host(|h| assert!(!h.links[1].closing));
+    mock::with(|s| {
+        assert_eq!(s.terminates, [42]);
+        assert!(s.resets.is_empty());
+    });
+}
+#[test]
+fn persistent_teardown_refusal_requests_one_nimble_reset() {
+    let _guard = setup();
+    resident(0, 42, 12, false);
+    resident(1, 10, 12, false);
+    mock::with(|s| s.terminate_status = sys::BLE_HS_EBUSY as i32);
+    encryption_failure(42);
+    pass();
+    for deadline in [250, 750, 1750] {
+        mock::with(|s| assert!(s.resets.is_empty()));
+        expire_radio_wake();
+        mock::with(|s| assert_eq!(s.now, deadline));
+    }
+    pass();
+    mock::with(|s| {
+        assert_eq!(s.terminates, [42, 42, 42, 42]);
+        assert_eq!(s.resets, [sys::BLE_HS_ECONTROLLER as i32]);
+        assert_eq!(s.connections.len(), 2);
+        assert!(s.events.is_empty());
+    });
+    with_host(|h| assert!(!h.synced && h.links[0].closing && !h.links[1].closing));
+    drop_handle(42, sys::BLE_HS_ECONTROLLER as i32);
+    drop_handle(10, sys::BLE_HS_ECONTROLLER as i32);
+    unsafe { reset(sys::BLE_HS_ECONTROLLER as i32) };
+    mock::with(|s| assert!(s.timers.values().all(|t| !t.0)));
+    unsafe { synced() };
+    with_host(|h| assert!(h.synced && h.closes.iter().all(Option::is_none)));
+}
+#[test]
+fn teardown_retry_stops_for_gone_and_already_closing_handles() {
+    let _guard = setup();
+    for status in [sys::BLE_HS_ENOTCONN, sys::BLE_HS_EALREADY] {
+        resident(0, 42, 12, false);
+        mock::with(|s| s.terminate_status = sys::BLE_HS_EBUSY as i32);
+        encryption_failure(42);
+        pass();
+        mock::with(|s| {
+            s.terminate_status = status as i32;
+            if status == sys::BLE_HS_ENOTCONN {
+                s.connections.clear();
+            }
+        });
+        expire_radio_wake();
+        with_host(|h| {
+            assert_eq!(
+                h.by_handle(42),
+                (status == sys::BLE_HS_EALREADY).then_some(0)
+            );
+            assert!(!h.radio_wake.active());
+        });
+        if status == sys::BLE_HS_EALREADY {
+            drop_handle(42, 0);
+        }
+    }
+    // The handle can be reused by another link after GAP confirms disconnect.
+    resident(1, 42, 12, false);
+    unsafe { wake(ptr::null_mut()) };
+    pass();
+    mock::with(|s| {
+        assert_eq!(s.terminates, [42, 42, 42, 42]);
+        assert!(s.resets.is_empty());
+    });
+    with_host(|h| assert!(!h.links[1].closing));
 }
 #[test]
 fn fastest_entitlement_and_fallback_follow_live_load_and_list() {
@@ -567,10 +727,10 @@ fn cancelled_direct_owner_keeps_capacity_until_gap_retires_it() {
     connected_event(13);
     pass();
     with_host(|h| {
-        assert!(h.links[0].closing && h.links[0].connection == 13 && h.radio_delay == 250)
+        assert!(h.links[0].closing && h.links[0].connection == 13 && h.radio_wake.active())
     });
     mock::with(|s| s.terminate_status = 0);
-    pass();
+    expire_radio_wake();
     drop_handle(13, 0);
     with_host(|h| assert!(h.by_token(7).is_none()));
     mock::with(|s| {

@@ -67,6 +67,7 @@ const _: () = {
 const NONE: u16 = sys::BLE_HS_CONN_HANDLE_NONE as u16;
 const CONNECTIONS: usize = sys::MYNEWT_VAL_BLE_MAX_CONNECTIONS as usize;
 const BOND_CAPACITY: usize = bonds::CAPACITY;
+const CLOSE_RETRY_MS: [u32; 3] = [250, 500, 1000];
 const _: () = assert!(sys::MYNEWT_VAL_BLE_GATTS != 0);
 const _: () = assert!(sys::MYNEWT_VAL_BLE_STATIC_TO_DYNAMIC == 0);
 const _: () = assert!(sys::MYNEWT_VAL_BLE_ENABLE_CONN_REATTEMPT == 0);
@@ -117,6 +118,12 @@ struct Incoming {
     attempt: u32,
     handle: u16,
     fast: bool,
+    deadline: u32,
+}
+struct Close {
+    handle: u16,
+    refusals: usize,
+    retry_at: Option<u32>,
 }
 enum SecurityAction {
     Start {
@@ -133,6 +140,7 @@ enum SecurityAction {
 struct Host {
     security: [Option<SecurityAction>; CONNECTIONS],
     links: [Link; CONNECTIONS],
+    closes: [Option<Close>; CONNECTIONS],
     scan_id: u64,
     running_scan: u64,
     synced: bool,
@@ -411,14 +419,6 @@ fn live(peer: &sys::ble_addr_t) -> bool {
     let mut desc = sys::ble_gap_conn_desc::default();
     unsafe { sys::ble_gap_conn_find_by_addr(peer, &mut desc) == 0 }
 }
-fn terminate(handle: u16) -> i32 {
-    unsafe {
-        sys::ble_gap_terminate(
-            handle,
-            sys::ble_error_codes_BLE_ERR_REM_USER_CONN_TERM as u8,
-        )
-    }
-}
 fn cancel_accepted(status: i32) -> bool {
     [
         0,
@@ -476,6 +476,7 @@ impl Host {
         Ok(Host {
             security: std::array::from_fn(|_| None),
             links: std::array::from_fn(|_| Link::default()),
+            closes: std::array::from_fn(|_| None),
             scan_id: 0,
             running_scan: 0,
             synced: false,
@@ -491,6 +492,7 @@ impl Host {
                 attempt: 0,
                 handle: NONE,
                 fast: false,
+                deadline: 0,
             },
             next_attempt: 0,
             auto_attempt: 0,
@@ -549,12 +551,16 @@ impl Host {
     }
     fn fail(&mut self, index: usize, code: Error) {
         let l = &mut self.links[index];
+        if l.closing {
+            return;
+        }
         if l.connection != NONE || l.started {
             // Keep the owner until GAP retires its initiation or connection.
             l.error = code as u8;
             l.closing = true;
             if l.connection != NONE {
-                terminate(l.connection);
+                let handle = l.connection;
+                self.close(handle);
             } else {
                 unsafe { sys::ble_gap_conn_cancel() };
             }
@@ -669,33 +675,132 @@ impl Host {
         self.wake_retry();
     }
     fn update_wake(&mut self, refused: bool) {
-        if !refused {
-            if self.radio_delay != 0 {
-                self.radio_wake.stop();
-            }
+        if !self.synced {
             self.radio_delay = 0;
+            self.radio_wake.stop();
+            return;
+        }
+        self.radio_delay = if refused {
+            radio::backoff(self.radio_delay)
         } else {
-            self.radio_delay = radio::backoff(self.radio_delay);
-            self.radio_wake.reset(ticks(self.radio_delay));
+            0
+        };
+        let current = now();
+        let close_delay = self
+            .closes
+            .iter()
+            .flatten()
+            .filter_map(|c| c.retry_at)
+            .map(|at| {
+                if radio::due(current, at) {
+                    1
+                } else {
+                    at.wrapping_sub(current)
+                }
+            })
+            .min();
+        let delay = close_delay
+            .into_iter()
+            .chain(refused.then(|| ticks(self.radio_delay)))
+            .min();
+        if let Some(delay) = delay {
+            if self.radio_wake.reset(delay) != 0 && close_delay.is_some() {
+                self.reset_radio();
+            }
+        } else if self.radio_wake.active() {
+            self.radio_wake.stop();
+        }
+    }
+    fn close_index(&self, handle: u16) -> Option<usize> {
+        self.closes
+            .iter()
+            .position(|c| c.as_ref().is_some_and(|c| c.handle == handle))
+    }
+    fn close(&mut self, handle: u16) {
+        if !self.synced || self.close_index(handle).is_some() {
+            return;
+        }
+        let Some(i) = self.closes.iter().position(Option::is_none) else {
+            if connection(handle).is_ok() {
+                self.reset_radio();
+            }
+            return;
+        };
+        self.closes[i] = Some(Close {
+            handle,
+            refusals: 0,
+            retry_at: None,
+        });
+        self.try_close(i);
+        if self.closes[i]
+            .as_ref()
+            .is_some_and(|c| c.retry_at.is_some())
+        {
+            schedule();
+        }
+    }
+    fn close_unowned(&mut self, handle: u16) {
+        if self.by_handle(handle).is_none() && self.incoming.handle != handle {
+            self.close(handle);
+        }
+    }
+    fn try_close(&mut self, i: usize) {
+        let close = self.closes[i].as_mut().unwrap();
+        let handle = close.handle;
+        let status = unsafe {
+            sys::ble_gap_terminate(
+                handle,
+                sys::ble_error_codes_BLE_ERR_REM_USER_CONN_TERM as u8,
+            )
+        };
+        close.retry_at = None;
+        match status as u32 {
+            0 | sys::BLE_HS_EALREADY => {}
+            sys::BLE_HS_ENOTCONN => {
+                self.disconnected(handle, status);
+                schedule();
+            }
+            _ => {
+                if let Some(&delay) = CLOSE_RETRY_MS.get(close.refusals) {
+                    close.refusals += 1;
+                    close.retry_at = Some(now().wrapping_add(ticks(delay)));
+                } else {
+                    self.reset_radio();
+                }
+            }
+        }
+    }
+    fn reset_radio(&mut self) {
+        // Let NimBLE retire the live ACLs and resynchronize the controller.
+        if self.synced {
+            self.synced = false;
+            unsafe { sys::ble_hs_sched_reset(sys::BLE_HS_ECONTROLLER as i32) };
         }
     }
     fn reject_incoming(&mut self) {
         if self.incoming.handle == NONE {
             return;
         }
-        let status = terminate(self.incoming.handle);
         self.incoming.attempt = 0;
-        if status == sys::BLE_HS_ENOTCONN as i32 {
-            self.incoming.handle = NONE;
-            self.auto_consumed = false;
-            schedule();
-        } else {
-            self.incoming_timeout.reset(ticks(5000));
-        }
+        self.incoming_timeout.stop();
+        self.close(self.incoming.handle);
     }
     fn reconcile(&mut self) -> bool {
         if !self.synced {
             return false;
+        }
+        let current = now();
+        for i in 0..CONNECTIONS {
+            if self.closes[i]
+                .as_ref()
+                .and_then(|c| c.retry_at)
+                .is_some_and(|at| radio::due(current, at))
+            {
+                self.try_close(i);
+                if !self.synced {
+                    return false;
+                }
+            }
         }
         let direct = self.started();
         let owner = self.auto_active || direct.is_some();
@@ -730,8 +835,7 @@ impl Host {
                     self.create_timeout.stop();
                 }
             }
-            refused |= ![0, sys::BLE_HS_EALREADY as i32, sys::BLE_HS_ENOTCONN as i32]
-                .contains(&terminate(handle));
+            self.close(handle);
         }
         if !waiting && (self.create_waiting || !busy && self.create_timeout.active()) {
             self.create_timeout.stop();
@@ -988,6 +1092,40 @@ impl Host {
         });
         self.links[i] = Link::default();
     }
+    fn disconnected(&mut self, handle: u16, reason: i32) {
+        if let Some(i) = self.close_index(handle) {
+            self.closes[i] = None;
+        }
+        if self.incoming.handle == handle {
+            self.incoming.attempt = 0;
+            self.incoming.handle = NONE;
+            self.auto_consumed = false;
+            self.incoming_timeout.stop();
+            self.budget_changed();
+        }
+        let Some(i) = self.by_handle(handle) else {
+            return;
+        };
+        self.finish_lengthening(i);
+        self.budget_changed();
+        let l = &self.links[i];
+        let mut code = if l.closing {
+            l.error
+        } else {
+            Error::Connection as u8
+        };
+        // A peer can reject stored keys before it reports an encryption result.
+        if !l.reported
+            && code == Error::Connection as u8
+            && radio::security_error(reason) == Error::Auth
+        {
+            code = Error::Auth as u8;
+        }
+        if !inventory(None) {
+            code = Error::Storage as u8;
+        }
+        self.retire(i, code);
+    }
 }
 impl Host {
     fn security_ready(&mut self, i: usize) {
@@ -1037,11 +1175,20 @@ impl Host {
         emit(e);
     }
     fn connected(&mut self, i: usize) {
-        let l = &mut self.links[i];
-        if l.closing {
-            terminate(l.connection);
+        let handle = self.links[i].connection;
+        if !self.synced {
+            self.fail(i, Error::Radio);
             return;
         }
+        if self.links[i].closing {
+            self.close(handle);
+            return;
+        }
+        if self.close_index(handle).is_some() {
+            self.fail(i, Error::Connection);
+            return;
+        }
+        let l = &mut self.links[i];
         if unsafe {
             sys::ble_gattc_exchange_mtu(
                 l.connection,
@@ -1093,7 +1240,7 @@ pub(crate) unsafe extern "C" fn auto_gap(event: *mut sys::ble_gap_event, arg: *m
         {
             let connected = unsafe { e.__bindgen_anon_1.connect };
             if connected.status == 0 {
-                terminate(connected.conn_handle);
+                h.close_unowned(connected.conn_handle);
             }
             schedule();
             return true;
@@ -1200,7 +1347,12 @@ fn dispatch(h: &mut Host, e: &mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
                 if c.status == 0 {
                     h.clear_retry();
                     match connection(c.conn_handle) {
-                        Ok(desc) if expected && h.incoming.attempt == 0 => {
+                        Ok(desc)
+                            if h.synced
+                                && expected
+                                && h.incoming.handle == NONE
+                                && h.close_index(c.conn_handle).is_none() =>
+                        {
                             h.next_attempt = h.next_attempt.wrapping_add(1).max(1);
                             h.incoming.attempt = h.next_attempt;
                             h.incoming.handle = c.conn_handle;
@@ -1212,7 +1364,12 @@ fn dispatch(h: &mut Host, e: &mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
                                 })
                                 .is_some_and(|i| h.reconnect_fast[i]);
                             h.auto_consumed = true;
-                            h.incoming_timeout.reset(ticks(5000));
+                            let delay = ticks(5000);
+                            h.incoming.deadline = now().wrapping_add(delay);
+                            if h.incoming_timeout.reset(delay) != 0 {
+                                h.reject_incoming();
+                                return 0;
+                            }
                             emit(Event {
                                 number: h.incoming.attempt,
                                 peer: peer(desc.peer_id_addr),
@@ -1220,7 +1377,7 @@ fn dispatch(h: &mut Host, e: &mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
                             });
                         }
                         _ => {
-                            terminate(c.conn_handle);
+                            h.close_unowned(c.conn_handle);
                         }
                     }
                 } else if !h.defer_auto(c.status)
@@ -1235,7 +1392,7 @@ fn dispatch(h: &mut Host, e: &mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
             }
             let Some(i) = direct else {
                 if c.status == 0 {
-                    terminate(c.conn_handle);
+                    h.close_unowned(c.conn_handle);
                 }
                 schedule();
                 return 0;
@@ -1254,6 +1411,13 @@ fn dispatch(h: &mut Host, e: &mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
             }
             schedule();
         }
+        sys::BLE_GAP_EVENT_TERM_FAILURE => {
+            let handle = unsafe { e.__bindgen_anon_1.term_failure.conn_handle };
+            if connection(handle).is_ok() {
+                // NimBLE keeps the ACL marked terminating after a failed completion.
+                h.reset_radio();
+            }
+        }
         sys::BLE_GAP_EVENT_DISCONNECT => {
             let d = unsafe { &e.__bindgen_anon_1.disconnect };
             schedule();
@@ -1265,40 +1429,8 @@ fn dispatch(h: &mut Host, e: &mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
                 if h.links[i].closing {
                     h.retire(i, h.links[i].error);
                 }
-                return 0;
             }
-            if h.incoming.handle == d.conn.conn_handle {
-                h.incoming.attempt = 0;
-                h.incoming.handle = NONE;
-                h.auto_consumed = false;
-                h.incoming_timeout.stop();
-                h.budget_changed();
-            }
-            let Some(i) = h.by_handle(d.conn.conn_handle) else {
-                return 0;
-            };
-            h.finish_lengthening(i);
-            h.budget_changed();
-            let l = &h.links[i];
-            let mut code = if l.error != 0 {
-                l.error
-            } else if l.closing {
-                Error::Ok as u8
-            } else {
-                Error::Connection as u8
-            };
-            // A peer can reject stored keys by disconnecting before it
-            // reports an encryption result.
-            if !l.reported
-                && code == Error::Connection as u8
-                && radio::security_error(d.reason) == Error::Auth
-            {
-                code = Error::Auth as u8;
-            }
-            if !inventory(None) {
-                code = Error::Storage as u8;
-            }
-            h.retire(i, code);
+            h.disconnected(d.conn.conn_handle, d.reason);
         }
         sys::BLE_GAP_EVENT_CONN_UPDATE => {
             let c = unsafe { e.__bindgen_anon_1.conn_update };
@@ -2352,7 +2484,11 @@ fn process_queued_commands(c: &mut Command) {
         }
         h.update_wake(refused);
         // HCI can install an ACL before GAP finishes feature exchange.
-        if !h.create_timeout.active() && conn_active() && (h.auto_active || h.started().is_some()) {
+        if h.synced
+            && !h.create_timeout.active()
+            && conn_active()
+            && (h.auto_active || h.started().is_some())
+        {
             h.create_timeout.reset(ticks(1000));
         }
     });
@@ -2362,7 +2498,11 @@ unsafe extern "C" fn wake(_: *mut sys::ble_npl_event) {
     schedule();
 }
 unsafe extern "C" fn incoming_expired(_: *mut sys::ble_npl_event) {
-    with_host(Host::reject_incoming);
+    with_host(|h| {
+        if h.incoming.attempt != 0 && radio::due(now(), h.incoming.deadline) {
+            h.reject_incoming();
+        }
+    });
 }
 unsafe extern "C" fn retry_expired(_: *mut sys::ble_npl_event) {
     with_host(|h| {
@@ -2403,6 +2543,7 @@ unsafe extern "C" fn reset(_: i32) {
     with_host(|h| {
         h.synced = false;
         h.security.fill_with(|| None);
+        h.closes.fill_with(|| None);
         h.scan_id = 0;
         h.running_scan = 0;
         h.scan_unresolved = false;

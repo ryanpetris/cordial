@@ -181,12 +181,19 @@ impl Fixture {
         self.encrypted_mtu(handle, 64);
     }
     pub fn encrypted_mtu(&self, handle: u16, mtu: u16) {
+        self.encrypt(handle);
+        self.exchange_mtu(handle, mtu);
+    }
+    pub fn encrypt(&self, handle: u16) {
         self.until(0x2019);
         self.status(0x2019, 0);
         self.receive(&[8, 4, 0, handle as u8, (handle >> 8) as u8, 1]);
-        self.exchange_mtu(handle, mtu);
     }
     pub fn exchange_mtu(&self, handle: u16, mtu: u16) {
+        self.take_mtu_request(handle);
+        self.acl(handle, 4, &[3, mtu as u8, (mtu >> 8) as u8]);
+    }
+    pub fn take_mtu_request(&self, handle: u16) {
         for sequence in 0..100 {
             self.poll();
             let Some(packet) = common::take(self.io) else {
@@ -201,9 +208,11 @@ impl Fixture {
                 common::reply(self.io, opcode, sequence);
                 continue;
             }
+            assert_eq!(bytes.len(), 11);
+            assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]) & 0x0fff, handle);
             assert_eq!(&bytes[6..9], &[4, 0, 2]);
+            assert!(u16::from_le_bytes([bytes[9], bytes[10]]) >= 23);
             self.receive(&[0x13, 5, 1, handle as u8, (handle >> 8) as u8, 1, 0]);
-            self.acl(handle, 4, &[3, mtu as u8, (mtu >> 8) as u8]);
             return;
         }
         panic!("MTU exchange");

@@ -44,7 +44,7 @@ Each supported transport reserves one extra native bond entry for pairing, while
 
 #### BTstack
 
-BTstack opens BLE connections at 7.5 ms and never requests an interval change after a link opens. Pairing or re-encryption waits 300 ms when another BLE link is already open.
+BTstack opens BLE connections at 7.5 ms and never requests an interval change after a link opens. Pairing or re-encryption waits 300 ms when another BLE link is already open. If a BLE device answers Exchange MTU with ATT Request Not Supported, BTstack continues HID setup using the default 23-byte LE ATT MTU.
 
 When a connected device makes a valid request for an interval range over the Link Layer or L2CAP, BTstack offers the controller the two shortest requested intervals. A controller that accepts the update applies the longer of the two, 1.25 ms above the shortest. BTstack passes a single-interval request to the controller unchanged. In both cases, BTstack keeps the requested latency and supervision timeout. The controller can still refuse an update, and the link then keeps its timing.
 
@@ -65,7 +65,7 @@ A direct connection opens at the device's default. An accept-list connection ope
 
 After a resource refusal, a direct connection retries at once at the next longer interval and fails if 30 ms is refused. A direct connection whose link drops before it is established retries at once, for as long as the connection attempt lasts. After a resource refusal, an automatic reconnect keeps current connections, retains the eligible peers, and retries at the next longer interval, staying at 30 ms. An automatic reconnect that fails for any other reason, including a link that drops before it is established, retries at the same interval. Automatic reconnect retries back off from 250 ms to at most 4 s. A successful connection resets the backoff. When a link closes or a link's interval increases, the adapter clears the longer retry interval and wakes the retry early. A change to the eligible list clears the longer retry interval without ending the current delay. If a new link does not finish its initial exchange within 5 s of forming, the adapter closes it.
 
-When the radio refuses a scan start or stop, a cancellation, or a disconnection, the adapter retries it after 250 ms, doubling to at most 4 s. Open connections are unaffected. Retry state lives in RAM.
+When the radio refuses a scan start, scan stop, or cancellation, the adapter retries after 250 ms, doubling to at most 4 s, without affecting open connections. When the radio refuses to start a disconnection, the adapter retries on its own timer after 250 ms, 500 ms, and 1 s without needing other device activity. If all three retries fail, the adapter resets the radio. It also resets the radio if the controller accepts a disconnect and later reports that it failed on a live link. A radio reset closes all links. Saved devices can reconnect when the radio is ready. Retry state lives in RAM.
 
 When a device asks for a timing change:
 

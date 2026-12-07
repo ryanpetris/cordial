@@ -11,6 +11,7 @@ pub const BLE_GAP_EVENT_CONN_UPDATE: u32 = 3;
 pub const BLE_GAP_EVENT_CONN_UPDATE_REQ: u32 = 4;
 pub const BLE_GAP_EVENT_DISC: u32 = 7;
 pub const BLE_GAP_EVENT_DISCONNECT: u32 = 1;
+pub const BLE_GAP_EVENT_TERM_FAILURE: u32 = 6;
 pub const BLE_GAP_EVENT_DISC_COMPLETE: u32 = 8;
 pub const BLE_GAP_EVENT_ENC_CHANGE: u32 = 10;
 pub const BLE_GAP_EVENT_L2CAP_UPDATE_REQ: u32 = 5;
@@ -1854,6 +1855,10 @@ pub unsafe fn ble_gap_security_initiate(conn_handle: u16) -> ::core::ffi::c_int 
 }
 pub unsafe fn ble_gap_terminate(conn_handle: u16, hci_reason: u8) -> ::core::ffi::c_int {
     unsafe { crate::mock::ble_gap_terminate(conn_handle, hci_reason) }
+}
+pub const BLE_HS_ECONTROLLER: u32 = 12;
+pub unsafe fn ble_hs_sched_reset(reason: ::core::ffi::c_int) {
+    crate::mock::with(|s| s.resets.push(reason));
 }
 pub unsafe fn ble_gap_update_params(
     conn_handle: u16,
