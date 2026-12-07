@@ -2642,32 +2642,19 @@ fn saved_layouts_are_supplied_to_reconnections() {
 }
 
 #[test]
-fn inherited_hashless_layout_needs_fresh_discovery_before_reuse() {
+fn a_saved_hashless_ble_layout_is_supplied_after_reboot() {
     let mut t = Test::new(true);
     let peer = saved_ble(&mut t);
-    let old = monitored_ble_layout(0x22);
-    let current = monitored_ble_layout(0x25);
-    put_layout(&mut t, &old);
+    let layout = monitored_ble_layout(0x22);
+    put_layout(&mut t, &layout);
     let mut t = Test::with(t.store, Radio::default(), build(false, None));
     t.event(Event::Incoming { attempt: 1, peer });
-    assert_eq!(t.radio.layouts, [None]);
-    assert_eq!(saved_layout(&t), Some(old));
+    assert_eq!(t.radio.layouts, [Some(layout.clone())]);
     let link = t.radio.connects[0].0;
     t.event(Event::Disconnected { link, error: None });
     t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
-    assert_eq!(t.radio.layouts, [None, None]);
-    let link = t.radio.connects[1].0;
-    t.event(Event::Connected {
-        link,
-        descriptors: descriptor(),
-        max_output: 255,
-        layout: Some(current.clone()),
-    });
-    block_on(t.app.save_all(&mut t.store, t.now));
-    assert_eq!(saved_layout(&t), Some(current.clone()));
-    t.event(Event::Disconnected { link, error: None });
-    t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
-    assert_eq!(t.radio.layouts, [None, None, Some(current)]);
+    assert_eq!(saved_layout(&t), Some(layout.clone()));
+    assert_eq!(t.radio.layouts, [Some(layout.clone()), Some(layout)]);
 }
 
 #[test]
@@ -2681,8 +2668,9 @@ fn uncacheable_discovery_removes_only_its_inherited_layout() {
             hash: Some(cordial_core::bluetooth::DatabaseHash([7; 16])),
             ..monitored_ble_layout(0x22)
         };
-        if retained {
-            put_layout(&mut t, &monitored_ble_layout(0x22));
+        let layout = retained.then(|| monitored_ble_layout(0x22));
+        if let Some(layout) = &layout {
+            put_layout(&mut t, layout);
         }
         t.store.records.insert(
             other_key,
@@ -2690,8 +2678,7 @@ fn uncacheable_discovery_removes_only_its_inherited_layout() {
         );
         let mut t = Test::with(t.store, Radio::default(), build(false, None));
         t.event(Event::Incoming { attempt: 1, peer });
-        assert_eq!(t.radio.layouts, [None]);
-        assert_eq!(saved_layout(&t).is_some(), retained);
+        assert_eq!(t.radio.layouts.as_slice(), std::slice::from_ref(&layout));
         let link = t.radio.connects[0].0;
         t.store.fail_remove = removal_fails.then_some(layout_key());
         t.event(Event::LayoutInvalidated { link });
@@ -2709,7 +2696,7 @@ fn uncacheable_discovery_removes_only_its_inherited_layout() {
             attempt: 2,
             peer: other,
         });
-        assert_eq!(t.radio.layouts, [None, Some(other_layout)]);
+        assert_eq!(t.radio.layouts, [layout, Some(other_layout)]);
         if removal_fails {
             t.event(Event::Disconnected { link, error: None });
             t.store.fail_remove = None;
@@ -3607,14 +3594,12 @@ fn interrupted_gatt_rediscovery_does_not_supply_the_old_layout() {
             error: Some(ErrorCode::ConnectionFailed),
         });
         t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
-        assert_eq!(t.radio.layouts, [None, Some(layout), None]);
-        if removal_fails {
-            assert!(saved_layout(&t).is_some());
-            let mut rebooted = Test::with(t.store, Radio::default(), build(false, None));
-            rebooted.event(Event::Incoming { attempt: 1, peer });
-            assert_eq!(rebooted.radio.layouts, [None]);
-            assert!(saved_layout(&rebooted).is_some());
-        }
+        assert_eq!(t.radio.layouts, [None, Some(layout.clone()), None]);
+
+        // A reboot loses the in-memory invalidation, but not a successful deletion.
+        let mut rebooted = Test::with(t.store, Radio::default(), build(false, None));
+        rebooted.event(Event::Incoming { attempt: 1, peer });
+        assert_eq!(rebooted.radio.layouts, [removal_fails.then_some(layout)]);
     }
 }
 

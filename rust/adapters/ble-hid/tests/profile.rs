@@ -1456,6 +1456,7 @@ fn mismatching_or_unreadable_confirmation_restarts_full_discovery() {
         }
         b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
         let events = drain(&mut b);
+        assert!(matches!(events[1], Event::LayoutInvalidated { link: LINK }));
         assert_connected(&events, Some(&layout_for(&state.borrow())));
         let mut discovery = DISCOVERY;
         if moved {

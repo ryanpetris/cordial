@@ -4047,11 +4047,7 @@ impl Application {
             self.remove_layout_id(id, store).await;
             return None;
         }
-        let layout = crate::layouts::load(store, id, transport).await?;
-        // A hashless file from an earlier boot may predate monitoring or have survived a
-        // failed deletion. Only a layout discovered and saved during this boot is trusted.
-        (transport == Transport::Classic || layout.hash.is_some() || d.validated_layout.is_some())
-            .then_some(layout)
+        crate::layouts::load(store, id, transport).await
     }
 
     /// Discards both copies of a link's unused layout.
