@@ -120,12 +120,31 @@ fn main() {
         "src/ble/att_db.c",
         "src/ble/att_dispatch.c",
         "src/ble/att_server.c",
-        "src/ble/gatt_client.c",
         "src/ble/sm.c",
     ] {
         println!("cargo:rerun-if-changed={}", source.join(path).display());
         build.file(source.join(path));
     }
+    let gatt = source.join("src/ble/gatt_client.c");
+    let client = std::fs::read_to_string(&gatt).expect("read BTstack GATT client");
+    let run_point = "static bool gatt_client_run_for_gatt_client(gatt_client_t * gatt_client){\n";
+    let send_point = "    // check MTU for writes\n";
+    assert_eq!(client.matches(run_point).count(), 1);
+    assert_eq!(client.matches(send_point).count(), 1);
+    let guarded = output.join("gatt_client.c");
+    std::fs::write(
+        &guarded,
+        client
+            .replace(run_point, concat!(include_str!("c/gatt_cache_guard.inc"), "\n",
+                "static bool gatt_client_run_for_gatt_client(gatt_client_t * gatt_client){\n"))
+            .replace(
+                send_point,
+                "    if (cordial_cancel_stale_request(gatt_client)) return false;\n\n    // check MTU for writes\n",
+            ),
+    )
+    .expect("write BTstack client with its send guard");
+    println!("cargo:rerun-if-changed={}", gatt.display());
+    build.include(source.join("src/ble")).file(guarded);
     if classic {
         build.define("ENABLE_CLASSIC", None);
         println!(

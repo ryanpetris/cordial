@@ -18,6 +18,9 @@ pub const RESTARTING: u32 = 16;
 pub const BOND_RESULT: u32 = 17;
 pub const INCOMING: u32 = 18;
 pub const INCLUDE: u32 = 19;
+pub const DATABASE_OUT_OF_SYNC: u32 = 20;
+pub const CACHE_CANDIDATE: u32 = 21;
+pub const CACHE_CHANGED: u32 = 22;
 pub const OK: u32 = 0;
 pub const BUSY: u32 = 1;
 pub const CAPACITY: u32 = 2;
@@ -93,6 +96,7 @@ pub(crate) struct Command {
     pub token: u32,
     pub request: u32,
     pub number: u32,
+    pub revision: u32,
     pub peer: Peer,
     pub start: u16,
     pub end: u16,
@@ -115,6 +119,7 @@ impl Default for Command {
             token: 0,
             request: 0,
             number: 0,
+            revision: 0,
             peer: Default::default(),
             start: 0,
             end: 0,
@@ -132,5 +137,5 @@ impl Default for Command {
         }
     }
 }
-pub(crate) use super::nimble::submit;
+pub(crate) use super::nimble::{acknowledge_change, forget_change, revision, submit, watch_change};
 pub use super::nimble::{bond_capacity, identity, promote, start};

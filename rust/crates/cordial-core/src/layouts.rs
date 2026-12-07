@@ -82,6 +82,24 @@ pub fn decode(bytes: &[u8]) -> Result<Layout, Error> {
     })
 }
 
+pub(crate) fn change_handle(layout: &Layout) -> Option<u16> {
+    layout
+        .table
+        .as_ref()?
+        .service_changed()
+        .map(|entry| entry.0)
+}
+
+pub(crate) async fn saved_change_handle<S: RecordStore>(
+    store: &mut S,
+    device: u64,
+) -> Result<Option<u16>, Error> {
+    let Some(bytes) = store.load_owned(key(device)).await? else {
+        return Ok(None);
+    };
+    Ok(change_handle(&decode(&bytes)?))
+}
+
 /// The device's saved layout when it is usable for `transport`. A file that
 /// does not decode or is unusable is removed.
 pub async fn load<S: RecordStore>(
@@ -101,25 +119,22 @@ pub async fn load<S: RecordStore>(
 
 /// Saves a usable layout, keeping the space reserved for maintenance and for
 /// pairing another device free. The store skips writing bytes equal to the
-/// saved file. A layout that is not saved removes the saved one, which no
-/// longer describes the device. Returns whether the layout was saved.
+/// saved file. Returns whether the layout was saved.
 pub async fn save<S: RecordStore>(
     store: &mut S,
     device: u64,
     transport: Transport,
     layout: &Layout,
 ) -> bool {
-    if layout.valid(transport)
-        && let Ok(bytes) = encode(layout)
-        && store.available().await.is_ok_and(|available| {
-            available >= crate::bonds::MAINTENANCE_BYTES + crate::bonds::PAIR_BYTES + bytes.len()
-        })
-        && store.save(key(device), &bytes).await.is_ok()
-    {
-        return true;
+    if !layout.valid(transport) {
+        return false;
     }
-    remove(store, device).await;
-    false
+    let Ok(bytes) = encode(layout) else {
+        return false;
+    };
+    store.available().await.is_ok_and(|available| {
+        available >= crate::bonds::MAINTENANCE_BYTES + crate::bonds::PAIR_BYTES + bytes.len()
+    }) && store.save(key(device), &bytes).await.is_ok()
 }
 
 /// A fingerprint of a layout's report maps. Layouts with equal maps differ at
@@ -135,6 +150,9 @@ pub fn maps(layout: &Layout) -> u64 {
     hash
 }
 
-pub async fn remove<S: RecordStore>(store: &mut S, device: u64) {
-    let _ = store.remove(key(device)).await;
+pub async fn remove<S: RecordStore>(store: &mut S, device: u64) -> bool {
+    matches!(
+        store.remove(key(device)).await,
+        Ok(()) | Err(Error::Missing)
+    )
 }

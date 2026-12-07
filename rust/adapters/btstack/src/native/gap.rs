@@ -80,6 +80,32 @@ pub(super) unsafe extern "C" fn gatt_callback(kind: u8, _: u16, p: *mut u8, len:
         }
     }
 }
+#[unsafe(no_mangle)]
+extern "C" fn cordial_btstack_gatt_stale(handle: u16) -> bool {
+    let owner = OWNER.load(Ordering::Acquire);
+    let Some(core) = (unsafe { owner.as_ref() }) else {
+        return false;
+    };
+    core.bindings.iter().enumerate().any(|(i, b)| {
+        let b = b.get();
+        b.handle == handle
+            && b.request.is_some()
+            && core.request_revisions[i].get() != core.fences[i].get().observed
+    })
+}
+
+pub(super) fn change_candidate(bytes: &[u8]) -> Option<u16> {
+    (bytes.len() >= 16
+        && matches!(
+            u32::from(bytes[0]),
+            sys::GATT_EVENT_NOTIFICATION | sys::GATT_EVENT_INDICATION
+        )
+        && word(bytes, 10) == 4
+        && word(bytes, 8) != 0
+        && cordial_ble_hid::native::service_changed(&bytes[12..16]))
+    .then(|| word(bytes, 8))
+}
+
 unsafe fn enqueue(kind: Kind, pointer: *mut u8, len: u16) {
     let core = unsafe { owner() };
     let bytes = unsafe { core::slice::from_raw_parts(pointer, usize::from(len)) };
@@ -115,9 +141,23 @@ unsafe fn enqueue(kind: Kind, pointer: *mut u8, len: u16) {
         .iter()
         .position(|b| handle != INVALID && b.get().handle == handle);
     let binding = slot.map_or(Binding::EMPTY, |i| core.bindings[i].get());
+    let secure = matches!(kind, Kind::Gatt)
+        && handle != INVALID
+        && unsafe { sys::gap_bonded(handle) && sys::gap_encryption_key_size(handle) >= 7 };
+    let mut change_revision = 0;
+    let mut change_control = false;
+    if secure && let Some((i, changed)) = slot.zip(change_candidate(bytes)) {
+        let mut fence = core.fences[i].get();
+        if let Some(revision) = fence.observe(changed) {
+            change_revision = revision;
+            core.fences[i].set(fence);
+        }
+        change_control = change_revision != 0 || !fence.watched();
+    }
     // HCI and SM callbacks carry ownership and security transitions. They drain
     // after each native dispatch and never compete with GATT data for space.
     if matches!(kind, Kind::Gatt)
+        && !change_control
         && u32::from(bytes[0]) != sys::GATT_EVENT_QUERY_COMPLETE
         && let Some(i) = slot
     {
@@ -157,11 +197,10 @@ unsafe fn enqueue(kind: Kind, pointer: *mut u8, len: u16) {
             return;
         }
     }
-    let secure = matches!(kind, Kind::Gatt)
-        && handle != INVALID
-        && unsafe { sys::gap_bonded(handle) && sys::gap_encryption_key_size(handle) >= 7 };
     let control = !scan
-        && (!matches!(kind, Kind::Gatt) || u32::from(bytes[0]) == sys::GATT_EVENT_QUERY_COMPLETE)
+        && (change_control
+            || !matches!(kind, Kind::Gatt)
+            || u32::from(bytes[0]) == sys::GATT_EVENT_QUERY_COMPLETE)
         && bytes.len() <= CONTROL_BYTES;
     #[cfg(feature = "classic")]
     let refresh_pending = matches!(kind, Kind::Hci)
@@ -184,6 +223,15 @@ unsafe fn enqueue(kind: Kind, pointer: *mut u8, len: u16) {
         // Native control callbacks drain after each dispatch. Each live link can
         // contribute security and teardown, with four radio-wide transitions.
         let Some(mut data) = core.controls.borrow_mut().pop() else {
+            if change_control && let Some(i) = slot {
+                let candidate = change_candidate(bytes);
+                let lost = &core.lost_changes[i];
+                let handle = match lost.get() {
+                    Some((_, previous)) if previous != candidate => None,
+                    _ => candidate,
+                };
+                lost.set(Some((binding, handle)));
+            }
             core.hardware_error.set(true);
             core.changed.signal(());
             return;
@@ -216,9 +264,10 @@ unsafe fn enqueue(kind: Kind, pointer: *mut u8, len: u16) {
         bytes: data,
         control,
         binding,
-        slot,
+        slot: slot.map(|i| i as u8),
         secure,
         att_response: core.receiving_att.get(),
+        change_revision,
     });
     core.changed.signal(());
 }

@@ -14,7 +14,7 @@ use embassy_futures::block_on;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "../common/mod.rs"]
 mod common;
-mod support {
+pub(crate) mod support {
     use std::vec::Vec;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

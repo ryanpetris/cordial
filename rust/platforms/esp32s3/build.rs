@@ -32,6 +32,9 @@ fn main() {
         }
     }
     assert_eq!(selected, 1, "Select exactly one Bluetooth host");
+    if env::var_os("CARGO_FEATURE_ESP_NIMBLE").is_some() {
+        println!("cargo:rustc-link-arg=-Wl,--wrap=esp_vhci_host_send_packet");
+    }
     println!("cargo:rerun-if-env-changed=CORDIAL_CONFIG");
     if env::var_os("CARGO_FEATURE_FIRMWARE").is_some() {
         let board =

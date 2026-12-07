@@ -50,6 +50,8 @@ pub const MYNEWT_VAL_BLE_ENABLE_CONN_REATTEMPT: u32 = 0;
 pub const MYNEWT_VAL_BLE_GATTS: u32 = 1;
 pub const MYNEWT_VAL_BLE_MAX_CONNECTIONS: u32 = 4;
 pub const MYNEWT_VAL_BLE_STATIC_TO_DYNAMIC: u32 = 0;
+pub const MYNEWT_VAL_BLE_EATT_CHAN_NUM: u32 = 0;
+pub const MYNEWT_VAL_BLE_GATTC_AUTO_PAIR: u32 = 0;
 pub const MYNEWT_VAL_BLE_STORE_MAX_BONDS: u32 = 9;
 #[repr(C)]
 #[derive(Copy, Clone)]

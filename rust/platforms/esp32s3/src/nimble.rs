@@ -1,10 +1,12 @@
-//! GAP and GATT run on the NimBLE host task. Only the command queue and its
-//! wake event cross tasks; FreeRTOS and NPL synchronize those objects.
+//! GAP and GATT run on the NimBLE host task. Command submission and the
+//! Service Changed fence are shared with the application task.
 use crate::{ble::*, bonds};
+use cordial_ble_hid::native::{ATT_DATABASE_OUT_OF_SYNC, ChangeFence, service_changed};
 use cordial_esp_platform::{
     bonds::Direction,
     radio::{self, Error, Load},
 };
+use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex as Raw};
 use esp_idf_sys::{self as idf, platform as sys};
 use std::{
     cell::{Cell, RefCell},
@@ -68,6 +70,8 @@ const BOND_CAPACITY: usize = bonds::CAPACITY;
 const _: () = assert!(sys::MYNEWT_VAL_BLE_GATTS != 0);
 const _: () = assert!(sys::MYNEWT_VAL_BLE_STATIC_TO_DYNAMIC == 0);
 const _: () = assert!(sys::MYNEWT_VAL_BLE_ENABLE_CONN_REATTEMPT == 0);
+const _: () = assert!(sys::MYNEWT_VAL_BLE_EATT_CHAN_NUM == 0);
+const _: () = assert!(sys::MYNEWT_VAL_BLE_GATTC_AUTO_PAIR == 0);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Settling {
@@ -77,10 +81,21 @@ enum Settling {
     Retry,
     Submitted,
 }
+enum LongWritePhase {
+    Preparing,
+    Executing,
+    Cancelling,
+}
+struct LongWrite {
+    request: u32,
+    revision: u32,
+    phase: LongWritePhase,
+}
 #[derive(Default)]
 struct Link {
     token: u32,
     read: radio::Read,
+    long_write: Option<LongWrite>,
     peer: Peer,
     started: bool,
     connection: u16,
@@ -161,6 +176,46 @@ static COMMANDS: AtomicPtr<idf::QueueDefinition> = AtomicPtr::new(ptr::null_mut(
 static COMMAND_EVENT: AtomicPtr<sys::ble_npl_event> = AtomicPtr::new(ptr::null_mut());
 static EMIT: OnceLock<unsafe extern "C" fn(*const Event)> = OnceLock::new();
 static IRK: OnceLock<[u8; 16]> = OnceLock::new();
+type Fences = [(u32, ChangeFence); cordial_core::devices::ACTIVE_CONNECTIONS];
+static FENCES: Mutex<Raw, RefCell<Fences>> = Mutex::new(RefCell::new(
+    [(0, ChangeFence::new()); cordial_core::devices::ACTIVE_CONNECTIONS],
+));
+
+pub(crate) fn watch_change(token: u32, handle: Option<u16>) {
+    FENCES.lock(|fences| {
+        let mut fences = fences.borrow_mut();
+        let i = fences
+            .iter()
+            .position(|f| f.0 == token)
+            .or_else(|| fences.iter().position(|f| f.0 == 0))
+            .expect("one fence per admitted link");
+        fences[i].0 = token;
+        fences[i].1.watch(handle);
+    });
+}
+fn fence<T>(token: u32, f: impl FnOnce(&mut ChangeFence) -> T) -> T {
+    FENCES.lock(|fences| {
+        let mut fences = fences.borrow_mut();
+        let mut absent = ChangeFence::default();
+        f(fences
+            .iter_mut()
+            .find(|f| f.0 == token && token != 0)
+            .map_or(&mut absent, |f| &mut f.1))
+    })
+}
+pub(crate) fn forget_change(token: u32) {
+    FENCES.lock(|fences| {
+        if let Some(f) = fences.borrow_mut().iter_mut().find(|f| f.0 == token) {
+            *f = (0, ChangeFence::default());
+        }
+    });
+}
+pub(crate) fn acknowledge_change(token: u32, revision: u32) {
+    fence(token, |f| f.acknowledged = revision);
+}
+pub(crate) fn revision(token: u32) -> u32 {
+    fence(token, |f| f.acknowledged)
+}
 
 fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
     let result = HOST.with_borrow_mut(|h| f(h.as_mut().expect("NimBLE host task")));
@@ -295,6 +350,13 @@ impl Timer {
     }
 }
 fn complete(request: u32, status: i32, uuid: bool) {
+    if database_out_of_sync(status) {
+        emit(Event {
+            request,
+            ..event(DATABASE_OUT_OF_SYNC)
+        });
+        return;
+    }
     let (code, att) = radio::completion(status, uuid);
     emit(Event {
         request,
@@ -302,6 +364,9 @@ fn complete(request: u32, status: i32, uuid: bool) {
         att_error: u8::from(att),
         ..event(COMPLETE)
     });
+}
+fn database_out_of_sync(status: i32) -> bool {
+    status as u32 == sys::BLE_HS_ERR_ATT_BASE + ATT_DATABASE_OUT_OF_SYNC
 }
 fn bond_complete(c: &Command, status: i32) {
     emit(Event {
@@ -1373,14 +1438,47 @@ fn dispatch(h: &mut Host, e: &mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
 #[inline(never)]
 fn notification(e: &sys::ble_gap_event) {
     let n = unsafe { e.__bindgen_anon_1.notify_rx };
-    let token = HOST.with_borrow(|h| {
-        let h = h.as_ref().unwrap();
-        h.by_handle(n.conn_handle).and_then(|i| {
-            let l = &h.links[i];
-            (l.secure && !l.closing).then_some(l.token)
-        })
+    let owner = HOST.with_borrow(|host| {
+        let h = host.as_ref().unwrap();
+        h.by_handle(n.conn_handle)
+            .map(|i| {
+                let link = &h.links[i];
+                (link.token, link.secure && !link.closing, !link.mtu_done)
+            })
+            .or_else(|| (h.incoming.handle == n.conn_handle).then_some((0, false, true)))
     });
-    let Some(token) = token else { return };
+    let Some((token, input, awaiting_mtu)) = owner else {
+        return;
+    };
+    if n.attr_handle != 0
+        && (!input || awaiting_mtu || fence(token, |f| f.watches(n.attr_handle)))
+        && is_change_candidate(n.om)
+        && let Ok(desc) = connection(n.conn_handle)
+        && desc.sec_state.encrypted() != 0
+        && desc.sec_state.bonded() != 0
+    {
+        let (revision, watched) = fence(token, |f| (f.observe(n.attr_handle), f.watched()));
+        if revision.is_some() || (!input || awaiting_mtu) && !watched {
+            emit(Event {
+                token,
+                peer: peer(desc.peer_id_addr),
+                handle: n.attr_handle,
+                number: revision.unwrap_or_default(),
+                ..event(if revision.is_some() {
+                    CACHE_CHANGED
+                } else {
+                    CACHE_CANDIDATE
+                })
+            });
+            if revision.is_some() || !input {
+                return;
+            }
+            // The profile needs the original bytes for an early input report.
+        }
+    }
+    if !input {
+        return;
+    }
     let status = unsafe {
         emit_mbuf(
             Event {
@@ -1398,6 +1496,10 @@ fn notification(e: &sys::ble_gap_event) {
             }
         });
     }
+}
+fn is_change_candidate(buffer: *const sys::os_mbuf) -> bool {
+    let mut bytes = [0; 4];
+    (unsafe { copy_mbuf(buffer, &mut bytes) } == Ok(4)) && service_changed(&bytes)
 }
 // Single-segment ATT values remain owned by NimBLE until this callback returns.
 unsafe fn emit_mbuf(mut event: Event, buffer: *const sys::os_mbuf) -> i32 {
@@ -1704,6 +1806,97 @@ unsafe extern "C" fn write_callback(
     );
     0
 }
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    #[link_name = "__real_esp_vhci_host_send_packet"]
+    fn vhci_send(data: *mut u8, len: u16);
+}
+#[cfg(test)]
+use crate::mock::vhci_send;
+
+// NimBLE can queue an Execute for ACL credits. Change the flag only at the
+// controller handoff, after the queue and VHCI send semaphore.
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub(crate) unsafe extern "C" fn __wrap_esp_vhci_host_send_packet(data: *mut u8, len: u16) {
+    if len == 11 {
+        fence_execute(unsafe { &mut *data.cast::<[u8; 11]>() });
+    }
+    unsafe { vhci_send(data, len) }
+}
+
+fn fence_execute(packet: &mut [u8; 11]) {
+    // H4 ACL, first non-flush fragment, complete two-byte Execute on fixed ATT.
+    let &[0x02, lo, hi, 6, 0, 2, 0, 4, 0, 0x18, 1] = &*packet else {
+        return;
+    };
+    if hi & 0xf0 != 0 {
+        return;
+    }
+    let conn = u16::from_le_bytes([lo, hi]);
+    HOST.with_borrow_mut(|host| {
+        let Some(h) = host.as_mut() else {
+            return;
+        };
+        let Some(i) = h.by_handle(conn) else {
+            return;
+        };
+        let l = &mut h.links[i];
+        // Cordial owns the only prepare/execute procedure on this bearer.
+        if let Some(write) = &mut l.long_write
+            && matches!(write.phase, LongWritePhase::Preparing)
+        {
+            if l.closing || write.revision != fence(l.token, |f| f.observed) {
+                packet[10] = 0;
+                write.phase = LongWritePhase::Cancelling;
+            } else {
+                write.phase = LongWritePhase::Executing;
+            }
+        } else if l.closing {
+            // A timeout can release the write before NimBLE drains its ACL queue.
+            packet[10] = 0;
+        }
+    });
+}
+
+unsafe extern "C" fn long_write_callback(
+    conn: u16,
+    error: *const sys::ble_gatt_error,
+    _: *mut sys::ble_gatt_attr,
+    arg: *mut c_void,
+) -> i32 {
+    let request = arg as usize as u32;
+    let status = i32::from(unsafe { (*error).status });
+    with_host(|h| {
+        let Some(i) = h.by_handle(conn) else {
+            return;
+        };
+        let l = &mut h.links[i];
+        if !l.long_write.as_ref().is_some_and(|w| w.request == request) {
+            return;
+        }
+        let write = l.long_write.take().unwrap();
+        let cancelled = matches!(write.phase, LongWritePhase::Cancelling)
+            || matches!(write.phase, LongWritePhase::Preparing)
+                && write.revision != fence(l.token, |f| f.observed);
+        let close = status != 0 && !l.closing && !matches!(write.phase, LongWritePhase::Executing);
+        complete(
+            request,
+            if cancelled && !database_out_of_sync(status) {
+                sys::BLE_HS_ENOTCONN as i32
+            } else {
+                status
+            },
+            false,
+        );
+        if close {
+            // NimBLE can end a failed Prepare without confirming a Cancel.
+            h.fail(i, Error::Connection);
+        }
+    });
+    0
+}
+
 struct Privacy;
 impl cordial_esp_platform::privacy::Backend for Privacy {
     fn live(&mut self, peer: cordial_esp_platform::bonds::Address) -> bool {
@@ -1950,6 +2143,10 @@ impl Host {
             _ => {}
         }
         let l = &mut self.links[i];
+        if c.request != 0 && c.revision != fence(c.token, |f| f.observed) {
+            complete(c.request, sys::BLE_HS_ENOTCONN as i32, false);
+            return;
+        }
         let arg = c.request as usize as *mut c_void;
         let status = match u32::from(c.kind) {
             SERVICES => unsafe {
@@ -2041,22 +2238,7 @@ impl Host {
             }
             WRITE => {
                 if c.response != 0 && c.length > l.mtu - 3 {
-                    let buffer =
-                        unsafe { sys::ble_hs_mbuf_from_flat(c.data.as_ptr().cast(), c.length) };
-                    if buffer.is_null() {
-                        sys::BLE_HS_ENOMEM as i32
-                    } else {
-                        unsafe {
-                            sys::ble_gattc_write_long(
-                                l.connection,
-                                c.handle,
-                                0,
-                                buffer,
-                                Some(write_callback),
-                                arg,
-                            )
-                        }
-                    }
+                    l.write_long(c, arg)
                 } else if c.response != 0 {
                     unsafe {
                         sys::ble_gattc_write_flat(
@@ -2086,6 +2268,36 @@ impl Host {
         if status != 0 {
             complete(c.request, status, false);
         }
+    }
+}
+
+impl Link {
+    fn write_long(&mut self, c: &Command, arg: *mut c_void) -> i32 {
+        if self.long_write.is_some() {
+            return sys::BLE_HS_EBUSY as i32;
+        }
+        let buffer = unsafe { sys::ble_hs_mbuf_from_flat(c.data.as_ptr().cast(), c.length) };
+        if buffer.is_null() {
+            return sys::BLE_HS_ENOMEM as i32;
+        }
+        let status = unsafe {
+            sys::ble_gattc_write_long(
+                self.connection,
+                c.handle,
+                0,
+                buffer,
+                Some(long_write_callback),
+                arg,
+            )
+        };
+        if status == 0 {
+            self.long_write = Some(LongWrite {
+                request: c.request,
+                revision: c.revision,
+                phase: LongWritePhase::Preparing,
+            });
+        }
+        status
     }
 }
 unsafe extern "C" fn process_commands(_: *mut sys::ble_npl_event) {

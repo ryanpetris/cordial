@@ -1541,6 +1541,76 @@ fn failed_relayout_releases_gamepad_controls_before_the_caller_closes() {
 }
 
 #[test]
+fn rediscovery_keeps_a_gamepad_slot_neutral_until_the_layout_or_link_ends() {
+    use cordial_core::hid::Gamepad;
+    use p::OutputMode::Hid;
+    enum Outcome {
+        Gamepad,
+        Keyboard,
+        SetupError,
+        Disconnect,
+    }
+    for outcome in [
+        Outcome::Gamepad,
+        Outcome::Keyboard,
+        Outcome::SetupError,
+        Outcome::Disconnect,
+    ] {
+        let (mut manager, mut store, mut radio) = output_manager(&[Hid, Hid, Hid]);
+        enumerate_outputs(&mut manager, 2, 0, 1, true);
+        let owner = connect_pad(&mut manager, &mut radio, 77);
+        let other = connect_pad(&mut manager, &mut radio, 78);
+        let waiting = connect_pad(&mut manager, &mut radio, 79);
+        for (link, buttons) in [(owner, 1), (other, 2), (waiting, 4)] {
+            manager
+                .input(
+                    &InputReport::new(link, ServiceId(7), 0, &[buttons, 255, 8]).unwrap(),
+                    1,
+                )
+                .unwrap();
+        }
+        let original = manager.gamepad_outputs().hid;
+        assert_eq!(original[0].gamepad.buttons, 1);
+        assert_eq!(original[1].gamepad.buttons, 2);
+
+        manager.invalidate_layout(owner).unwrap();
+        let rebuilding = manager.gamepad_outputs().hid;
+        assert_eq!(rebuilding[0].occupant, Some(owner));
+        assert_eq!(rebuilding[0].generation, original[0].generation);
+        assert_eq!(rebuilding[0].gamepad, Gamepad::default());
+        assert_eq!(rebuilding[1], original[1]);
+        assert_eq!(record(&manager, &mut store, 77).outputs[0].slot, None);
+        assert_eq!(record(&manager, &mut store, 79).outputs[0].slot, None);
+
+        match outcome {
+            Outcome::Gamepad => {
+                manager.connected(owner, pad_descriptor(), 255, 2).unwrap();
+                let restored = manager.gamepad_outputs().hid;
+                assert_eq!(restored[0].occupant, Some(owner));
+                assert_eq!(restored[0].generation, original[0].generation);
+                assert_eq!(restored[0].gamepad.buttons, 0);
+                assert_eq!(restored[1], original[1]);
+                continue;
+            }
+            Outcome::Keyboard => {
+                manager.connected(owner, descriptor(), 255, 2).unwrap();
+            }
+            Outcome::SetupError => {
+                let error = manager.connected(owner, Vec::new(), 255, 2).unwrap_err();
+                manager.close(owner, Some(error), &mut radio);
+            }
+            Outcome::Disconnect => {
+                manager.disconnected(owner, None, 2).unwrap();
+            }
+        }
+        let reassigned = manager.gamepad_outputs().hid;
+        assert_eq!(reassigned[0].occupant, Some(waiting));
+        assert_eq!(reassigned[0].gamepad.buttons, 4);
+        assert_eq!(reassigned[1], original[1]);
+    }
+}
+
+#[test]
 fn disabled_gamepad_output_preserves_keyboard_forwarding_and_existing_wire_fields() {
     use p::OutputMode::{Disabled, Hid};
     let (mut manager, mut store, mut radio) = output_manager(&[Disabled]);

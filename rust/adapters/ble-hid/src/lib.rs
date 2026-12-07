@@ -8,8 +8,8 @@ use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
     bluetooth::{
-        Bluetooth, Capabilities, ConnectionPeer, Descriptor, Event, InputReport, Layout,
-        LayoutReport, ReportMap, ReportType,
+        Bluetooth, CacheChange, Capabilities, ConnectionPeer, Descriptor, Event, InputReport,
+        Layout, LayoutReport, ReportMap, ReportType,
     },
     devices::Peer,
     gatt::HidService,
@@ -69,9 +69,17 @@ struct Link {
     verify: Option<usize>,
     verified_maps: Vec<ReportMap>,
     verify_yield: bool,
+    change_handle: Option<u16>,
+    subscriptions_started: usize,
+    early_changes: Vec<u16>,
+    early_change_lost: bool,
+    invalidated: bool,
+    rediscover: bool,
+    features_checked: bool,
     /// Notifications not yet routed, oldest first: those received before the
     /// link is Ready, and those that arrive while the event queue is full.
     early: VecDeque<(u16, Box<[u8]>)>,
+    /// Keeps the request ID through close to identify the peer on a late ATT error.
     pending: Option<Pending>,
     info: information::Information,
 }
@@ -204,12 +212,23 @@ impl<H: Host> Backend<H> {
             services: Vec::new(),
             reports: Vec::new(),
             setup: setup::Discovery::default(),
+            change_handle: layout
+                .table
+                .as_ref()
+                .and_then(|t| t.service_changed())
+                .map(|c| c.0),
+            subscriptions_started: 0,
             layout,
             descriptors,
             saved,
             verify: None,
             verified_maps: Vec::new(),
             verify_yield: false,
+            early_changes: Vec::new(),
+            early_change_lost: false,
+            invalidated: false,
+            rediscover: false,
+            features_checked: false,
             early: VecDeque::new(),
             pending: None,
             info: information::Information::default(),
@@ -217,6 +236,7 @@ impl<H: Host> Backend<H> {
         if let Some(handles) = handles {
             link.use_handles(handles);
         }
+        self.host.watch_change(token, link.change_handle);
         self.links[slot] = Some(link);
         Ok(())
     }
@@ -292,7 +312,6 @@ impl<H: Host> Backend<H> {
         if !link.closing {
             link.error = Some(error);
             link.closing = true;
-            link.pending = None;
             link.early = VecDeque::new();
             self.send_disconnect(link);
         }
@@ -300,6 +319,9 @@ impl<H: Host> Backend<H> {
     /// A request the host cannot queue now is retried from `poll`. The link
     /// stays closing meanwhile, so no later event admits it.
     fn send_disconnect(&mut self, link: &mut Link) {
+        if let Some(pending) = &mut link.pending {
+            pending.data = Vec::new();
+        }
         link.unsent = self.host.disconnect(link.token).is_err();
     }
     pub async fn poll(&mut self) {
@@ -324,6 +346,17 @@ impl<H: Host> Backend<H> {
                     && (self.now)() >= link.deadline
                 {
                     self.close(&mut link, Error::Timeout);
+                }
+                if !link.closing
+                    && link.rediscover
+                    && link.secured
+                    && link.adopted
+                    && link.pending.is_none()
+                {
+                    link.rediscover = false;
+                    if let Err(error) = self.discover(&mut link) {
+                        self.close(&mut link, error);
+                    }
                 }
                 if !link.closing
                     && let Err(error) = self.flush(&mut link)
@@ -417,16 +450,22 @@ impl<H: Host> Backend<H> {
                 });
                 return;
             }
+            NativeEvent::CacheCandidate { peer, handle } => {
+                self.cache_candidate(*peer, *handle);
+                return;
+            }
             NativeEvent::Connected { token, .. }
             | NativeEvent::Security { token, .. }
             | NativeEvent::Prompt { token, .. }
             | NativeEvent::Disconnected { token, .. }
+            | NativeEvent::CacheChanged { token, .. }
             | NativeEvent::Notification { token, .. } => (Some(*token), None),
             NativeEvent::Include { request, .. }
             | NativeEvent::Service { request, .. }
             | NativeEvent::Characteristic { request, .. }
             | NativeEvent::Descriptor { request, .. }
             | NativeEvent::Data { request, .. }
+            | NativeEvent::DatabaseOutOfSync { request }
             | NativeEvent::Complete { request, .. } => (None, Some(*request)),
         };
         let Some(slot) = self.links.iter().position(|l| {
@@ -437,6 +476,9 @@ impl<H: Host> Backend<H> {
                         .is_some_and(|p| Some(p.request) == request)
             })
         }) else {
+            if let NativeEvent::CacheChanged { peer, .. } = event {
+                self.cold_change(peer, CacheChange::Confirmed);
+            }
             return;
         };
         let mut link = self.links[slot].take().unwrap();
@@ -467,12 +509,81 @@ impl<H: Host> Backend<H> {
             });
             return;
         }
-        if !link.closing
-            && let Err(error) = self.link_event(&mut link, event)
+        if let NativeEvent::CacheChanged { revision, peer, .. } = event {
+            self.link_cache_change(&mut link, peer);
+            self.host.acknowledge_change(link.token, revision);
+        } else if matches!(event, NativeEvent::DatabaseOutOfSync { .. }) {
+            link.pending = None;
+            let peer = link.peer;
+            self.link_cache_change(&mut link, peer);
+        } else if let NativeEvent::Notification {
+            handle,
+            data,
+            early,
+            ..
+        } = &event
+            && link.change_handle == Some(*handle)
         {
+            // The native stack can confirm an indication before a requested
+            // disconnect finishes. The next link must not reuse that cache.
+            if !early && native::service_changed(data.bytes()) {
+                let peer = link.peer;
+                self.link_cache_change(&mut link, peer);
+            }
+        } else if link.closing {
+            if matches!(event, NativeEvent::Complete { .. }) {
+                link.pending = None;
+            }
+        } else if let Err(error) = self.link_event(&mut link, event) {
             self.close(&mut link, error);
         }
         self.links[slot] = Some(link);
+    }
+    fn cache_candidate(&mut self, peer: Peer, handle: Option<u16>) {
+        if let Some(slot) = self.links.iter().position(|link| {
+            link.as_ref()
+                .is_some_and(|link| link.peer == peer && !link.closing)
+        }) {
+            let mut link = self.links[slot].take().unwrap();
+            if link.change_handle.is_some() && (handle.is_none() || handle == link.change_handle) {
+                self.invalidate(&mut link);
+            } else {
+                if matches!(link.stage, Stage::Setup) {
+                    Self::remember_change(&mut link, handle);
+                }
+                self.cold_change(peer, CacheChange::Candidate(handle));
+            }
+            self.links[slot] = Some(link);
+        } else {
+            self.cold_change(peer, CacheChange::Candidate(handle));
+        }
+    }
+    fn link_cache_change(&mut self, link: &mut Link, peer: Peer) {
+        if link.closing {
+            // The application can drop the link before the host finishes closing it.
+            self.cold_change(peer, CacheChange::Confirmed);
+        } else {
+            self.invalidate(link);
+        }
+    }
+    fn cold_change(&mut self, peer: Peer, change: CacheChange) {
+        let position = self
+            .events
+            .iter()
+            .position(|e| matches!(e, Event::Incoming { peer: offered, .. } if *offered == peer))
+            .unwrap_or(self.events.len());
+        self.events
+            .insert(position, Event::PeerCacheChange { peer, change });
+    }
+    fn remember_change(link: &mut Link, handle: Option<u16>) {
+        if link.setup.change_known || link.rediscover {
+            return;
+        }
+        match handle {
+            Some(handle) if link.early_changes.contains(&handle) => {}
+            Some(handle) if push(&mut link.early_changes, handle, EARLY).is_ok() => {}
+            _ => link.early_change_lost = true,
+        }
     }
     fn link_event(&mut self, link: &mut Link, event: NativeEvent) -> Result<(), Error> {
         let attribute = matches!(
@@ -484,6 +595,14 @@ impl<H: Host> Backend<H> {
                 | NativeEvent::Data { .. }
                 | NativeEvent::Complete { .. }
         );
+        // Let the host finish its one in-flight ATT procedure before replacing
+        // the table. Its rows, result, and any input no longer apply.
+        if link.rediscover && attribute {
+            if matches!(event, NativeEvent::Complete { .. }) {
+                link.pending = None;
+            }
+            return Ok(());
+        }
         match link.pending.as_ref().map(|p| p.operation) {
             Some(Operation::Information) if attribute => {
                 self.information_event(link, event);
@@ -519,7 +638,8 @@ impl<H: Host> Backend<H> {
                         link: link.id,
                         identity,
                     });
-                } else if link.adopted && matches!(link.stage, Stage::Security) {
+                } else if link.adopted && !link.rediscover && matches!(link.stage, Stage::Security)
+                {
                     self.begin_setup(link)?;
                 }
             }
@@ -565,8 +685,13 @@ impl<H: Host> Backend<H> {
                     }
                 }
             }
-            NativeEvent::Notification { handle, data, .. } if link.adopted => {
-                self.notification(link, handle, data.bytes())?;
+            NativeEvent::Notification {
+                handle,
+                data,
+                early,
+                ..
+            } if link.adopted => {
+                self.notification(link, handle, data.bytes(), early)?;
             }
             _ => {}
         }
@@ -575,7 +700,23 @@ impl<H: Host> Backend<H> {
     /// Notifications are routed in arrival order. Until the link is Ready, or
     /// while the event queue is full, they wait in a small buffer that drops
     /// its oldest entry when full.
-    fn notification(&mut self, link: &mut Link, handle: u16, bytes: &[u8]) -> Result<(), Error> {
+    fn notification(
+        &mut self,
+        link: &mut Link,
+        handle: u16,
+        bytes: &[u8],
+        early: bool,
+    ) -> Result<(), Error> {
+        if !early && matches!(link.stage, Stage::Setup) && native::service_changed(bytes) {
+            Self::remember_change(link, Some(handle));
+        }
+        if link.invalidated
+            && !link.reports[..link.subscriptions_started].iter().any(|r| {
+                r.value == handle && cordial_core::gatt::report_notifying(r.kind, r.properties)
+            })
+        {
+            return Ok(());
+        }
         if matches!(link.stage, Stage::Ready) {
             self.flush(link)?;
             if link.early.is_empty() && self.events.len() < EVENTS {
@@ -592,6 +733,33 @@ impl<H: Host> Backend<H> {
         }
         Ok(())
     }
+    fn invalidate(&mut self, link: &mut Link) {
+        let id = link.id;
+        self.events.retain(|event| match event {
+            Event::Input(report) => report.link != id,
+            Event::Connected { link, .. }
+            | Event::Layout { link, .. }
+            | Event::Information { link, .. } => *link != id,
+            Event::Read { id: write, .. } | Event::Written { id: write, .. } => write.link != id,
+            _ => true,
+        });
+        if !link.invalidated {
+            self.events.push_back(Event::LayoutInvalidated { link: id });
+            link.invalidated = true;
+        }
+        if matches!(link.stage, Stage::Ready) {
+            link.deadline = (self.now)().saturating_add(SETUP_TIMEOUT);
+        }
+        link.stage = Stage::Setup;
+        link.rediscover = true;
+        link.subscriptions_started = 0;
+        link.early.clear();
+        link.early_changes.clear();
+        link.early_change_lost = false;
+        link.verify = None;
+        link.verified_maps = Vec::new();
+        link.verify_yield = false;
+    }
     fn flush(&mut self, link: &mut Link) -> Result<(), Error> {
         while matches!(link.stage, Stage::Ready) && self.events.len() < EVENTS {
             let Some((handle, bytes)) = link.early.pop_front() else {
@@ -602,7 +770,8 @@ impl<H: Host> Backend<H> {
         Ok(())
     }
     fn route(&mut self, link: &Link, handle: u16, bytes: &[u8]) -> Result<(), Error> {
-        if self.information_notification(link, handle, bytes) {
+        if link.change_handle == Some(handle) || self.information_notification(link, handle, bytes)
+        {
             return Ok(());
         }
         if let Some(report) = link
@@ -737,7 +906,7 @@ impl<H: Host> Bluetooth for Backend<H> {
         if let Ok(slot) = self.slot(id) {
             let mut link = self.links[slot].take().unwrap();
             link.closing = true;
-            link.pending = None;
+            link.early = VecDeque::new();
             self.send_disconnect(&mut link);
             self.links[slot] = Some(link);
         }
@@ -752,7 +921,12 @@ impl<H: Host> Bluetooth for Backend<H> {
                 self.links[slot] = Some(link);
                 return Err(error);
             }
-            self.begin_setup(&mut link).map(|()| {
+            (if link.rediscover {
+                Ok(())
+            } else {
+                self.begin_setup(&mut link)
+            })
+            .map(|()| {
                 link.adopted = true;
             })
         };

@@ -6,6 +6,7 @@ static TEST: Mutex<()> = Mutex::new(());
 fn setup() -> MutexGuard<'static, ()> {
     let guard = TEST.lock().unwrap_or_else(|e| e.into_inner());
     mock::with(|s| *s = mock::State::default());
+    FENCES.lock(|f| f.borrow_mut().fill((0, ChangeFence::new())));
     SECURITY_RUNNING.set(false);
     bonds::with_mut(|b| b.clear());
     EMIT.set(mock::emit).ok();
@@ -77,6 +78,8 @@ fn connected_event(handle: u16) {
     unsafe { target.callback.unwrap()(&mut event, target.arg) };
 }
 fn drop_handle(handle: u16, reason: i32) {
+    // NimBLE frees the connection's ACL queue before the GAP callback.
+    mock::retire_acl(handle);
     let connection = mock::with(|s| {
         let i = s
             .connections
@@ -117,6 +120,32 @@ fn resident(slot: usize, handle: u16, interval: u16, fast: bool) {
             },
         })
     });
+}
+fn notify(conn: u16, handle: u16, bytes: &mut [u8]) {
+    #[repr(C)]
+    struct Packet {
+        mbuf: sys::os_mbuf,
+        header: sys::os_mbuf_pkthdr,
+    }
+    let mut packet = Packet {
+        mbuf: sys::os_mbuf {
+            om_data: bytes.as_mut_ptr(),
+            om_len: bytes.len() as u16,
+            ..Default::default()
+        },
+        header: sys::os_mbuf_pkthdr {
+            omp_len: bytes.len() as u16,
+            ..Default::default()
+        },
+    };
+    let mut event = sys::ble_gap_event {
+        type_: sys::BLE_GAP_EVENT_NOTIFY_RX as u8,
+        ..Default::default()
+    };
+    event.__bindgen_anon_1.notify_rx.conn_handle = conn;
+    event.__bindgen_anon_1.notify_rx.attr_handle = handle;
+    event.__bindgen_anon_1.notify_rx.om = &mut packet.mbuf;
+    unsafe { gap(&mut event, ptr::null_mut()) };
 }
 fn expire_retry() {
     let deadline = with_host(|h| h.retry_deadline);
@@ -1540,6 +1569,466 @@ fn completion_callbacks_distinguish_peer_errors_from_host_failures() {
     }
 }
 #[test]
+fn database_out_of_sync_is_distinct_from_host_and_other_att_errors() {
+    let _guard = setup();
+    resident(0, 7, 12, false);
+    for status in [0x112, 0x12, 0x10a, 0x212] {
+        let error = sys::ble_gatt_error {
+            status,
+            ..Default::default()
+        };
+        let before = mock::with(|s| s.events.len());
+        with_host(|h| h.links[0].read.start(13));
+        unsafe {
+            uuid_callback(7, &error, ptr::null_mut(), 13usize as *mut c_void);
+            write_callback(7, &error, ptr::null_mut(), 14usize as *mut c_void);
+        }
+        mock::with(|s| {
+            let completions = &s.events[before..];
+            assert_eq!(completions.len(), 2);
+            for (request, (e, _)) in (13..=14).zip(completions) {
+                assert_eq!(e.request, request);
+                assert_eq!(
+                    u32::from(e.kind),
+                    if status == 0x112 {
+                        DATABASE_OUT_OF_SYNC
+                    } else {
+                        COMPLETE
+                    }
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn an_encrypted_key_report_reaches_the_admitted_link_before_mtu_completion() {
+    let _guard = setup();
+    resident(0, 7, 12, false);
+    let mut report = [0, 0, 4, 0, 0, 0, 0, 0];
+    notify(7, 11, &mut report);
+    mock::with(|s| assert!(s.events.is_empty()));
+
+    let mut event = sys::ble_gap_event {
+        type_: sys::BLE_GAP_EVENT_ENC_CHANGE as u8,
+        ..Default::default()
+    };
+    event.__bindgen_anon_1.enc_change.conn_handle = 7;
+    mock::with(|s| s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7));
+    unsafe { gap(&mut event, ptr::null_mut()) };
+    notify(7, 11, &mut report);
+    mock::with(|s| {
+        let [(event, data)] = s.events.as_slice() else {
+            panic!("one notification before MTU completion")
+        };
+        assert_eq!(
+            (event.kind, event.token, event.handle),
+            (NOTIFICATION as u8, 20, 11)
+        );
+        assert_eq!(data, &report);
+    });
+
+    unsafe {
+        mtu_callback(
+            7,
+            &sys::ble_gatt_error::default(),
+            47,
+            20usize as *mut c_void,
+        )
+    };
+    mock::with(|s| {
+        let [_, (bonds, _), (connected, _), (security, _)] = s.events.as_slice() else {
+            panic!("notification, bond inventory, connection, and security")
+        };
+        assert_eq!(bonds.kind, BONDS as u8);
+        assert_eq!((connected.kind, connected.number), (CONNECTED as u8, 44));
+        assert_eq!(security.kind, SECURITY as u8);
+    });
+
+    with_host(|h| h.links[0].closing = true);
+    notify(7, 11, &mut report);
+    notify(7, 3, &mut [1, 0, 0xff, 0xff]);
+    mock::with(|s| {
+        let [(hint, data)] = &s.events[4..] else {
+            panic!("one cache hint while closing")
+        };
+        assert_eq!((hint.kind, hint.handle), (CACHE_CANDIDATE as u8, 3));
+        assert!(data.is_empty());
+    });
+}
+
+#[test]
+fn an_incoming_bonded_change_is_a_cold_hint_even_if_the_offer_is_rejected() {
+    let _guard = setup();
+    resident(0, 7, 12, false);
+    with_host(|h| {
+        h.links[0] = Link::default();
+        h.incoming.attempt = 9;
+        h.incoming.handle = 7;
+    });
+    let identity = Peer {
+        address: [1, 2, 3, 4, 5, 6],
+        random: 1,
+    };
+    mock::with(|s| {
+        s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7);
+        s.connections[0].desc.peer_id_addr = address(identity);
+    });
+    notify(7, 11, &mut [0, 0, 4, 0, 0, 0, 0, 0]);
+    notify(7, 3, &mut [1, 0, 0xff, 0xff]);
+    mock::with(|s| {
+        let [(change, value)] = s.events.as_slice() else {
+            panic!("one cache hint")
+        };
+        assert_eq!(
+            (
+                change.kind,
+                change.token,
+                change.handle,
+                change.peer.address,
+                change.peer.random
+            ),
+            (
+                CACHE_CANDIDATE as u8,
+                0,
+                3,
+                identity.address,
+                identity.random
+            )
+        );
+        assert!(value.is_empty());
+    });
+    with_host(|h| {
+        h.command(&Command {
+            kind: ACCEPT as u8,
+            number: 9,
+            ..Default::default()
+        })
+    });
+    mock::with(|s| assert_eq!(s.events.len(), 1));
+}
+
+#[test]
+fn a_secure_token_keeps_a_pre_mtu_cache_hint_and_the_original_input_until_disconnect() {
+    let _guard = setup();
+    resident(0, 7, 12, false);
+    let identity = Peer {
+        address: [1, 2, 3, 4, 5, 6],
+        random: 1,
+    };
+    mock::with(|s| {
+        s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7);
+        s.connections[0].desc.peer_id_addr = address(identity);
+    });
+    with_host(|h| h.links[0].secure = true);
+
+    let mut report = [1, 0, 4, 0];
+    notify(7, 11, &mut report);
+    drop_handle(7, 0x213);
+    mock::with(|s| {
+        let [
+            (hint, hint_data),
+            (input, input_data),
+            (bonds, _),
+            (closed, _),
+        ] = s.events.as_slice()
+        else {
+            panic!("cache candidate, input, bond inventory, then disconnect")
+        };
+        assert_eq!(
+            (hint.kind, hint.token, hint.handle),
+            (CACHE_CANDIDATE as u8, 20, 11)
+        );
+        assert_eq!(
+            (hint.peer.address, hint.peer.random),
+            (identity.address, identity.random)
+        );
+        assert!(hint_data.is_empty());
+        assert_eq!(
+            (input.kind, input.token, input.handle),
+            (NOTIFICATION as u8, 20, 11)
+        );
+        assert_eq!(input_data, &report);
+        assert_eq!(bonds.kind, BONDS as u8);
+        assert_eq!((closed.kind, closed.token), (DISCONNECTED as u8, 20));
+    });
+}
+
+#[test]
+fn a_service_change_callback_retires_only_old_commands_waiting_on_the_host_task() {
+    let _guard = setup();
+    resident(0, 7, 12, false);
+    resident(1, 8, 12, false);
+    with_host(|h| {
+        for link in &mut h.links[..2] {
+            link.secure = true;
+            link.reported = true;
+        }
+    });
+    mock::with(|s| s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7));
+    watch_change(20, Some(3));
+    watch_change(21, Some(3));
+    let cccd = Command {
+        kind: SUBSCRIBE as u8,
+        token: 20,
+        request: 1,
+        handle: 11,
+        start: 12,
+        revision: revision(20),
+        ..Default::default()
+    };
+    assert_eq!(submit(&cccd), 0);
+    let mut other = Command {
+        kind: WRITE as u8,
+        token: 21,
+        request: 2,
+        handle: 13,
+        length: 1,
+        response: 1,
+        revision: revision(21),
+        ..Default::default()
+    };
+    other.data[0] = 4;
+    assert_eq!(submit(&other), 0);
+    notify(7, 3, &mut [1, 0, 0xff, 0xff]);
+    mock::with(|s| {
+        let (change, data) = &s.events[0];
+        assert_eq!(
+            (change.kind, change.token, change.number),
+            (CACHE_CHANGED as u8, 20, 1)
+        );
+        assert!(data.is_empty());
+    });
+    // An acknowledgment cannot resurrect a command stamped before the notice.
+    acknowledge_change(20, 1);
+    pass();
+    mock::with(|s| {
+        assert_eq!(s.gatt_writes, [(8, 13, vec![4])]);
+        let (complete, _) = &s.events[1];
+        assert_eq!(
+            (complete.kind, complete.request, complete.code),
+            (COMPLETE as u8, 1, Error::Connection as u8)
+        );
+    });
+    assert_eq!(
+        submit(&Command {
+            revision: revision(20),
+            request: 3,
+            ..cccd
+        }),
+        0
+    );
+    pass();
+    mock::with(|s| assert_eq!(s.gatt_writes.last(), Some(&(7, 12, vec![1, 0]))));
+}
+
+#[test]
+fn a_service_change_cancels_only_the_stale_long_write_at_controller_handoff() {
+    let _guard = setup();
+    resident(0, 7, 12, false);
+    resident(1, 8, 12, false);
+    with_host(|h| h.links[0].secure = true);
+    mock::with(|s| s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7));
+    watch_change(20, Some(3));
+
+    let write = |token, request, value| {
+        assert_eq!(
+            submit(&Command {
+                kind: WRITE as u8,
+                token,
+                request,
+                handle: 13,
+                length: 30,
+                response: 1,
+                revision: revision(token),
+                data: [value; 512],
+                ..Default::default()
+            }),
+            0
+        );
+        pass();
+    };
+    write(20, 1, 0x11);
+    write(21, 2, 0x22);
+    for _ in 0..2 {
+        mock::prepare_response(7);
+        mock::prepare_response(8);
+    }
+    // The SDK has constructed both Executes but neither has an ACL credit.
+    mock::with(|s| assert!(s.acl_packets.is_empty()));
+    notify(7, 3, &mut [1, 0, 0xff, 0xff]);
+    acknowledge_change(20, 1);
+
+    let unrelated = [
+        [2, 9, 0, 6, 0, 2, 0, 4, 0, 0x18, 1],
+        [2, 7, 0, 6, 0, 2, 0, 4, 0, 0x52, 1],
+        [2, 7, 0x10, 6, 0, 2, 0, 4, 0, 0x18, 1],
+        [2, 7, 0, 6, 0, 2, 0, 5, 0, 0x18, 1],
+    ];
+    for packet in unrelated {
+        mock::send_acl(packet);
+    }
+    mock::acl_credit();
+    mock::acl_credit();
+    mock::execute_response(7, 0);
+    mock::execute_response(8, 0);
+    assert_eq!(result_code(1), Error::Connection as u8);
+    assert_eq!(result_code(2), Error::Ok as u8);
+
+    write(20, 3, 0x33);
+    mock::prepare_response(7);
+    mock::prepare_response(7);
+    mock::acl_credit();
+    notify(7, 3, &mut [1, 0, 0xff, 0xff]);
+    mock::execute_response(7, 0);
+    assert_eq!(result_code(3), Error::Ok as u8);
+    mock::with(|s| {
+        assert_eq!(s.acl_packets[..unrelated.len()], unrelated);
+        assert_eq!(
+            s.acl_packets[unrelated.len()..],
+            [
+                [2, 7, 0, 6, 0, 2, 0, 4, 0, 0x18, 0],
+                [2, 8, 0, 6, 0, 2, 0, 4, 0, 0x18, 1],
+                [2, 7, 0, 6, 0, 2, 0, 4, 0, 0x18, 1],
+            ],
+        );
+        assert_eq!(
+            s.gatt_writes,
+            [(8, 13, vec![0x22; 30]), (7, 13, vec![0x33; 30])]
+        );
+        assert!(s.terminates.is_empty());
+    });
+
+    acknowledge_change(20, 2);
+    write(20, 4, 0x44);
+    mock::prepare_response(7);
+    notify(7, 3, &mut [1, 0, 0xff, 0xff]);
+    mock::prepare_response(7);
+    mock::acl_credit();
+    // A failed Cancel leaves the peer's prepare queue in an unknown state.
+    mock::execute_response(7, sys::BLE_HS_ERR_ATT_BASE as u16 + 0x0e);
+    assert_eq!(result_code(4), Error::Connection as u8);
+    mock::with(|s| {
+        assert_eq!(s.acl_packets.last().unwrap()[10], 0);
+        assert_eq!(s.terminates, [7]);
+        assert_eq!(s.gatt_writes.len(), 2);
+    });
+}
+
+#[test]
+fn a_queued_execute_cannot_commit_after_its_long_write_times_out() {
+    for credit_before_disconnect in [true, false] {
+        let _guard = setup();
+        resident(0, 7, 12, false);
+        resident(1, 8, 12, false);
+
+        let queue_execute = |token, conn, request, value| {
+            assert_eq!(
+                submit(&Command {
+                    kind: WRITE as u8,
+                    token,
+                    request,
+                    handle: 13,
+                    length: 30,
+                    response: 1,
+                    data: [value; 512],
+                    ..Default::default()
+                }),
+                0
+            );
+            pass();
+            mock::prepare_response(conn);
+            mock::prepare_response(conn);
+        };
+        queue_execute(20, 7, 1, 0x11);
+        queue_execute(21, 8, 2, 0x22);
+        mock::fail_long_write(7, sys::BLE_HS_ETIMEOUT as u16);
+        assert_eq!(result_code(1), Error::Timeout as u8);
+        mock::with(|s| {
+            assert_eq!(s.terminates, [7]);
+            assert!(s.acl_packets.is_empty());
+        });
+
+        if credit_before_disconnect {
+            mock::acl_credit();
+            mock::with(|s| {
+                assert_eq!(s.acl_packets, [[2, 7, 0, 6, 0, 2, 0, 4, 0, 0x18, 0]]);
+            });
+        }
+        drop_handle(7, 0x213);
+        mock::acl_credit();
+        mock::execute_response(8, 0);
+        assert_eq!(result_code(2), Error::Ok as u8);
+
+        resident(2, 7, 12, false);
+        queue_execute(22, 7, 3, 0x33);
+        mock::acl_credit();
+        mock::execute_response(7, 0);
+        assert_eq!(result_code(3), Error::Ok as u8);
+        mock::with(|s| {
+            assert_eq!(
+                s.acl_packets.len(),
+                2 + usize::from(credit_before_disconnect)
+            );
+            assert_eq!(
+                s.gatt_writes,
+                [(8, 13, vec![0x22; 30]), (7, 13, vec![0x33; 30])]
+            );
+        });
+    }
+}
+
+#[test]
+fn failed_prepares_close_only_their_link_and_preserve_database_out_of_sync() {
+    for (status, changed) in [
+        (sys::BLE_HS_EBADDATA, false),
+        (sys::BLE_HS_ERR_ATT_BASE + 0x12, true),
+    ] {
+        let _guard = setup();
+        resident(0, 7, 12, false);
+        resident(1, 8, 12, false);
+        with_host(|h| h.links[0].secure = true);
+        mock::with(|s| s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7));
+        watch_change(20, Some(3));
+        assert_eq!(
+            submit(&Command {
+                kind: WRITE as u8,
+                token: 20,
+                request: 1,
+                handle: 13,
+                length: 30,
+                response: 1,
+                data: [0x33; 512],
+                ..Default::default()
+            }),
+            0
+        );
+        pass();
+        mock::prepare_response(7);
+        if changed {
+            notify(7, 3, &mut [1, 0, 0xff, 0xff]);
+        }
+        mock::fail_long_write(7, status as u16);
+        with_host(|h| {
+            assert!(h.links[0].closing);
+            assert!(!h.links[1].closing);
+        });
+        mock::with(|s| {
+            let (completed, _) = s.events.iter().find(|(e, _)| e.request == 1).unwrap();
+            if changed {
+                assert_eq!(completed.kind, DATABASE_OUT_OF_SYNC as u8);
+            } else {
+                assert_eq!(completed.kind, COMPLETE as u8);
+                assert_eq!(completed.att_error, 1);
+            }
+            assert_eq!(s.terminates, [7]);
+            assert!(s.acl_packets.is_empty());
+            assert!(s.gatt_writes.is_empty());
+        });
+    }
+}
+
+#[test]
 fn sdk_timers_use_converted_ticks() {
     let _guard = setup();
     mock::with(|s| {
@@ -1603,6 +2092,7 @@ fn sdk_timers_use_converted_ticks() {
 fn notification_and_reads_copy_only_fragmented_mbufs_and_reject_truncation() {
     let _guard = setup();
     resident(0, 7, 12, false);
+    mock::with(|s| s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7));
     with_host(|h| h.links[0].secure = true);
     #[repr(C)]
     struct Packet {
@@ -1643,16 +2133,26 @@ fn notification_and_reads_copy_only_fragmented_mbufs_and_reject_truncation() {
             h.links[0].secure = secure;
             h.links[0].closing = closing;
         });
+        mock::with(|s| {
+            s.connections[0]
+                .desc
+                .sec_state
+                ._bitfield_1
+                .set(0, 3, if secure { 7 } else { 0 })
+        });
         event.__bindgen_anon_1.notify_rx.conn_handle = handle;
         let before = mock::with(|s| s.events.len());
         unsafe { gap(&mut event, ptr::null_mut()) };
-        mock::with(|s| assert_eq!(s.events.len(), before));
+        mock::with(|s| assert_eq!(s.events.len(), before + usize::from(closing)));
     }
     event.__bindgen_anon_1.notify_rx.conn_handle = 7;
     with_host(|h| {
         h.links[0].secure = true;
         h.links[0].closing = false;
+        h.links[0].mtu_done = true;
+        h.links[0].reported = true;
     });
+    let before = mock::with(|s| s.mbuf_copies);
     for fragmented in [false, true] {
         if fragmented {
             packet.mbuf.om_len = 2;
@@ -1680,7 +2180,7 @@ fn notification_and_reads_copy_only_fragmented_mbufs_and_reject_truncation() {
             )
         };
         mock::with(|s| {
-            assert_eq!(s.mbuf_copies, if fragmented { 3 } else { 0 });
+            assert_eq!(s.mbuf_copies, before + if fragmented { 3 } else { 0 });
             for (_, data) in s.events.iter().rev().take(3) {
                 assert_eq!(data, &[1, 2, 3, 4]);
             }

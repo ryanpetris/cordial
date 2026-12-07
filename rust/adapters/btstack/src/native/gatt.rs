@@ -1,5 +1,10 @@
 use super::*;
-use cordial_core::gatt::Uuid;
+use cordial_ble_hid::native::ATT_DATABASE_OUT_OF_SYNC;
+use cordial_core::gatt::{DATABASE_HASH, Uuid};
+
+unsafe extern "C" {
+    fn cordial_btstack_cancel_stale(handle: u16);
+}
 
 pub(super) struct Request {
     pub id: u32,
@@ -23,6 +28,18 @@ pub(super) enum Operation {
     },
 }
 impl<S: RecordStore> Host<S> {
+    pub(super) fn update_change(&self, token: u32, update: impl FnOnce(&mut ChangeFence)) {
+        let core = &self.state.core;
+        if let Some(i) = core
+            .bindings
+            .iter()
+            .position(|b| b.get().token == Some(token))
+        {
+            let mut fence = core.fences[i].get();
+            update(&mut fence);
+            core.fences[i].set(fence);
+        }
+    }
     pub(super) fn range(
         &self,
         token: u32,
@@ -48,6 +65,7 @@ impl<S: RecordStore> Host<S> {
         if l.request.is_some() {
             return Err(Error::Busy);
         }
+        core.request_revisions[i].set(core.fences[i].get().acknowledged);
         l.request = Some(Request {
             id,
             operation,
@@ -65,16 +83,19 @@ impl Radio {
         att_error: bool,
         core: &Core,
     ) {
+        self.complete_event(i, core, |request| Event::Complete {
+            request,
+            result,
+            att_error,
+        });
+    }
+    fn complete_event(&mut self, i: usize, core: &Core, event: impl FnOnce(u32) -> Event) {
         let Some(l) = &mut self.links[i] else {
             return;
         };
         if let Some(request) = l.request.take() {
             // Each link reserves a completion and a terminal event beyond the data queue.
-            self.events.push_back(Event::Complete {
-                request: request.id,
-                result,
-                att_error,
-            });
+            self.events.push_back(event(request.id));
             self.binding(i, core);
             core.changed.signal(());
         }
@@ -90,6 +111,10 @@ impl Radio {
             return;
         };
         if request.started {
+            return;
+        }
+        if core.request_revisions[i].get() != core.fences[i].get().observed {
+            self.complete(i, Err(Error::ConnectionFailed), false, core);
             return;
         }
         let handle = l.handle;
@@ -224,7 +249,7 @@ impl Radio {
             l.early.drain(..3 + length);
         }
         if l.early.try_reserve(3 + length).is_err() {
-            self.fail(i, Error::Capacity, core);
+            self.fail(i, Error::InputOverflow, core);
             return;
         }
         l.early.extend(&p[8..10]);
@@ -237,7 +262,10 @@ impl Radio {
             let Some(token) = l.token else {
                 return;
             };
-            if l.closing.is_some() || l.early.is_empty() {
+            if l.closing.is_some() {
+                return;
+            }
+            if l.early.is_empty() {
                 return;
             }
             let bytes = l.early.make_contiguous();
@@ -245,6 +273,7 @@ impl Radio {
             let event = Event::Notification {
                 token,
                 handle: word(bytes, 0),
+                early: true,
                 data: Data::new(&bytes[3..3 + length]).unwrap(),
             };
             if !self.events.accepts(Some(i), &event) {
@@ -259,7 +288,7 @@ impl Radio {
         if p.len() < 4 {
             return;
         }
-        let Some(i) = packet.slot else {
+        let Some(i) = packet.slot.map(usize::from) else {
             return;
         };
         let Some(link) = self.links[i].as_ref().filter(|l| !l.ended) else {
@@ -270,6 +299,11 @@ impl Radio {
         }
         if packet.binding.token.is_none() {
             if packet.binding.attempt.is_some() && packet.binding.attempt == link.attempt {
+                if packet.secure
+                    && let Some(handle) = gap::change_candidate(p)
+                {
+                    self.cold_candidate(i, Some(handle), core);
+                }
                 self.buffer_input(i, packet, core);
             }
             return;
@@ -286,28 +320,71 @@ impl Radio {
             event,
             sys::GATT_EVENT_NOTIFICATION | sys::GATT_EVENT_INDICATION
         ) {
-            if !packet.secure || self.links[i].as_ref().unwrap().closing.is_some() {
+            if !packet.secure {
                 return;
             }
-            self.flush_input(i, core);
-            if !self.links[i].as_ref().unwrap().early.is_empty() {
-                self.fail(i, Error::InputOverflow, core);
-                return;
-            }
-            if p.len() < 12 || usize::from(word(p, 10)) > p.len() - 12 {
-                self.fail(i, Error::InputOverflow, core);
-                return;
-            }
-            match Data::new(&p[12..12 + usize::from(word(p, 10))]) {
-                Ok(data) => self.emit(
+            if packet.change_revision != 0 {
+                self.emit(
                     Some(i),
-                    Event::Notification {
+                    Event::CacheChanged {
                         token,
+                        revision: packet.change_revision,
+                        peer: link.peer,
                         handle: word(p, 8),
-                        data,
                     },
                     core,
-                ),
+                );
+                unsafe { cordial_btstack_cancel_stale(packet.binding.handle) };
+                return;
+            }
+            let closing = link.closing.is_some();
+            let candidate = gap::change_candidate(p).filter(|_| !core.fences[i].get().watched());
+            if !closing {
+                self.flush_input(i, core);
+                if !self.links[i].as_ref().unwrap().early.is_empty() {
+                    if let Some(handle) = candidate {
+                        self.cold_candidate(i, Some(handle), core);
+                    }
+                    self.fail(i, Error::InputOverflow, core);
+                    return;
+                }
+            }
+            if p.len() < 12 || usize::from(word(p, 10)) > p.len() - 12 {
+                if !closing {
+                    self.fail(i, Error::InputOverflow, core);
+                }
+                return;
+            }
+            let bytes = &p[12..12 + usize::from(word(p, 10))];
+            if closing {
+                if let Some(handle) = candidate {
+                    self.cold_candidate(i, Some(handle), core);
+                }
+                return;
+            }
+            match Data::new(bytes) {
+                Ok(data) => {
+                    let event = Event::Notification {
+                        token,
+                        handle: word(p, 8),
+                        early: false,
+                        data,
+                    };
+                    let error = if !self.events.accepts(Some(i), &event) {
+                        Some(Error::InputOverflow)
+                    } else if !self.events.push(Some(i), event) {
+                        Some(Error::Capacity)
+                    } else {
+                        None
+                    };
+                    if let Some(error) = error {
+                        if let Some(handle) = candidate {
+                            self.cold_candidate(i, Some(handle), core);
+                        }
+                        self.fail(i, error, core);
+                    }
+                    core.changed.signal(());
+                }
                 Err(error) => self.fail(i, error, core),
             }
             return;
@@ -326,23 +403,25 @@ impl Radio {
             return;
         }
         let link = self.links[i].as_ref().unwrap();
-        if link.closing.is_some() {
-            if event == sys::GATT_EVENT_QUERY_COMPLETE {
+        if event == sys::GATT_EVENT_QUERY_COMPLETE {
+            let status = p.get(8).copied().map(u32::from);
+            if packet.att_response && status == Some(ATT_DATABASE_OUT_OF_SYNC) {
+                self.complete_event(i, core, |request| Event::DatabaseOutOfSync { request });
+                return;
+            }
+            if link.closing.is_some() {
                 self.complete(
                     i,
                     Err(link.error.unwrap_or(Error::ConnectionFailed)),
                     false,
                     core,
                 );
-            }
-            return;
-        }
-        if event == sys::GATT_EVENT_QUERY_COMPLETE {
-            if p.len() < 9 {
-                self.complete(i, Err(Error::UnsupportedHid), true, core);
                 return;
             }
-            let status = u32::from(p[8]);
+            let Some(status) = status else {
+                self.complete(i, Err(Error::UnsupportedHid), true, core);
+                return;
+            };
             let operation = &self.links[i]
                 .as_ref()
                 .unwrap()
@@ -352,9 +431,10 @@ impl Radio {
                 .operation;
             if (status == 0 || packet.att_response)
                 && let Operation::ReadUuid {
+                    uuid,
                     first: Some(handle),
-                    ..
                 } = operation
+                && *uuid != DATABASE_HASH
             {
                 let handle = *handle;
                 let request = self.links[i].as_mut().unwrap().request.as_mut().unwrap();
@@ -377,6 +457,9 @@ impl Radio {
             };
             let att_error = result.is_err() && packet.att_response;
             self.complete(i, result, att_error, core);
+            return;
+        }
+        if link.closing.is_some() {
             return;
         }
         if matches!(
@@ -434,6 +517,11 @@ impl Radio {
                 self.fail(i, error, core);
             }
         }
+    }
+    pub(super) fn cold_candidate(&mut self, i: usize, handle: Option<u16>, core: &Core) {
+        let link = self.links[i].as_ref().unwrap();
+        let peer = identity(unsafe { sys::sm_le_device_index(link.handle) }).unwrap_or(link.peer);
+        self.emit(Some(i), Event::CacheCandidate { peer, handle }, core);
     }
     fn gatt_row(
         &mut self,
@@ -532,7 +620,7 @@ impl Radio {
                         uuid: (value.len() == 6).then(|| word(value, 4)),
                     }));
                 }
-                if let Operation::ReadUuid { first, .. } = &mut self.links[i]
+                if let Operation::ReadUuid { uuid, first } = &mut self.links[i]
                     .as_mut()
                     .unwrap()
                     .request
@@ -540,8 +628,13 @@ impl Radio {
                     .unwrap()
                     .operation
                 {
+                    // The Database Hash is a fixed-size Read By Type value. A
+                    // subsequent handle read can address a changed attribute.
+                    let already_found = first.is_some();
                     first.get_or_insert(word(p, 8));
-                    return Ok(None);
+                    if already_found || *uuid != DATABASE_HASH {
+                        return Ok(None);
+                    }
                 }
                 Event::Data {
                     request,

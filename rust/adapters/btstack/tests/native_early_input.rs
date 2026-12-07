@@ -18,6 +18,15 @@ fn admission_keeps_recent_encrypted_input_in_arrival_order() {
     f.until(0x2019);
     f.status(0x2019, 0);
     f.receive(&[8, 4, 0, 0x40, 0, 1]);
+    f.att(&[0x1d, 11, 0, 1, 0, 0xff, 0xff]);
+    assert_eq!(f.take_att(), [0x1e]);
+    assert!(matches!(
+        f.host.next_event(),
+        Some(Event::CacheCandidate {
+            peer: PEER,
+            handle: Some(11)
+        })
+    ));
     for byte in 0..5 {
         let mut packet = vec![0x1b, byte + 3, 0];
         packet.extend([byte; 64]);
@@ -40,7 +49,7 @@ fn admission_keeps_recent_encrypted_input_in_arrival_order() {
     ));
     for byte in 2..5 {
         assert!(
-            matches!(f.host.next_event(), Some(Event::Notification { token: 1, handle, data }) if handle == u16::from(byte + 3) && data.bytes() == [byte; 64])
+            matches!(f.host.next_event(), Some(Event::Notification { token: 1, handle, early: true, data }) if handle == u16::from(byte + 3) && data.bytes() == [byte; 64])
         );
     }
     assert!(f.host.next_event().is_none());

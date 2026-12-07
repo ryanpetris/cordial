@@ -479,10 +479,12 @@ impl Link {
         self.activate_pending = false;
         self.forward_pending = true;
     }
-    /// Continues `old`'s operation numbering on the same link, so a late
-    /// completion of `old`'s request never matches a request of this runtime.
-    pub(crate) fn continue_sequence(&mut self, old: &Link) {
-        self.sequence = old.sequence;
+    pub(crate) fn operation_sequence(&self) -> u32 {
+        self.sequence
+    }
+    /// Keeps late completions from matching new requests on the same link.
+    pub(crate) fn continue_sequence(&mut self, sequence: u32) {
+        self.sequence = sequence;
     }
     /// The largest output report the transport accepts.
     pub fn max_output(&self) -> usize {

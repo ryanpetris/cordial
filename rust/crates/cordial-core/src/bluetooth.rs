@@ -43,6 +43,13 @@ pub enum ReportType {
     Output,
     Feature,
 }
+/// Evidence of a peer's database change without a usable application link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheChange {
+    Confirmed,
+    /// A possible Service Changed indication. `None` means the handle was lost.
+    Candidate(Option<u16>),
+}
 /// A service's parsed report map, owned from discovery through admission.
 pub struct Descriptor {
     pub service: ServiceId,
@@ -213,6 +220,16 @@ pub enum Event {
         link: LinkId,
         descriptors: Vec<Descriptor>,
         layout: Layout,
+    },
+    /// The link's handles are no longer usable. A new Connected event admits
+    /// input again after discovery, or Disconnected ends the link.
+    LayoutInvalidated {
+        link: LinkId,
+    },
+    /// A bonded peer may have changed its database before admission or during teardown.
+    PeerCacheChange {
+        peer: Peer,
+        change: CacheChange,
     },
     Security {
         link: LinkId,

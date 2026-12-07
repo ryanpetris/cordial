@@ -52,7 +52,13 @@ impl<S: RecordStore> Backend<S> {
         let classic = None;
         let event = classic.or_else(|| self.ble.next_event())?;
         if self.state.core.inner.borrow().failed
-            && !matches!(event, AppEvent::Failed(_) | AppEvent::Restarting(_))
+            && !matches!(
+                event,
+                AppEvent::Failed(_)
+                    | AppEvent::Restarting(_)
+                    | AppEvent::LayoutInvalidated { .. }
+                    | AppEvent::PeerCacheChange { .. }
+            )
         {
             if let AppEvent::Incoming { attempt, peer } = event {
                 if peer.transport == Transport::Ble {
@@ -456,8 +462,17 @@ impl<S: RecordStore> EventSource for Backend<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::gap::tests::fixture::{Fixture, NOW, PEER};
+    use super::super::gap::tests::fixture::{Fixture, NOW, PEER, support};
     use super::*;
+    use alloc::vec;
+    use cordial_core::{
+        application::{Application, Build},
+        bluetooth::{CacheChange, DatabaseHash, ReportMap},
+        devices::Policy,
+        gatt::{Attribute, Table},
+        storage::record_key,
+    };
+    use embassy_futures::block_on;
     use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
@@ -548,7 +563,213 @@ mod tests {
             }
         }
         assert!(terminal);
+        if failed {
+            core.inner.borrow_mut().emit(
+                None,
+                Event::CacheCandidate {
+                    peer: PEER,
+                    handle: Some(9),
+                },
+                core,
+            );
+            embassy_futures::block_on(backend.poll());
+            assert!(matches!(
+                backend.next_event(),
+                Some(AppEvent::PeerCacheChange {
+                    peer: PEER,
+                    change: CacheChange::Candidate(Some(9))
+                })
+            ));
+        }
         embassy_futures::block_on(backend.poll());
         assert!(backend.ble_offer.is_none());
+    }
+
+    #[test]
+    fn confirmed_cache_changes_survive_a_radio_fault_in_either_order() {
+        let Ok(case) = std::env::var("CORDIAL_COMBINED_CHANGE_CASE") else {
+            let name = "native::combined::tests::confirmed_cache_changes_survive_a_radio_fault_in_either_order";
+            for case in [
+                "change-before",
+                "change-after",
+                "att-before",
+                "att-after",
+                "host-after",
+            ] {
+                assert!(
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", name])
+                        .env("CORDIAL_COMBINED_CHANGE_CASE", case)
+                        .status()
+                        .unwrap()
+                        .success(),
+                    "{case}"
+                );
+            }
+            return;
+        };
+        let f = Fixture::new(Some(true));
+        let state = f.state;
+        let core = &state.core;
+        let mut radio = Backend {
+            state,
+            ble: cordial_ble_hid::Backend::new(Host { state }, || NOW.load(Relaxed)).unwrap(),
+            links: [None; ACTIVE_CONNECTIONS],
+            pairing: None,
+            ble_offer: None,
+            enabled: [false, true],
+        };
+        let mut store = support::Store::default();
+        block_on(cordial_core::storage::open(&mut store)).unwrap();
+        let map = vec![
+            5, 1, 9, 6, 0xa1, 1, 5, 7, 0x19, 4, 0x29, 11, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8, 0x81,
+            2, 0xc0,
+        ];
+        let layout = Layout {
+            hash: Some(DatabaseHash([7; 16])),
+            maps: vec![ReportMap(map)],
+            table: Some(
+                Table::new(vec![
+                    Attribute::primary_service(1, 4, 0x1801u16.into()).unwrap(),
+                    Attribute::characteristic(2, 0x20, 3, 0x2a05u16.into()).unwrap(),
+                    Attribute::descriptor(4, 0x2902u16.into(), &[]).unwrap(),
+                    Attribute::primary_service(5, 12, 0x1812u16.into()).unwrap(),
+                    Attribute::characteristic(6, 2, 7, 0x2a4bu16.into()).unwrap(),
+                    Attribute::characteristic(9, 0x12, 10, 0x2a4du16.into()).unwrap(),
+                    Attribute::descriptor(11, 0x2902u16.into(), &[]).unwrap(),
+                    Attribute::descriptor(12, 0x2908u16.into(), &[0, 1]).unwrap(),
+                ])
+                .unwrap(),
+            ),
+        };
+        let encoded = cordial_core::layouts::encode(&layout).unwrap();
+        let mut other = PEER;
+        other.address[5] ^= 1;
+        for (id, peer) in [(1, PEER), (2, other)] {
+            let mut policy = Policy::paired(id, peer, b"Keyboard");
+            policy.setup_pending = false;
+            block_on(cordial_core::bonds::commit(
+                &mut store,
+                &policy,
+                &support::bond(id, peer),
+            ))
+            .unwrap();
+            store.records.insert(record_key(5, id), encoded.clone());
+        }
+        let mut app = Application::new(Build {
+            development: false,
+            version: "test",
+            board: "test",
+            default_adapter_name: "Test adapter",
+            adapter_id: "adapter".into(),
+            profile_memory_budget: None,
+            restart: || panic!("restarted"),
+            bootloader: None,
+        });
+        core.inner.borrow_mut().emit(None, Event::Ready, core);
+        block_on(radio.poll());
+        assert!(matches!(radio.next_event(), Some(AppEvent::Ready)));
+        block_on(app.event(AppEvent::Ready, &mut store, &mut radio, 0));
+        radio.reconnect(&[PEER.into()]).unwrap();
+        f.until(0x200d);
+        f.status(0x200d, 0);
+        f.connection(PEER, 0x40);
+        block_on(radio.poll());
+        let event = radio.next_event().unwrap();
+        assert!(matches!(event, AppEvent::Incoming { peer: PEER, .. }));
+        block_on(app.event(event, &mut store, &mut radio, NOW.load(Relaxed)));
+        let link = app
+            .manager
+            .link_for(app.manager.peer(PEER).unwrap())
+            .unwrap();
+        f.encrypted(0x40);
+        block_on(radio.poll());
+        let event = radio.next_event().unwrap();
+        assert!(matches!(event, AppEvent::Security { link: id, .. } if id == link));
+        block_on(app.event(event, &mut store, &mut radio, NOW.load(Relaxed)));
+
+        let key = record_key(5, 1);
+        store.fail_load = Some(key);
+        let reads = store.reads.len();
+        let (source, order) = case.split_once('-').unwrap();
+        if source != "change" {
+            assert_eq!(f.take_att(), [8, 1, 0, 0xff, 0xff, 0x2a, 0x2b]);
+        }
+        let complete = || match source {
+            "change" => f.att(&[0x1d, 3, 0, 1, 0, 0xff, 0xff]),
+            "att" => f.att(&[1, 8, 1, 0, 0x12]),
+            "host" => {
+                // The same status byte outside ATT dispatch is not a peer error.
+                let mut packet = [
+                    sys::GATT_EVENT_QUERY_COMPLETE as u8,
+                    7,
+                    0x40,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x12,
+                ];
+                unsafe {
+                    gap::gatt_callback(
+                        sys::HCI_EVENT_PACKET as u8,
+                        0,
+                        packet.as_mut_ptr(),
+                        packet.len() as u16,
+                    );
+                }
+            }
+            _ => unreachable!(),
+        };
+        let fail = || {
+            core.inner
+                .borrow_mut()
+                .failure(Error::ConnectionFailed, core)
+        };
+        let before = order == "before";
+        if before {
+            complete();
+            fail();
+        } else {
+            fail();
+            complete();
+            if source != "change" {
+                f.disconnected(0x40);
+            }
+        }
+        block_on(radio.poll());
+        for cache_change in [before, !before] {
+            if cache_change && source == "host" {
+                continue;
+            }
+            let event = radio.next_event().unwrap();
+            if cache_change {
+                if before {
+                    assert!(
+                        matches!(event, AppEvent::LayoutInvalidated { link: id } if id == link)
+                    );
+                } else {
+                    assert!(matches!(
+                        event,
+                        AppEvent::PeerCacheChange {
+                            peer: PEER,
+                            change: CacheChange::Confirmed,
+                        }
+                    ));
+                    assert!(app.manager.connection(link).is_none());
+                }
+            } else {
+                assert!(matches!(event, AppEvent::Failed(Error::ConnectionFailed)));
+            }
+            block_on(app.event(event, &mut store, &mut radio, NOW.load(Relaxed)));
+        }
+        assert!(radio.next_event().is_none());
+        assert!(!store.reads[reads..].contains(&key));
+        assert_eq!(
+            store.records.get(&key),
+            (source == "host").then_some(&encoded)
+        );
+        assert_eq!(store.records.get(&record_key(5, 2)), Some(&encoded));
     }
 }

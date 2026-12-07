@@ -1,19 +1,25 @@
 use super::*;
 use cordial_core::{
     bluetooth::{DatabaseHash, LAYOUT_SERVICES},
-    gatt::{self, Attribute, Handles, MAX_ATTRIBUTES, PrimaryService, Table, Uuid},
+    gatt::{
+        self, Attribute, DATABASE_HASH, GENERIC_ATTRIBUTE, Handles, MAX_ATTRIBUTES, PrimaryService,
+        SERVICE_CHANGED, Table, Uuid,
+    },
 };
-
-const DATABASE_HASH: u16 = 0x2b2a;
 
 #[derive(Clone, Copy)]
 pub(super) enum Step {
-    Hash(Option<u16>),
+    Hash,
     Services,
+    ChangeCharacteristic,
+    ChangeDescriptor(u16, u16),
     Includes(usize, u16),
     Characteristics(usize),
     Descriptors(usize, usize),
     Reference(usize, usize),
+    ServiceChanged,
+    ReadFeatures(u16),
+    WriteFeatures(u16),
     Map(usize),
     Protocol(usize),
     Subscribe(usize),
@@ -37,6 +43,12 @@ pub(super) struct Discovery {
     services: Vec<PrimaryService>,
     ranges: Vec<(u16, u16)>,
     references: Vec<(usize, u16, Uuid)>,
+    gatt: Option<PrimaryService>,
+    change: Option<(u16, u16, u8)>,
+    change_cccd: u16,
+    pub(super) change_known: bool,
+    change_subscription_failed: bool,
+    cache_read_invalid: bool,
 }
 
 impl Link {
@@ -69,24 +81,13 @@ impl Pending {
 impl<H: Host> Backend<H> {
     pub(super) fn begin_setup(&mut self, link: &mut Link) -> Result<(), Error> {
         link.stage = Stage::Setup;
-        if link.saved {
-            if link.layout.hash.is_none() {
-                return self.setup(link, Step::Services);
-            }
-            let Some(handle) = link
-                .layout
-                .table
-                .as_ref()
-                .and_then(|t| t.value_handle(DATABASE_HASH))
-            else {
-                return self.discover(link);
-            };
-            return self.setup(link, Step::Hash(Some(handle)));
+        if link.saved && link.layout.hash.is_none() {
+            return self.setup(link, Step::Services);
         }
-        self.setup(link, Step::Hash(None))
+        self.setup(link, Step::Hash)
     }
 
-    fn discover(&mut self, link: &mut Link) -> Result<(), Error> {
+    pub(super) fn discover(&mut self, link: &mut Link) -> Result<(), Error> {
         self.discover_scope(link, Scope::All)
     }
 
@@ -96,6 +97,7 @@ impl<H: Host> Backend<H> {
         link.descriptors = Vec::new();
         link.services = Vec::new();
         link.reports = Vec::new();
+        link.subscriptions_started = 0;
         link.info = information::Information::default();
         link.setup = Discovery {
             scope,
@@ -104,7 +106,7 @@ impl<H: Host> Backend<H> {
         self.setup(
             link,
             if scope == Scope::All {
-                Step::Hash(None)
+                Step::Hash
             } else {
                 Step::Services
             },
@@ -133,12 +135,22 @@ impl<H: Host> Backend<H> {
     }
 
     fn setup(&mut self, link: &mut Link, step: Step) -> Result<(), Error> {
+        self.submit_setup(link, step, &[])
+    }
+
+    fn submit_setup(&mut self, link: &mut Link, step: Step, bytes: &[u8]) -> Result<(), Error> {
         let request = self.sequence()?;
         let token = link.token;
+        link.setup.cache_read_invalid = false;
         let result = match step {
-            Step::Hash(Some(handle)) => self.host.read(token, request, handle, false),
-            Step::Hash(None) => self.host.read_by_uuid(token, request, DATABASE_HASH),
+            Step::Hash => self.host.read_by_uuid(token, request, DATABASE_HASH),
             Step::Services => self.host.services(token, request),
+            Step::ChangeCharacteristic => {
+                let gatt = link.setup.gatt.unwrap();
+                self.host
+                    .characteristics(token, request, gatt.start, gatt.end)
+            }
+            Step::ChangeDescriptor(start, end) => self.host.descriptors(token, request, start, end),
             Step::Includes(i, start) => {
                 link.setup.last_include = None;
                 self.host
@@ -159,6 +171,14 @@ impl<H: Host> Backend<H> {
                 self.host
                     .read(token, request, link.setup.references[i].1, true)
             }
+            Step::ServiceChanged => {
+                let (value, _, properties) = link.setup.change.unwrap();
+                let cccd = link.setup.change_cccd;
+                self.host
+                    .subscribe(token, request, value, cccd, properties & 0x20 != 0)
+            }
+            Step::ReadFeatures(handle) => self.host.read(token, request, handle, false),
+            Step::WriteFeatures(handle) => self.host.write(token, request, handle, bytes, true),
             Step::Map(i) => self
                 .host
                 .read(token, request, link.services[i].report_map, false),
@@ -186,6 +206,10 @@ impl<H: Host> Backend<H> {
             }
         };
         result?;
+        if let Step::Subscribe(i) = step {
+            // An already enabled CCCD can deliver reports before the write completes.
+            link.subscriptions_started = i + 1;
+        }
         link.pending = Some(Pending {
             request,
             operation: Operation::Setup(step),
@@ -204,7 +228,10 @@ impl<H: Host> Backend<H> {
             NativeEvent::Complete {
                 result, att_error, ..
             } => {
-                let data = link.pending.take().unwrap().data;
+                let mut data = link.pending.take().unwrap().data;
+                if link.setup.cache_read_invalid {
+                    data.clear();
+                }
                 if let Some((error, rank)) = link.setup.row_fault.take() {
                     if let Err(error) = result
                         && !att_error
@@ -216,8 +243,52 @@ impl<H: Host> Backend<H> {
                 self.setup_complete(link, step, result, att_error, data)
             }
             _ if link.setup.row_fault.is_some() => Ok(()),
+            NativeEvent::Characteristic {
+                declaration,
+                value,
+                properties,
+                uuid,
+                ..
+            } if matches!(step, Step::ChangeCharacteristic) => {
+                if let Some((first, end, _)) = link.setup.change.as_mut() {
+                    if declaration > *first {
+                        *end = (*end).min(declaration - 1);
+                    }
+                } else {
+                    let gatt = link.setup.gatt.unwrap();
+                    if uuid.as_u16() == Some(SERVICE_CHANGED)
+                        && gatt.start < declaration
+                        && declaration < value
+                        && value <= gatt.end
+                    {
+                        link.setup.change = Some((value, gatt.end, properties));
+                    }
+                }
+                Ok(())
+            }
+            NativeEvent::Descriptor { handle, uuid, .. }
+                if matches!(step, Step::ChangeDescriptor(start, end)
+                    if (start..=end).contains(&handle)) =>
+            {
+                if uuid.as_u16() == Some(0x2902) && link.setup.change_cccd == 0 {
+                    link.setup.change_cccd = handle;
+                }
+                Ok(())
+            }
+            NativeEvent::Descriptor { .. } if matches!(step, Step::ChangeDescriptor(..)) => Ok(()),
             NativeEvent::Data { offset, data, .. }
-                if matches!(step, Step::Hash(_) | Step::Reference(_, _) | Step::Map(_)) =>
+                if matches!(step, Step::Hash | Step::ReadFeatures(_)) =>
+            {
+                link.setup.cache_read_invalid |= link
+                    .pending
+                    .as_mut()
+                    .unwrap()
+                    .append(offset, data.bytes(), 512)
+                    .is_err();
+                Ok(())
+            }
+            NativeEvent::Data { offset, data, .. }
+                if matches!(step, Step::Reference(_, _) | Step::Map(_)) =>
             {
                 link.pending
                     .as_mut()
@@ -256,6 +327,11 @@ impl<H: Host> Backend<H> {
                     start, end, uuid, ..
                 },
             ) => {
+                if uuid.as_u16() == Some(GENERIC_ATTRIBUTE) && start != 0 && start < end {
+                    discovery
+                        .gatt
+                        .get_or_insert(PrimaryService { start, end, uuid });
+                }
                 if !link.saved {
                     if gatt::service_rank(uuid) < discovery.scope as u8 {
                         return Ok(());
@@ -324,6 +400,13 @@ impl<H: Host> Backend<H> {
                     Attribute::characteristic(declaration, properties, value, uuid)?,
                     MAX_ATTRIBUTES,
                 )?;
+                if service.uuid.as_u16() == Some(GENERIC_ATTRIBUTE)
+                    && uuid.as_u16() == Some(SERVICE_CHANGED)
+                {
+                    discovery
+                        .change
+                        .get_or_insert((value, service.end, properties));
+                }
                 push(&mut discovery.ranges, (value, service.end), MAX_ATTRIBUTES)?;
             }
             (Step::Descriptors(_, i), NativeEvent::Descriptor { handle, uuid, .. }) => {
@@ -358,12 +441,45 @@ impl<H: Host> Backend<H> {
         att_error: bool,
         data: Vec<u8>,
     ) -> Result<(), Error> {
+        match step {
+            Step::ServiceChanged => {
+                if !att_error {
+                    result?;
+                }
+                return self.change_subscription(link, result.is_ok());
+            }
+            Step::ReadFeatures(handle) => {
+                if result.is_ok() && !link.setup.cache_read_invalid {
+                    let mut data = data;
+                    let default = [1];
+                    let bytes: &[u8] = match data.first_mut() {
+                        Some(features) if *features & 1 == 0 => {
+                            *features |= 1;
+                            &data
+                        }
+                        None => &default[..],
+                        _ => return self.hid_setup(link),
+                    };
+                    if self
+                        .submit_setup(link, Step::WriteFeatures(handle), bytes)
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                return self.hid_setup(link);
+            }
+            Step::WriteFeatures(_) => return self.hid_setup(link),
+            _ => {}
+        }
         if let Err(error) = result {
             match step {
                 // The device has no hash, keeps the value to itself, or lists no includes.
-                Step::Hash(_) | Step::Reference(_, _) | Step::Includes(_, _) if att_error => {}
+                Step::Hash | Step::Reference(_, _) | Step::Includes(_, _) if att_error => {}
+                Step::ChangeCharacteristic | Step::ChangeDescriptor(..) if att_error => {}
                 Step::Services | Step::Subscribe(_) if link.saved && att_error => {
-                    return self.discover(link);
+                    self.invalidate(link);
+                    return Ok(());
                 }
                 Step::Characteristics(_) | Step::Descriptors(_, _) if att_error => {
                     return self.narrow(link, error, Self::rank(link, step));
@@ -373,7 +489,7 @@ impl<H: Host> Backend<H> {
             }
         }
         match step {
-            Step::Hash(_) => {
+            Step::Hash => {
                 let hash = if result.is_ok() {
                     <[u8; 16]>::try_from(data.as_slice()).ok().map(DatabaseHash)
                 } else {
@@ -381,9 +497,10 @@ impl<H: Host> Backend<H> {
                 };
                 if link.saved {
                     if hash == link.layout.hash {
-                        return self.subscribe_from(link, 0);
+                        return self.cache_setup(link);
                     }
-                    return self.discover(link);
+                    self.invalidate(link);
+                    return Ok(());
                 }
                 link.layout.hash = hash;
                 self.setup(link, Step::Services)
@@ -397,9 +514,10 @@ impl<H: Host> Backend<H> {
                     .primary_services()
                     .eq(link.setup.services.iter().copied())
                 {
-                    self.subscribe_from(link, 0)
+                    self.cache_setup(link)
                 } else {
-                    self.discover(link)
+                    self.invalidate(link);
+                    Ok(())
                 }
             }
             Step::Services => {
@@ -410,6 +528,33 @@ impl<H: Host> Backend<H> {
                     .any(|s| gatt::service_rank(s.uuid) == Scope::Hid as u8)
                 {
                     return Err(Error::UnsupportedHid);
+                }
+                if link.setup.gatt.is_none() {
+                    self.watch_discovered_change(link, None);
+                } else if link.setup.scope != Scope::All {
+                    return self.setup(link, Step::ChangeCharacteristic);
+                }
+                self.include_from(link, 0)
+            }
+            Step::ChangeCharacteristic => {
+                if result.is_ok() {
+                    if self.watch_discovered_change(link, link.setup.change.map(|c| c.0)) {
+                        return Ok(());
+                    }
+                    if let Some((value, end, properties)) = link.setup.change
+                        && value < end
+                        && properties & 0x30 != 0
+                    {
+                        return self.setup(link, Step::ChangeDescriptor(value + 1, end));
+                    }
+                } else {
+                    link.setup.change = None;
+                }
+                self.include_from(link, 0)
+            }
+            Step::ChangeDescriptor(..) => {
+                if result.is_err() {
+                    link.setup.change_cccd = 0;
                 }
                 self.include_from(link, 0)
             }
@@ -422,7 +567,14 @@ impl<H: Host> Backend<H> {
                 }
                 self.setup(link, Step::Characteristics(i))
             }
-            Step::Characteristics(i) => self.describe_from(link, i, 0),
+            Step::Characteristics(i) => {
+                if link.setup.services[i].uuid.as_u16() == Some(GENERIC_ATTRIBUTE)
+                    && self.watch_discovered_change(link, link.setup.change.map(|c| c.0))
+                {
+                    return Ok(());
+                }
+                self.describe_from(link, i, 0)
+            }
             Step::Descriptors(i, j) => self.describe_from(link, i, j + 1),
             Step::Reference(i, j) => {
                 let (index, handle, uuid) = link.setup.references[j];
@@ -447,6 +599,7 @@ impl<H: Host> Backend<H> {
             }
             Step::Protocol(i) => self.next_map(link, i),
             Step::Subscribe(i) => self.subscribe_from(link, i + 1),
+            Step::ServiceChanged | Step::ReadFeatures(_) | Step::WriteFeatures(_) => unreachable!(),
         }
     }
 
@@ -487,17 +640,86 @@ impl<H: Host> Backend<H> {
         }
         let discovery = core::mem::take(&mut link.setup);
         link.setup.scope = discovery.scope;
+        link.setup.change = discovery.change;
+        link.setup.change_cccd = discovery.change_cccd;
         let table = Table::new(discovery.rows).and_then(|table| Ok((table.interpret()?, table)));
         match table {
             Ok((handles, table)) => {
                 link.use_handles(handles);
                 link.layout.table = Some(table);
-                self.setup(link, Step::Map(0))
+                self.cache_setup(link)
             }
             Err(error) => {
                 let rank = link.setup.scope as u8;
                 self.narrow(link, error, rank)
             }
+        }
+    }
+
+    fn cache_setup(&mut self, link: &mut Link) -> Result<(), Error> {
+        if let Some((value, cccd, properties)) =
+            link.layout.table.as_ref().and_then(Table::service_changed)
+        {
+            link.setup.change = Some((value, value, properties));
+            link.setup.change_cccd = cccd;
+        }
+        if let Some((_, _, properties)) = link.setup.change {
+            if link.setup.change_cccd != 0 && properties & 0x30 != 0 {
+                return self.setup(link, Step::ServiceChanged);
+            }
+            return self.change_subscription(link, false);
+        }
+        self.cache_features(link)
+    }
+
+    fn watch_discovered_change(&mut self, link: &mut Link, handle: Option<u16>) -> bool {
+        link.setup.change_known = true;
+        link.change_handle = handle;
+        self.host.watch_change(link.token, handle);
+        let changed =
+            handle.is_some_and(|h| link.early_change_lost || link.early_changes.contains(&h));
+        link.early_changes.clear();
+        link.early_change_lost = false;
+        if changed {
+            self.invalidate(link);
+        }
+        changed
+    }
+
+    fn change_subscription(&mut self, link: &mut Link, subscribed: bool) -> Result<(), Error> {
+        if !subscribed {
+            // Without a working change channel, a matching service list does not validate handles.
+            if link.saved && link.layout.hash.is_none() {
+                self.invalidate(link);
+                return Ok(());
+            }
+            link.setup.change_subscription_failed = link.layout.hash.is_none();
+        }
+        self.cache_features(link)
+    }
+
+    fn cache_features(&mut self, link: &mut Link) -> Result<(), Error> {
+        if !link.features_checked
+            && link.layout.hash.is_some()
+            && let Some(handle) = link
+                .layout
+                .table
+                .as_ref()
+                .and_then(Table::client_supported_features)
+        {
+            link.features_checked = true;
+            if self.setup(link, Step::ReadFeatures(handle)).is_ok() {
+                return Ok(());
+            }
+        }
+        self.hid_setup(link)
+    }
+
+    fn hid_setup(&mut self, link: &mut Link) -> Result<(), Error> {
+        if link.saved {
+            self.subscribe_from(link, 0)
+        } else {
+            self.setup(link, Step::Map(0))
         }
     }
 
@@ -526,15 +748,27 @@ impl<H: Host> Backend<H> {
         }
 
         link.stage = Stage::Ready;
-        let scope = core::mem::take(&mut link.setup).scope;
+        link.early_changes = Vec::new();
+        link.early_change_lost = false;
+        let discovery = core::mem::take(&mut link.setup);
         link.existing_bonds = Vec::new();
         let layout = if link.saved {
             link.verify = Some(0);
             None
         } else {
             let layout = core::mem::take(&mut link.layout);
-            (scope == Scope::All).then_some(layout)
+            if discovery.scope == Scope::All && !discovery.change_subscription_failed {
+                Some(layout)
+            } else {
+                // A prior boot's layout can still be on disk even if none was supplied.
+                if !link.invalidated {
+                    self.events
+                        .push_back(Event::LayoutInvalidated { link: link.id });
+                }
+                None
+            }
         };
+        link.invalidated = false;
         self.events.push_back(Event::Connected {
             link: link.id,
             descriptors: core::mem::take(&mut link.descriptors),

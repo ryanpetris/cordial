@@ -5,8 +5,8 @@ use cordial_ble_hid::{
 use cordial_core::model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod};
 use cordial_core::{
     bluetooth::{
-        Bluetooth, ConnectionPeer, ConnectionSecurity, DatabaseHash, Event, Layout, ReportMap,
-        ReportType,
+        Bluetooth, CacheChange, ConnectionPeer, ConnectionSecurity, DatabaseHash, Event, Layout,
+        ReportMap, ReportType,
     },
     devices::Peer,
     gatt::{Attribute, MAX_ATTRIBUTES, Table, Uuid},
@@ -41,6 +41,9 @@ const MAP: &[u8] = &[
 ];
 const HASH: [u8; 16] = [0x5a; 16];
 const HASH_HANDLE: u16 = 4;
+const CHANGE: u16 = 5;
+const CHANGE_CCCD: u16 = 7;
+const FEATURES: u16 = 9;
 const INCLUDED: [(u16, u16, u16, Option<u16>); 3] = [
     (241, 100, 119, Some(0x180f)),
     (242, 200, 219, Some(0x180a)),
@@ -70,6 +73,7 @@ struct State {
     bonds: Vec<Peer>,
     forgotten: Vec<Peer>,
     writes: Vec<(u16, Vec<u8>)>,
+    change_acks: Vec<(u32, u32)>,
     responses: Vec<bool>,
     output_properties: Option<u8>,
     connects: usize,
@@ -104,6 +108,14 @@ struct State {
     reject_hash: bool,
     short_hash: bool,
     moved_service: bool,
+    moved_report: bool,
+    change_properties: Option<u8>,
+    missing_change_cccd: bool,
+    change_subscription_error: Option<bool>,
+    features: Option<Vec<u8>>,
+    reject_features_write: bool,
+    hold_output: bool,
+    out_of_sync: bool,
     /// Single-handle vendor services listed after the others.
     vendor_services: u16,
     /// Number of upcoming accept-list, scan, offer, and disconnect submissions
@@ -118,6 +130,10 @@ impl Mock {
         s.gatt.push(probe);
         if s.reject_hash {
             return Err(Error::Busy);
+        }
+        if std::mem::take(&mut s.out_of_sync) {
+            s.events.push_back(Raw::DatabaseOutOfSync { request });
+            return Ok(());
         }
         let (result, att_error) = match (s.hash_error, s.hash) {
             (Some((error, att_error)), _) => (Err(error), att_error),
@@ -164,6 +180,9 @@ impl Host for Mock {
     }
     fn promote(&mut self, _: u32) {
         self.0.borrow_mut().log.push(("promote", 0));
+    }
+    fn acknowledge_change(&mut self, token: u32, revision: u32) {
+        self.0.borrow_mut().change_acks.push((token, revision));
     }
     async fn changed(&self) {}
     fn start(&mut self) -> Result<(), Error> {
@@ -326,7 +345,7 @@ impl Host for Mock {
     fn descriptors(&mut self, _: u32, request: u32, start: u16, end: u16) -> Result<(), Error> {
         let mut s = self.0.borrow_mut();
         s.gatt.push(Descriptors(start, end));
-        for (handle, uuid) in descriptors()
+        for (handle, uuid) in descriptors(&s)
             .into_iter()
             .filter(|(h, _)| (start..=end).contains(h))
         {
@@ -368,6 +387,7 @@ impl Host for Mock {
         };
         // Zero-length Usage Page globals are legal and add no report fields.
         map.resize(s.map_size.max(map.len()), 0x04);
+        let features = s.features.clone();
         let bytes: &[u8] = match handle {
             102 => &[51],
             104 => &[4, 0, 0, 0, 0, 0, 0],
@@ -375,8 +395,13 @@ impl Host for Mock {
             202 => b"1.2.3",
             302 => b"Full device name",
             12 | 52 => &map,
-            16 | 56 => &[9, 1],
-            22 | 62 => &[9, 2],
+            16 if !s.moved_report => &[9, 1],
+            17 if s.moved_report => &[9, 1],
+            22 if !s.moved_report => &[9, 2],
+            24 if s.moved_report => &[9, 2],
+            56 => &[9, 1],
+            62 => &[9, 2],
+            FEATURES => features.as_deref().unwrap_or_default(),
             248 => &[1, 3],
             _ => &[1, 2, 3],
         };
@@ -403,10 +428,29 @@ impl Host for Mock {
         bytes: &[u8],
         response: bool,
     ) -> Result<(), Error> {
-        self.0.borrow_mut().gatt.push(Write(handle, response));
-        self.0.borrow_mut().responses.push(response);
-        self.0.borrow_mut().writes.push((handle, bytes.to_vec()));
-        self.complete(request);
+        let mut s = self.0.borrow_mut();
+        s.gatt.push(Write(handle, response));
+        s.responses.push(response);
+        s.writes.push((handle, bytes.to_vec()));
+        let complete = if std::mem::take(&mut s.out_of_sync) {
+            Raw::DatabaseOutOfSync { request }
+        } else {
+            let rejected = handle == FEATURES && s.reject_features_write;
+            Raw::Complete {
+                request,
+                result: if rejected {
+                    Err(Error::UnsupportedHid)
+                } else {
+                    Ok(())
+                },
+                att_error: rejected,
+            }
+        };
+        if s.hold_output && matches!(handle, 21 | 23) {
+            s.held.push_back(complete);
+        } else {
+            s.events.push_back(complete);
+        }
         Ok(())
     }
     fn subscribe(
@@ -425,7 +469,11 @@ impl Host for Mock {
         s.responses.push(true);
         s.writes
             .push((cccd, vec![if indications { 2 } else { 1 }, 0]));
-        let failure = s.fail_subscribe.take();
+        let failure = if value == CHANGE {
+            s.change_subscription_error
+        } else {
+            s.fail_subscribe.take()
+        };
         let complete = Raw::Complete {
             request,
             result: failure.map_or(Ok(()), |_| Err(Error::Timeout)),
@@ -524,6 +572,7 @@ fn pairing_waits_for_saved_policy_then_discovers_service_scoped_reports() {
     state.borrow_mut().events.push_back(Raw::Notification {
         token,
         handle: 55,
+        early: false,
         data: Data::new(&[8]).unwrap(),
     });
     block_on(b.poll());
@@ -762,6 +811,7 @@ fn reused_slot_rejects_old_input_and_operation_results() {
     state.borrow_mut().events.push_back(Raw::Notification {
         token: old,
         handle: 15,
+        early: false,
         data: Data::new(&[4]).unwrap(),
     });
     state.borrow_mut().events.push_back(Raw::Complete {
@@ -1002,7 +1052,9 @@ fn successful_discovery_without_bas_reports_zero_instances() {
 
 fn primary_services(s: &State) -> Vec<(u16, u16, Uuid)> {
     let mut services = Vec::new();
-    if s.hash_characteristic {
+    if s.change_properties.is_some() {
+        services.push((1, 9, 0x1801.into()));
+    } else if s.hash_characteristic {
         services.push((1, 4, 0x1801.into()));
     }
     if !s.no_hid {
@@ -1030,15 +1082,26 @@ fn vendor() -> Uuid {
 
 fn chars(s: &State, start: u16) -> Vec<(u16, u16, u8, Uuid)> {
     if start == 1 {
+        if let Some(properties) = s.change_properties {
+            let mut chars = vec![(4, CHANGE, properties, 0x2a05.into())];
+            if s.hash_characteristic {
+                chars.insert(0, (2, 3, 2, 0x2b2a.into()));
+            }
+            if s.features.is_some() {
+                chars.push((8, FEATURES, 0x0a, 0x2b29.into()));
+            }
+            return chars;
+        }
         return vec![(2, HASH_HANDLE, 2, 0x2b2a.into())];
     }
     if start < 100 {
+        let moved = u16::from(start == 10 && s.moved_report);
         let mut chars = vec![
             (start + 1, start + 2, 2, 0x2a4b.into()),
-            (start + 4, start + 5, 0x12, 0x2a4d.into()),
+            (start + 4, start + 5 + moved, 0x12, 0x2a4d.into()),
             (
                 start + 10,
-                start + 11,
+                start + 11 + moved * 2,
                 s.output_properties.unwrap_or(8),
                 0x2a4d.into(),
             ),
@@ -1062,11 +1125,12 @@ fn chars(s: &State, start: u16) -> Vec<(u16, u16, u8, Uuid)> {
     vec![(start + 1, start + 2, properties, uuid)]
 }
 
-fn descriptors() -> [(u16, Uuid); 10] {
-    [
-        (16, 0x2908.into()),
-        (17, 0x2902.into()),
-        (22, 0x2908.into()),
+fn descriptors(s: &State) -> Vec<(u16, Uuid)> {
+    let moved = u16::from(s.moved_report);
+    let mut descriptors = vec![
+        (16 + moved, 0x2908.into()),
+        (17 + 2 * moved, 0x2902.into()),
+        (22 + 2 * moved, 0x2908.into()),
         (56, 0x2908.into()),
         (57, 0x2902.into()),
         (62, 0x2908.into()),
@@ -1074,7 +1138,11 @@ fn descriptors() -> [(u16, Uuid); 10] {
         (104, 0x2904.into()),
         (247, vendor()),
         (248, 0x2908.into()),
-    ]
+    ];
+    if s.change_properties.is_some() && !s.missing_change_cccd {
+        descriptors.insert(0, (CHANGE_CCCD, 0x2902.into()));
+    }
+    descriptors
 }
 
 fn layout_for(s: &State) -> Layout {
@@ -1089,14 +1157,14 @@ fn layout_for(s: &State) -> Layout {
         for (declaration, value, properties, uuid) in chars(s, start) {
             rows.push(Attribute::characteristic(declaration, properties, value, uuid).unwrap());
         }
-        for (handle, uuid) in descriptors()
+        for (handle, uuid) in descriptors(s)
             .into_iter()
             .filter(|(h, _)| (start..=end).contains(h))
         {
             let value: &[u8] = match handle {
                 _ if s.read_error == Some((handle, true)) => &[],
-                16 | 56 => &[9, 1],
-                22 | 62 => &[9, 2],
+                16 | 17 | 56 if uuid.as_u16() == Some(0x2908) => &[9, 1],
+                22 | 24 | 62 => &[9, 2],
                 248 => &[1, 3],
                 _ => &[],
             };
@@ -1143,6 +1211,7 @@ fn notify(state: &Rc<RefCell<State>>, handle: u16, bytes: &[u8]) {
     state.borrow_mut().events.push_back(Raw::Notification {
         token,
         handle,
+        early: false,
         data: Data::new(bytes).unwrap(),
     });
 }
@@ -1165,7 +1234,7 @@ fn drain(b: &mut Backend<Mock>) -> Vec<Event> {
 }
 
 const SUBSCRIPTIONS: [Request; 2] = [Subscribe(15, 17, false), Subscribe(55, 57, false)];
-const SAVED_HASH: Request = Read(HASH_HANDLE, false);
+const SAVED_HASH: Request = Hash;
 const MAPS: [Request; 2] = [Read(12, false), Read(52, false)];
 const INFO: [Request; 6] = [
     Read(102, false),
@@ -1215,7 +1284,10 @@ fn assert_connected(events: &[Event], expected: Option<&Layout>) {
         descriptors,
         max_output: 244,
         layout,
-    }) = events.get(1)
+    }) = events
+        .iter()
+        .skip(1)
+        .find(|e| matches!(e, Event::Connected { .. }))
     else {
         panic!("expected Connected");
     };
@@ -1386,15 +1458,739 @@ fn mismatching_or_unreadable_confirmation_restarts_full_discovery() {
 }
 
 #[test]
-fn saved_hash_without_a_value_handle_uses_full_discovery() {
+fn saved_hash_without_a_value_handle_is_confirmed_by_uuid() {
     let (mut b, state) = setup(true);
+    state.borrow_mut().hash = Some(HASH);
     let saved = Layout {
         hash: Some(DatabaseHash(HASH)),
         ..layout()
     };
     b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
-    assert_connected(&drain(&mut b), Some(&layout()));
-    assert_eq!(state.borrow().gatt, DISCOVERY);
+    assert_connected(&drain(&mut b), None);
+    assert_eq!(
+        state.borrow().gatt,
+        [&[Hash][..], &SUBSCRIPTIONS, &MAPS].concat()
+    );
+}
+
+fn notification(s: &mut State, token: u32, handle: u16, bytes: &[u8]) {
+    s.events.push_back(Raw::Notification {
+        token,
+        handle,
+        early: false,
+        data: Data::new(bytes).unwrap(),
+    });
+}
+
+const CHANGED: &[u8] = &[10, 0, 29, 0];
+
+#[test]
+fn service_changed_rebuilds_same_ranges_and_drains_the_old_write() {
+    let (mut b, state) = setup(true);
+    state.borrow_mut().change_properties = Some(0x30);
+    let saved = layout_for(&state.borrow());
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+    assert_connected(&drain(&mut b), None);
+    let token = state.borrow().token;
+    assert_eq!(
+        state.borrow().gatt,
+        [
+            Services,
+            Subscribe(CHANGE, CHANGE_CCCD, true),
+            SUBSCRIPTIONS[0],
+            SUBSCRIPTIONS[1],
+            MAPS[0],
+            MAPS[1],
+        ]
+    );
+
+    let peer = Peer {
+        address: [7; 6],
+        ..PEER
+    };
+    let other = LinkId {
+        slot: 1,
+        generation: 2,
+    };
+    state.borrow_mut().bonds.push(peer);
+    b.connect(other, peer.into(), false, Some(&saved)).unwrap();
+    drain(&mut b);
+    let other_token = state.borrow().token;
+    let id = WriteId {
+        link: LINK,
+        sequence: 7,
+    };
+    {
+        let mut s = state.borrow_mut();
+        s.gatt.clear();
+        s.hold_output = true;
+        notification(&mut s, token, CHANGE, &[29, 0, 10, 0]);
+    }
+    assert!(
+        !drain(&mut b)
+            .iter()
+            .any(|e| matches!(e, Event::LayoutInvalidated { .. }))
+    );
+    b.write(id, ServiceId(0), ReportType::Output, Some(9), &[9])
+        .unwrap();
+    {
+        let mut s = state.borrow_mut();
+        s.moved_report = true;
+        notification(&mut s, token, 15, &[1]);
+        notification(&mut s, token, CHANGE, CHANGED);
+        notification(&mut s, token, CHANGE, CHANGED);
+        notification(&mut s, token, 15, &[2]);
+        notification(&mut s, other_token, 15, &[3]);
+    }
+    let events = drain(&mut b);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::LayoutInvalidated { link: LINK }))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(
+        |e| matches!(e, Event::Input(report) if report.link == other && report.payload() == [3])
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Input(report) if report.link == LINK))
+    );
+    assert_eq!(state.borrow().gatt, [Write(21, true)]);
+    assert!(!b.can_write(LINK));
+    assert!(b.can_write(other));
+
+    release(&state);
+    let events = drain(&mut b);
+    let replacement = layout_for(&state.borrow());
+    assert!(events.iter().any(|e| matches!(e, Event::Connected { link: LINK, layout: Some(layout), .. } if layout == &replacement)));
+    assert!(!events.iter().any(|e| matches!(e, Event::Written { .. })));
+    assert_eq!(
+        state.borrow().gatt.iter().filter(|r| **r == Hash).count(),
+        1
+    );
+    assert!(state.borrow().gatt.contains(&Subscribe(16, 19, false)));
+    assert_eq!(
+        state
+            .borrow()
+            .writes
+            .iter()
+            .filter(|(handle, _)| *handle == 21)
+            .count(),
+        1
+    );
+    {
+        let mut s = state.borrow_mut();
+        notification(&mut s, token, 15, &[4]);
+        notification(&mut s, token, 16, &[5]);
+        s.hold_output = false;
+    }
+    let inputs: Vec<_> = drain(&mut b)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Input(report) => Some((report.link, report.payload()[0])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, [(LINK, 5)]);
+    b.write(
+        WriteId { sequence: 8, ..id },
+        ServiceId(0),
+        ReportType::Output,
+        Some(9),
+        &[0],
+    )
+    .unwrap();
+    assert_eq!(state.borrow().writes.last(), Some(&(23, vec![0])));
+}
+
+#[test]
+fn early_change_cannot_be_displaced_by_hid_or_publish_after_disconnect() {
+    let (mut b, state) = setup(true);
+    state.borrow_mut().change_properties = Some(0x10);
+    let saved = layout_for(&state.borrow());
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+    {
+        let mut s = state.borrow_mut();
+        let token = s.token;
+        s.events.push_front(Raw::Notification {
+            token,
+            handle: CHANGE,
+            early: false,
+            data: Data::new(CHANGED).unwrap(),
+        });
+        for _ in 0..64 {
+            notification(&mut s, token, 15, &[1]);
+        }
+        s.moved_report = true;
+        s.hold = true;
+    }
+    let events = drain(&mut b);
+    assert!(matches!(
+        events.first(),
+        Some(Event::LayoutInvalidated { link: LINK })
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Connected { .. } | Event::Input(_)))
+    );
+    assert_eq!(state.borrow().gatt.first(), Some(&Hash));
+    assert!(
+        state
+            .borrow()
+            .gatt
+            .contains(&Subscribe(CHANGE, CHANGE_CCCD, false))
+    );
+    let token = state.borrow().token;
+    state
+        .borrow_mut()
+        .events
+        .push_back(Raw::Disconnected { token, error: None });
+    release(&state);
+    let events = drain(&mut b);
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Disconnected { link: LINK, .. }]
+    ));
+}
+
+#[test]
+fn service_changed_received_while_closing_retires_the_cache() {
+    let (mut b, state) = setup(true);
+    state.borrow_mut().change_properties = Some(0x20);
+    let saved = layout_for(&state.borrow());
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+    assert_connected(&drain(&mut b), None);
+    b.disconnect(LINK);
+    {
+        let mut s = state.borrow_mut();
+        let token = s.token;
+        s.gatt.clear();
+        s.events.push_front(Raw::Notification {
+            token,
+            handle: CHANGE,
+            early: false,
+            data: Data::new(CHANGED).unwrap(),
+        });
+    }
+    assert!(matches!(
+        drain(&mut b).as_slice(),
+        [
+            Event::PeerCacheChange {
+                peer: PEER,
+                change: CacheChange::Confirmed
+            },
+            Event::Disconnected { link: LINK, .. }
+        ]
+    ));
+    assert!(state.borrow().gatt.is_empty());
+}
+
+#[test]
+fn cache_notices_after_radio_failure_keep_the_peer_and_confirmation() {
+    for watched in [true, false] {
+        let (mut b, state) = setup(true);
+        state.borrow_mut().change_properties = Some(0x20);
+        let saved = layout_for(&state.borrow());
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+        assert_connected(&drain(&mut b), None);
+        let token = state.borrow().token;
+        state.borrow_mut().events.extend([
+            Raw::Failed(Error::ConnectionFailed),
+            if watched {
+                Raw::CacheChanged {
+                    token,
+                    revision: 3,
+                    peer: PEER,
+                    handle: CHANGE,
+                }
+            } else {
+                Raw::CacheCandidate {
+                    peer: PEER,
+                    handle: Some(CHANGE),
+                }
+            },
+        ]);
+        let expected = if watched {
+            CacheChange::Confirmed
+        } else {
+            CacheChange::Candidate(Some(CHANGE))
+        };
+        assert!(matches!(
+            drain(&mut b).as_slice(),
+            [
+                Event::Failed(Error::ConnectionFailed),
+                Event::PeerCacheChange {
+                    peer: PEER,
+                    change
+                },
+                Event::Disconnected { link: LINK, .. }
+            ] if *change == expected
+        ));
+        let ack = watched.then_some((token, 3));
+        assert_eq!(state.borrow().change_acks, ack.as_slice());
+    }
+}
+
+#[test]
+fn out_of_sync_on_hash_and_output_does_not_retry_old_operations() {
+    for during_hash in [true, false] {
+        let (mut b, state) = setup(true);
+        {
+            let mut s = state.borrow_mut();
+            s.hash = Some(HASH);
+            s.hash_characteristic = true;
+            s.out_of_sync = during_hash;
+        }
+        let saved = layout_for(&state.borrow());
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+        if !during_hash {
+            assert_connected(&drain(&mut b), None);
+            state.borrow_mut().out_of_sync = true;
+            state.borrow_mut().moved_report = true;
+            let id = WriteId {
+                link: LINK,
+                sequence: 1,
+            };
+            b.write(id, ServiceId(0), ReportType::Output, Some(9), &[1])
+                .unwrap();
+        }
+        let events = drain(&mut b);
+        let invalidated = events
+            .iter()
+            .position(|e| matches!(e, Event::LayoutInvalidated { link: LINK }))
+            .unwrap();
+        assert!(events[invalidated + 1..].iter().any(|e| matches!(
+            e,
+            Event::Connected {
+                link: LINK,
+                layout: Some(_),
+                ..
+            }
+        )));
+        assert!(!events.iter().any(|e| matches!(e, Event::Written { .. })));
+        assert_eq!(
+            state
+                .borrow()
+                .gatt
+                .iter()
+                .filter(|r| **r == Write(21, true))
+                .count(),
+            usize::from(!during_hash)
+        );
+    }
+}
+
+#[test]
+fn out_of_sync_retires_the_cache_if_the_profile_closes_first() {
+    let (mut b, state) = setup(true);
+    let saved = layout_for(&state.borrow());
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+    assert_connected(&drain(&mut b), None);
+    {
+        let mut s = state.borrow_mut();
+        s.hold_output = true;
+        s.out_of_sync = true;
+        s.full = 1;
+        s.gatt.clear();
+    }
+    let id = WriteId {
+        link: LINK,
+        sequence: 1,
+    };
+    b.write(id, ServiceId(0), ReportType::Output, Some(9), &[1])
+        .unwrap();
+    b.disconnect(LINK);
+    release(&state);
+    assert!(matches!(
+        drain(&mut b).as_slice(),
+        [
+            Event::PeerCacheChange {
+                peer: PEER,
+                change: CacheChange::Confirmed
+            },
+            Event::Disconnected { link: LINK, .. }
+        ]
+    ));
+    assert_eq!(state.borrow().gatt, [Write(21, true)]);
+}
+
+#[test]
+fn broken_change_subscription_rediscovers_without_saving_unwatched_handles() {
+    for (warm, missing) in [(true, false), (true, true), (false, false)] {
+        let (mut b, state) = setup(true);
+        state.borrow_mut().change_properties = Some(0x20);
+        let saved = layout_for(&state.borrow());
+        {
+            let mut s = state.borrow_mut();
+            s.moved_report = true;
+            s.missing_change_cccd = missing;
+            s.change_subscription_error = Some(true);
+        }
+        b.connect(LINK, PEER.into(), false, warm.then_some(&saved))
+            .unwrap();
+        let events = drain(&mut b);
+        assert_connected(&events, None);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::Security { .. },
+                Event::LayoutInvalidated { link: LINK },
+                Event::Connected { .. },
+                ..
+            ]
+        ));
+        let s = state.borrow();
+        assert!(!s.gatt.contains(&SUBSCRIPTIONS[0]));
+        assert!(s.gatt.contains(&Subscribe(16, 19, false)));
+        assert_eq!(
+            s.gatt
+                .iter()
+                .filter(|r| **r == Subscribe(CHANGE, CHANGE_CCCD, true))
+                .count(),
+            if warm && !missing { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
+fn matching_hash_validates_handles_when_the_change_cccd_is_broken() {
+    let (mut b, state) = setup(true);
+    {
+        let mut s = state.borrow_mut();
+        s.change_properties = Some(0x20);
+        s.change_subscription_error = Some(true);
+        s.hash = Some(HASH);
+        s.hash_characteristic = true;
+    }
+    let saved = layout_for(&state.borrow());
+    assert_eq!(saved.hash.map(|hash| hash.0), Some(HASH));
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+    let events = drain(&mut b);
+    assert_connected(&events, None);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::LayoutInvalidated { .. }))
+    );
+    assert_eq!(
+        state.borrow().gatt,
+        [
+            Hash,
+            Subscribe(CHANGE, CHANGE_CCCD, true),
+            SUBSCRIPTIONS[0],
+            SUBSCRIPTIONS[1],
+            MAPS[0],
+            MAPS[1]
+        ]
+    );
+}
+
+#[test]
+fn transient_change_subscription_failure_leaves_the_saved_layout_valid() {
+    for immediate in [true, false] {
+        let (mut b, state) = setup(true);
+        {
+            let mut s = state.borrow_mut();
+            s.change_properties = Some(0x20);
+            s.reject_subscribe = immediate;
+            s.change_subscription_error = Some(false);
+        }
+        let saved = layout_for(&state.borrow());
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+        let events = drain(&mut b);
+        assert_eq!(events.len(), 2);
+        assert_closed(
+            &events,
+            if immediate {
+                Error::Busy
+            } else {
+                Error::Timeout
+            },
+        );
+        {
+            let mut s = state.borrow_mut();
+            assert_eq!(s.gatt, [Services, Subscribe(CHANGE, CHANGE_CCCD, true)]);
+            s.reject_subscribe = false;
+            s.change_subscription_error = None;
+            s.gatt.clear();
+        }
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+        assert_connected(&drain(&mut b), None);
+        assert_eq!(state.borrow().gatt.first(), Some(&Services));
+    }
+}
+
+fn pending_fresh_subscription(failure: Option<bool>) -> (Backend<Mock>, Rc<RefCell<State>>) {
+    let (mut b, state) = setup(true);
+    state.borrow_mut().change_properties = Some(0x20);
+    let saved = layout_for(&state.borrow());
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+    assert_connected(&drain(&mut b), None);
+    {
+        let mut s = state.borrow_mut();
+        s.moved_report = true;
+        s.hold = true;
+        s.fail_subscribe = failure;
+    }
+    notify(&state, CHANGE, CHANGED);
+    assert!(matches!(
+        drain(&mut b).as_slice(),
+        [Event::LayoutInvalidated { link: LINK }]
+    ));
+    assert_eq!(
+        state.borrow().gatt.last(),
+        Some(&Subscribe(CHANGE, CHANGE_CCCD, true))
+    );
+    release(&state);
+    assert!(drain(&mut b).is_empty());
+    assert_eq!(state.borrow().gatt.last(), Some(&Subscribe(16, 19, false)));
+    (b, state)
+}
+
+#[test]
+fn fresh_reports_during_subscription_wait_for_the_rebuilt_runtime() {
+    let (mut b, state) = pending_fresh_subscription(None);
+    notify(&state, 15, &[4]);
+    notify(&state, 16, &[1]);
+    notify(&state, 55, &[8]);
+    notify(&state, 16, &[0]);
+    assert!(drain(&mut b).is_empty());
+    release(&state);
+    assert!(drain(&mut b).is_empty());
+    assert_eq!(state.borrow().gatt.last(), Some(&SUBSCRIPTIONS[1]));
+    notify(&state, 16, &[2]);
+    notify(&state, 55, &[4]);
+    notify(&state, 16, &[0]);
+    notify(&state, 55, &[0]);
+    assert!(drain(&mut b).is_empty());
+    release(&state);
+    let events = drain(&mut b);
+    assert!(matches!(
+        events.first(),
+        Some(Event::Connected { link: LINK, .. })
+    ));
+    let input: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Input(report) => Some((report.service.0, report.payload())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        input,
+        [
+            (0, &[1][..]),
+            (0, &[0]),
+            (0, &[2]),
+            (1, &[4]),
+            (0, &[0]),
+            (1, &[0])
+        ]
+    );
+}
+
+#[test]
+fn pending_fresh_reports_are_discarded_on_failure_another_change_or_close() {
+    enum End {
+        Fail,
+        Invalidate,
+        Close,
+    }
+    for end in [End::Fail, End::Invalidate, End::Close] {
+        let (mut b, state) = pending_fresh_subscription(matches!(end, End::Fail).then_some(true));
+        notify(&state, 16, &[1]);
+        notify(&state, 16, &[0]);
+        assert!(drain(&mut b).is_empty());
+        match end {
+            End::Fail => {}
+            End::Invalidate => {
+                notify(&state, CHANGE, CHANGED);
+                notify(&state, 16, &[2]);
+                notify(&state, 16, &[0]);
+            }
+            End::Close => b.disconnect(LINK),
+        }
+        release(&state);
+        state.borrow_mut().hold = false;
+        let events = drain(&mut b);
+        assert!(events.iter().all(|e| !matches!(e, Event::Input(_))));
+        if matches!(end, End::Invalidate) {
+            assert!(matches!(
+                events.first(),
+                Some(Event::Connected { link: LINK, layout: Some(layout), .. })
+                    if *layout == layout_for(&state.borrow())
+            ));
+        } else {
+            assert!(matches!(
+                events.as_slice(),
+                [Event::Disconnected { link: LINK, .. }]
+            ));
+        }
+    }
+}
+
+#[test]
+fn cold_change_precedes_admission_and_fresh_discovery_runs_once() {
+    let (mut b, state) = setup(true);
+    {
+        let mut s = state.borrow_mut();
+        s.change_properties = Some(0x20);
+        s.events.push_back(Raw::Incoming {
+            attempt: 42,
+            peer: PEER,
+        });
+        s.events.push_back(Raw::CacheCandidate {
+            peer: PEER,
+            handle: Some(CHANGE),
+        });
+    }
+    assert!(matches!(
+        drain(&mut b).as_slice(),
+        [
+            Event::PeerCacheChange {
+                peer: PEER,
+                change: CacheChange::Candidate(Some(CHANGE))
+            },
+            Event::Incoming {
+                attempt: 42,
+                peer: PEER
+            },
+        ]
+    ));
+    b.incoming(42, Some(LINK), None).unwrap();
+    let token = state.borrow().token;
+    {
+        let mut s = state.borrow_mut();
+        s.events.push_front(Raw::CacheCandidate {
+            peer: PEER,
+            handle: Some(CHANGE),
+        });
+        s.events.push_back(Raw::Notification {
+            token,
+            handle: CHANGE,
+            early: true,
+            data: Data::new(CHANGED).unwrap(),
+        });
+    }
+    let events = drain(&mut b);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Connected { link: LINK, .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, Event::Input(_) | Event::LayoutInvalidated { .. }))
+    );
+    assert_eq!(
+        state.borrow().gatt.iter().filter(|r| **r == Hash).count(),
+        1
+    );
+    state.borrow_mut().events.push_back(Raw::Disconnected {
+        token,
+        error: Some(Error::InputOverflow),
+    });
+    assert!(matches!(
+        drain(&mut b).as_slice(),
+        [Event::Disconnected { link: LINK, .. }]
+    ));
+}
+
+#[test]
+fn narrowed_discovery_watches_changes_without_dropping_information_for_a_gatt_fault() {
+    for malformed in [1, 100] {
+        let (mut b, state) = setup(true);
+        {
+            let mut s = state.borrow_mut();
+            s.information = true;
+            s.malformed = Some(malformed);
+            s.change_properties = Some(0x20);
+        }
+        b.connect(LINK, PEER.into(), false, None).unwrap();
+        let events = drain(&mut b);
+        assert_connected(&events, None);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::Security { .. },
+                Event::LayoutInvalidated { link: LINK },
+                Event::Connected { .. },
+                ..
+            ]
+        ));
+        {
+            let mut s = state.borrow_mut();
+            assert!(s.gatt.contains(&Subscribe(CHANGE, CHANGE_CCCD, true)));
+            assert_eq!(s.gatt.contains(&Read(102, false)), malformed == 1);
+            assert_eq!(s.gatt.contains(&Read(202, false)), malformed == 1);
+            s.hold = true;
+        }
+        notify(&state, CHANGE, CHANGED);
+        assert!(matches!(
+            drain(&mut b).as_slice(),
+            [Event::LayoutInvalidated { link: LINK }]
+        ));
+        assert_eq!(
+            state.borrow().gatt.last(),
+            Some(&Subscribe(CHANGE, CHANGE_CCCD, true))
+        );
+        notify(&state, CHANGE, CHANGED);
+        assert!(drain(&mut b).is_empty());
+        state.borrow_mut().hold = false;
+        release(&state);
+        let events = drain(&mut b);
+        assert!(matches!(
+            events.first(),
+            Some(Event::Connected {
+                link: LINK,
+                layout: None,
+                ..
+            })
+        ));
+        assert_eq!(
+            state.borrow().gatt.iter().filter(|r| **r == Hash).count(),
+            3
+        );
+    }
+}
+
+#[test]
+fn robust_caching_preserves_supported_feature_bits_and_a_rejection_is_optional() {
+    for (initial, rejected, write) in [
+        (&[][..], false, Some(&[1][..])),
+        (&[0x20, 0x40][..], false, Some(&[0x21, 0x40][..])),
+        (&[0x21, 0x40][..], false, None),
+        (&[0x20, 0x40][..], true, Some(&[0x21, 0x40][..])),
+    ] {
+        let (mut b, state) = setup(true);
+        {
+            let mut s = state.borrow_mut();
+            s.change_properties = Some(0x20);
+            s.hash = Some(HASH);
+            s.hash_characteristic = true;
+            s.features = Some(initial.to_vec());
+            s.reject_features_write = rejected;
+        }
+        let saved = layout_for(&state.borrow());
+        b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+        assert_connected(&drain(&mut b), None);
+        let s = state.borrow();
+        assert!(s.gatt.contains(&Read(FEATURES, false)));
+        assert_eq!(
+            s.writes
+                .iter()
+                .filter(|(handle, _)| *handle == FEATURES)
+                .map(|(_, bytes)| bytes.as_slice())
+                .collect::<Vec<_>>(),
+            write.into_iter().collect::<Vec<_>>()
+        );
+        assert!(s.gatt.contains(&SUBSCRIPTIONS[0]));
+    }
 }
 
 #[test]
@@ -1538,7 +2334,7 @@ fn assert_narrowed_hid(b: &mut Backend<Mock>, state: &Rc<RefCell<State>>, listin
     let events = drain(b);
     assert_connected(&events, None);
     assert!(
-        events[2..]
+        events[3..]
             .iter()
             .all(|e| matches!(e, Event::Information { .. }))
     );
@@ -1546,7 +2342,7 @@ fn assert_narrowed_hid(b: &mut Backend<Mock>, state: &Rc<RefCell<State>>, listin
         let s = state.borrow();
         assert_eq!(s.gatt.iter().filter(|r| **r == Hash).count(), 1);
         assert_eq!(s.gatt.iter().filter(|r| **r == Services).count(), listings);
-        assert!(!s.gatt.contains(&SAVED_HASH));
+        assert!(!s.gatt.contains(&Read(HASH_HANDLE, false)));
         assert_eq!(s.gatt.iter().filter(|r| **r == MAPS[0]).count(), 1);
         assert_eq!(s.gatt.iter().filter(|r| **r == MAPS[1]).count(), 1);
     }

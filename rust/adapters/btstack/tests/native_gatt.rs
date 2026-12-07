@@ -80,13 +80,31 @@ fn encrypted_gatt_requests_and_notifications() {
         matches!(f.host.next_event(), Some(Event::Data { request: 16, offset: 0, data }) if data.bytes() == [41])
     );
     f.complete(16, Ok(()), false);
+    f.host.read_by_uuid(7, 29, 0x2b2a).unwrap();
+    assert_eq!(f.take_att(), [8, 1, 0, 0xff, 0xff, 0x2a, 0x2b]);
+    let mut hash = vec![9, 18, 9, 0];
+    hash.extend([0x7a; 16]);
+    f.att(&hash);
+    assert_eq!(f.take_att(), [8, 10, 0, 0xff, 0xff, 0x2a, 0x2b]);
+    f.att(&[1, 8, 10, 0, 0x0a]);
+    assert!(
+        matches!(f.host.next_event(), Some(Event::Data { request: 29, offset: 0, data }) if data.bytes() == [0x7a; 16])
+    );
+    f.complete(29, Ok(()), false);
+    f.host.write(7, 30, 3, &[9], true).unwrap();
+    assert_eq!(f.take_att(), [0x12, 3, 0, 9]);
+    f.att(&[1, 0x12, 3, 0, 0x12]);
+    assert!(matches!(
+        f.host.next_event(),
+        Some(Event::DatabaseOutOfSync { request: 30 })
+    ));
     f.host.subscribe(7, 17, 3, 4, false).unwrap();
     assert_eq!(f.take_att(), [0x12, 4, 0, 1, 0]);
     f.att(&[0x13]);
     f.complete(17, Ok(()), false);
     f.att(&[0x1b, 3, 0, 1, 2]);
     assert!(
-        matches!(f.host.next_event(), Some(Event::Notification { token: 7, handle: 3, data }) if data.bytes() == [1, 2])
+        matches!(f.host.next_event(), Some(Event::Notification { token: 7, handle: 3, data, .. }) if data.bytes() == [1, 2])
     );
     f.host.write(7, 18, 3, &[9, 8], false).unwrap();
     assert_eq!(f.take_att(), [0x52, 3, 0, 9, 8]);
@@ -161,6 +179,18 @@ fn encrypted_gatt_requests_and_notifications() {
     f.take_att();
     f.advance(30_001);
     f.complete(24, Err(Error::Timeout), false);
+    f.host.watch_change(7, Some(3));
+    f.host.disconnect(7).unwrap();
+    f.att(&[0x1d, 3, 0, 1, 0, 0xff, 0xff]);
+    assert!(matches!(
+        f.host.next_event(),
+        Some(Event::CacheChanged {
+            token: 7,
+            revision: 1,
+            peer: PEER,
+            handle: 3
+        })
+    ));
     f.receive(&[8, 4, 0, 0x40, 0, 0]);
     while f.host.next_event().is_some() {}
     f.att(&[0x1b, 3, 0, 6]);

@@ -645,6 +645,7 @@ fn ranks_services_for_narrower_discovery() {
         (0x180a, 1),
         (0x1800, 1),
         (0x1801, 0),
+        (0xfff0, 0),
     ] {
         assert_eq!(service_rank(uuid.into()), rank);
         assert_eq!(service_rank(long(uuid)), rank);

@@ -33,6 +33,9 @@ pub async fn changed() {
 // before Ready, after bonding, and after explicit removal.
 type BondIdentities = ([ffi::Peer; cordial_core::devices::BLE_DEVICES + 1], usize);
 static BONDS: Mutex<Raw, RefCell<Option<BondIdentities>>> = Mutex::new(RefCell::new(None));
+type LostChanges = [Option<(Peer, Option<u16>)>; cordial_core::devices::BLE_DEVICES + 1];
+static LOST_CHANGES: Mutex<Raw, RefCell<LostChanges>> =
+    Mutex::new(RefCell::new([None; cordial_core::devices::BLE_DEVICES + 1]));
 
 fn error(code: u8) -> Error {
     match u32::from(code) {
@@ -88,6 +91,23 @@ unsafe extern "C" fn receive(pointer: *const ffi::Event) {
         Ok::<(), Error>(())
     });
     if result.is_err() {
+        if matches!(
+            u32::from(event.kind),
+            ffi::CACHE_CANDIDATE | ffi::CACHE_CHANGED
+        ) {
+            let peer = peer(event.peer);
+            let handle = (event.handle != 0).then_some(event.handle);
+            LOST_CHANGES.lock(|entries| {
+                let mut entries = entries.borrow_mut();
+                if let Some(entry) = entries.iter_mut().flatten().find(|e| e.0 == peer) {
+                    if entry.1 != handle {
+                        entry.1 = None;
+                    }
+                } else if let Some(entry) = entries.iter_mut().find(|e| e.is_none()) {
+                    *entry = Some((peer, handle));
+                }
+            });
+        }
         FAULT.store(true, Ordering::Release);
     }
     CHANGED.signal(());
@@ -226,9 +246,21 @@ fn copy_event(e: &ffi::Event, event: &mut Event) -> Result<bool, Error> {
             result: result(i32::from(e.code)),
             att_error: e.att_error != 0,
         },
+        ffi::DATABASE_OUT_OF_SYNC => Event::DatabaseOutOfSync { request },
+        ffi::CACHE_CANDIDATE => Event::CacheCandidate {
+            peer: peer(e.peer),
+            handle: (e.handle != 0).then_some(e.handle),
+        },
+        ffi::CACHE_CHANGED => Event::CacheChanged {
+            token,
+            revision: e.number,
+            peer: peer(e.peer),
+            handle: e.handle,
+        },
         ffi::NOTIFICATION => Event::Notification {
             token,
             handle: e.handle,
+            early: false,
             data: Data {
                 length: 0,
                 bytes: [0; 512],
@@ -304,6 +336,11 @@ impl Native {
             kind: kind as u8,
             token,
             request,
+            revision: if request != 0 && token != 0 {
+                ffi::revision(token)
+            } else {
+                0
+            },
             ..Default::default()
         }
     }
@@ -312,6 +349,12 @@ impl Native {
     }
 }
 impl Host for Native {
+    fn watch_change(&mut self, token: u32, handle: Option<u16>) {
+        ffi::watch_change(token, handle);
+    }
+    fn acknowledge_change(&mut self, token: u32, revision: u32) {
+        ffi::acknowledge_change(token, revision);
+    }
     fn scan_and_connect(&self) -> bool {
         false
     }
@@ -331,14 +374,32 @@ impl Host for Native {
         result(ffi::start(Some(receive)))
     }
     fn next_event(&mut self) -> Option<Event> {
-        if FAULT.swap(false, Ordering::AcqRel) && !FAILED.swap(true, Ordering::AcqRel) {
-            while EVENTS.try_receive().is_ok() {}
+        let failed = FAILED.load(Ordering::Acquire);
+        if failed || FAULT.load(Ordering::Acquire) {
+            // The host may still confirm a change while its failed links close.
+            while let Ok(event) = EVENTS.try_receive() {
+                match event {
+                    Event::CacheCandidate { .. } | Event::CacheChanged { .. } => {
+                        return Some(event);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((peer, handle)) =
+                LOST_CHANGES.lock(|entries| entries.borrow_mut().iter_mut().find_map(Option::take))
+            {
+                return Some(Event::CacheCandidate { peer, handle });
+            }
+            if failed {
+                return None;
+            }
+            FAILED.store(true, Ordering::Release);
             return Some(Event::Failed(Error::Capacity));
         }
-        if FAILED.load(Ordering::Acquire) {
-            return None;
-        }
         let event = EVENTS.try_receive().ok();
+        if let Some(Event::Disconnected { token, .. }) = event.as_ref() {
+            ffi::forget_change(*token);
+        }
         if matches!(event, Some(Event::Failed(_))) {
             FAILED.store(true, Ordering::Release);
         }

@@ -4,6 +4,9 @@ use alloc::{boxed::Box, vec::Vec};
 use cordial_core::model::{errors::ErrorCode as Error, link::PromptMethod};
 use cordial_core::{bluetooth::ConnectionPeer, devices::Peer, gatt::Uuid};
 
+/// ATT error code emitted for a change-unaware cache.
+pub const ATT_DATABASE_OUT_OF_SYNC: u32 = 0x12;
+
 pub struct Data {
     pub length: u16,
     pub bytes: [u8; 512],
@@ -101,11 +104,76 @@ pub enum Event {
         /// response. Host and transport failures leave this unset.
         att_error: bool,
     },
+    /// The peer ended this request with ATT Database Out Of Sync (0x12).
+    DatabaseOutOfSync {
+        request: u32,
+    },
+    /// A secure notice without a known change endpoint, or a notice that could not be queued.
+    CacheCandidate {
+        peer: Peer,
+        handle: Option<u16>,
+    },
+    /// The host matched the watched endpoint and fenced requests until it is acknowledged.
+    CacheChanged {
+        token: u32,
+        revision: u32,
+        peer: Peer,
+        handle: u16,
+    },
     Notification {
         token: u32,
         handle: u16,
+        /// Buffered before admission. The host reports cache candidates separately.
+        early: bool,
         data: Data,
     },
+}
+
+/// A Service Changed value is an inclusive, nonzero range of ATT handles.
+pub fn service_changed(bytes: &[u8]) -> bool {
+    let &[lo, hi, end_lo, end_hi] = bytes else {
+        return false;
+    };
+    let start = u16::from_le_bytes([lo, hi]);
+    start != 0 && start <= u16::from_le_bytes([end_lo, end_hi])
+}
+
+/// Native dispatch uses the observed revision. Submission uses the revision the profile has seen.
+#[derive(Clone, Copy)]
+pub struct ChangeFence {
+    handle: Option<u16>,
+    pub observed: u32,
+    pub acknowledged: u32,
+}
+impl Default for ChangeFence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl ChangeFence {
+    pub const fn new() -> Self {
+        Self {
+            handle: None,
+            observed: 0,
+            acknowledged: 0,
+        }
+    }
+    pub fn watch(&mut self, handle: Option<u16>) {
+        self.handle = handle;
+    }
+    pub fn observe(&mut self, handle: u16) -> Option<u32> {
+        if self.handle != Some(handle) {
+            return None;
+        }
+        self.observed = self.observed.wrapping_add(1).max(1);
+        Some(self.observed)
+    }
+    pub fn watched(&self) -> bool {
+        self.handle.is_some()
+    }
+    pub fn watches(&self, handle: u16) -> bool {
+        self.handle == Some(handle)
+    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -124,6 +192,8 @@ pub trait Host {
     fn scan(&mut self, id: u64, enabled: bool) -> Result<(), Error>;
     fn reconnect(&mut self, peers: &[ConnectionPeer]) -> Result<(), Error>;
     fn incoming(&mut self, attempt: u32, token: Option<u32>) -> Result<(), Error>;
+    fn watch_change(&mut self, _token: u32, _handle: Option<u16>) {}
+    fn acknowledge_change(&mut self, _token: u32, _revision: u32) {}
     fn connect(&mut self, token: u32, peer: ConnectionPeer, pairing: bool) -> Result<(), Error>;
     fn adopt(&mut self, token: u32) -> Result<(), Error>;
     /// Promote an adopted link before any subsequent admission commands.

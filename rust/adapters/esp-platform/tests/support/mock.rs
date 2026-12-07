@@ -18,6 +18,13 @@ pub struct Connection {
     pub desc: ble_gap_conn_desc,
     pub target: Target,
 }
+struct LongWrite {
+    handle: u16,
+    data: Vec<u8>,
+    offset: usize,
+    cb: ble_gatt_attr_fn,
+    arg: *mut c_void,
+}
 #[derive(Default)]
 pub struct State {
     pub now: u32,
@@ -35,6 +42,10 @@ pub struct State {
     pub preempt_install: bool,
     pub on_install: Option<fn()>,
     pub mbuf_copies: usize,
+    pub gatt_writes: Vec<(u16, u16, Vec<u8>)>,
+    pub acl_packets: Vec<[u8; 11]>,
+    acl_queue: VecDeque<[u8; 11]>,
+    long_writes: HashMap<u16, LongWrite>,
 
     pub scheduled: bool,
     pub scanning: bool,
@@ -325,7 +336,12 @@ pub unsafe fn ble_gattc_write_flat(
     cb: ble_gatt_attr_fn,
     cb_arg: *mut ::core::ffi::c_void,
 ) -> ::core::ffi::c_int {
-    panic!("unexpected SDK call: ble_gattc_write_flat")
+    let data = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), usize::from(data_len)) };
+    with(|s| {
+        s.gatt_writes
+            .push((conn_handle, attr_handle, data.to_vec()))
+    });
+    0
 }
 pub unsafe fn ble_gattc_write_long(
     conn_handle: u16,
@@ -335,7 +351,82 @@ pub unsafe fn ble_gattc_write_long(
     cb: ble_gatt_attr_fn,
     cb_arg: *mut ::core::ffi::c_void,
 ) -> ::core::ffi::c_int {
-    panic!("unexpected SDK call: ble_gattc_write_long")
+    assert_eq!(offset, 0);
+    // The fixture carries the bytes in an opaque pointer rather than an SDK mbuf.
+    let data = *unsafe { Box::from_raw(om.cast::<Vec<u8>>()) };
+    with(|s| {
+        let write = LongWrite {
+            handle: attr_handle,
+            data,
+            offset: 0,
+            cb,
+            arg: cb_arg,
+        };
+        assert!(s.long_writes.insert(conn_handle, write).is_none());
+    });
+    0
+}
+pub fn prepare_response(conn: u16) {
+    let finished = with(|s| {
+        let w = s.long_writes.get_mut(&conn).unwrap();
+        assert!(w.offset < w.data.len());
+        w.offset += (w.data.len() - w.offset).min(23 - 5);
+        w.offset == w.data.len()
+    });
+    if finished {
+        let [lo, hi] = conn.to_le_bytes();
+        with(|s| {
+            s.acl_queue
+                .push_back([2, lo, hi, 6, 0, 2, 0, 4, 0, 0x18, 1])
+        });
+    }
+}
+pub fn acl_credit() {
+    let packet = with(|s| s.acl_queue.pop_front().unwrap());
+    send_acl(packet);
+}
+pub fn send_acl(mut packet: [u8; 11]) {
+    unsafe { crate::nimble::__wrap_esp_vhci_host_send_packet(packet.as_mut_ptr(), 11) };
+}
+pub unsafe fn vhci_send(data: *mut u8, len: u16) {
+    assert_eq!(len, 11);
+    let packet = unsafe { *data.cast::<[u8; 11]>() };
+    with(|s| s.acl_packets.push(packet));
+}
+pub fn retire_acl(conn: u16) {
+    with(|s| {
+        s.acl_queue
+            .retain(|p| u16::from_le_bytes([p[1], p[2]]) & 0x0fff != conn);
+    });
+}
+pub fn fail_long_write(conn: u16, status: u16) {
+    finish_write(conn, status, false);
+}
+pub fn execute_response(conn: u16, status: u16) {
+    let [lo, hi] = conn.to_le_bytes();
+    let commit = with(|s| {
+        s.acl_packets
+            .iter()
+            .rev()
+            .find(|packet| packet[1..3] == [lo, hi] && packet[7..10] == [4, 0, 0x18])
+            .unwrap()[10]
+            == 1
+    });
+    finish_write(conn, status, commit);
+}
+fn finish_write(conn: u16, status: u16, commit: bool) {
+    let (cb, arg) = with(|s| {
+        let w = s.long_writes.remove(&conn).unwrap();
+        if commit && status == 0 {
+            s.gatt_writes.push((conn, w.handle, w.data));
+        }
+        (w.cb.unwrap(), w.arg)
+    });
+    let error = ble_gatt_error {
+        status,
+        ..Default::default()
+    };
+    unsafe { cb(conn, &error, std::ptr::null_mut(), arg) };
 }
 pub unsafe fn ble_gattc_write_no_rsp_flat(
     conn_handle: u16,
@@ -384,7 +475,8 @@ pub unsafe fn ble_hs_lock() {
     });
 }
 pub unsafe fn ble_hs_mbuf_from_flat(buf: *const ::core::ffi::c_void, len: u16) -> *mut os_mbuf {
-    panic!("unexpected SDK call: ble_hs_mbuf_from_flat")
+    let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), usize::from(len)) };
+    Box::into_raw(Box::new(data.to_vec())).cast()
 }
 pub unsafe fn ble_hs_pvcy_remove_entry(addr_type: u8, addr: *const u8) -> ::core::ffi::c_int {
     with(|s| {

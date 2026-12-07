@@ -12,7 +12,7 @@ use cordial_core::model::{
 };
 use cordial_core::{
     application::{Application, Bootloader, Build},
-    bluetooth::{Event, InputReport, Layout, ReportMap},
+    bluetooth::{CacheChange, Event, InputReport, Layout, ReportMap},
     compact::{Metadata, Preference},
     devices::{Device as SavedDevice, Live, Peer, Policies, Policy, Roles},
     interfaces::Interface,
@@ -2560,6 +2560,18 @@ fn ble_layout() -> Layout {
         hash: None,
     }
 }
+fn monitored_ble_layout(handle: u16) -> Layout {
+    use cordial_core::gatt::{Attribute, Table};
+    let mut layout = ble_layout();
+    let mut rows = layout.table.as_ref().unwrap().rows().to_vec();
+    rows.extend([
+        Attribute::primary_service(0x20, 0x2f, 0x1801u16.into()).unwrap(),
+        Attribute::characteristic(handle - 1, 0x20, handle, 0x2a05u16.into()).unwrap(),
+        Attribute::descriptor(handle + 1, 0x2902u16.into(), &[]).unwrap(),
+    ]);
+    layout.table = Some(Table::new(rows).unwrap());
+    layout
+}
 fn layout_key() -> cordial_core::storage::RecordKey {
     cordial_core::storage::record_key(5, 77)
 }
@@ -2619,10 +2631,93 @@ fn saved_layouts_are_supplied_to_reconnections() {
 
     let mut t = Test::new(true);
     let peer = saved_ble(&mut t);
-    put_layout(&mut t, &ble_layout());
+    let layout = Layout {
+        hash: Some(cordial_core::bluetooth::DatabaseHash([7; 16])),
+        ..ble_layout()
+    };
+    put_layout(&mut t, &layout);
     t.poll();
     t.event(Event::Incoming { attempt: 1, peer });
-    assert_eq!(t.radio.layouts, [Some(ble_layout())], "incoming link");
+    assert_eq!(t.radio.layouts, [Some(layout)], "incoming link");
+}
+
+#[test]
+fn inherited_hashless_layout_needs_fresh_discovery_before_reuse() {
+    let mut t = Test::new(true);
+    let peer = saved_ble(&mut t);
+    let old = monitored_ble_layout(0x22);
+    let current = monitored_ble_layout(0x25);
+    put_layout(&mut t, &old);
+    let mut t = Test::with(t.store, Radio::default(), build(false, None));
+    t.event(Event::Incoming { attempt: 1, peer });
+    assert_eq!(t.radio.layouts, [None]);
+    assert_eq!(saved_layout(&t), Some(old));
+    let link = t.radio.connects[0].0;
+    t.event(Event::Disconnected { link, error: None });
+    t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
+    assert_eq!(t.radio.layouts, [None, None]);
+    let link = t.radio.connects[1].0;
+    t.event(Event::Connected {
+        link,
+        descriptors: descriptor(),
+        max_output: 255,
+        layout: Some(current.clone()),
+    });
+    block_on(t.app.save_all(&mut t.store, t.now));
+    assert_eq!(saved_layout(&t), Some(current.clone()));
+    t.event(Event::Disconnected { link, error: None });
+    t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
+    assert_eq!(t.radio.layouts, [None, None, Some(current)]);
+}
+
+#[test]
+fn uncacheable_discovery_removes_only_its_inherited_layout() {
+    for (retained, removal_fails) in [(true, false), (true, true), (false, false)] {
+        let mut t = Test::new(true);
+        let peer = saved_ble(&mut t);
+        let other = add_ble(&mut t);
+        let other_key = cordial_core::storage::record_key(5, 78);
+        let other_layout = Layout {
+            hash: Some(cordial_core::bluetooth::DatabaseHash([7; 16])),
+            ..monitored_ble_layout(0x22)
+        };
+        if retained {
+            put_layout(&mut t, &monitored_ble_layout(0x22));
+        }
+        t.store.records.insert(
+            other_key,
+            cordial_core::layouts::encode(&other_layout).unwrap(),
+        );
+        let mut t = Test::with(t.store, Radio::default(), build(false, None));
+        t.event(Event::Incoming { attempt: 1, peer });
+        assert_eq!(t.radio.layouts, [None]);
+        assert_eq!(saved_layout(&t).is_some(), retained);
+        let link = t.radio.connects[0].0;
+        t.store.fail_remove = removal_fails.then_some(layout_key());
+        t.event(Event::LayoutInvalidated { link });
+        t.event(Event::Connected {
+            link,
+            descriptors: descriptor(),
+            max_output: 255,
+            layout: None,
+        });
+        assert!(t.app.manager.connection(link).unwrap().runtime.is_some());
+        block_on(t.app.save_all(&mut t.store, t.now));
+        assert_eq!(saved_layout(&t).is_some(), removal_fails);
+
+        t.event(Event::Incoming {
+            attempt: 2,
+            peer: other,
+        });
+        assert_eq!(t.radio.layouts, [None, Some(other_layout)]);
+        if removal_fails {
+            t.event(Event::Disconnected { link, error: None });
+            t.store.fail_remove = None;
+            t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
+            assert_eq!(t.radio.layouts.last(), Some(&None));
+            assert_eq!(saved_layout(&t), None);
+        }
+    }
 }
 
 #[test]
@@ -2801,6 +2896,29 @@ fn a_changed_layout_that_cannot_be_saved_removes_the_saved_one() {
         assert_eq!(t.device(SAVED).state, p::DeviceState::Connected as i32);
         assert_eq!(saved_layout(&t), None);
     }
+}
+
+#[test]
+fn a_failed_layout_replacement_does_not_save_the_previous_pending_layout() {
+    let mut t = Test::new(true);
+    let old = classic_layout(KEYBOARD_MAP);
+    put_layout(&mut t, &old);
+    t.poll();
+    let link = t.radio.connects.last().unwrap().0;
+    t.event(Event::Connected {
+        link,
+        descriptors: descriptor(),
+        max_output: 255,
+        layout: Some(old),
+    });
+    t.event(Event::Layout {
+        link,
+        descriptors: Vec::new(),
+        layout: classic_layout(NUMBERED_MAP),
+    });
+    assert_eq!(t.radio.closes, [link]);
+    block_on(t.app.save_all(&mut t.store, t.now));
+    assert_eq!(saved_layout(&t), None);
 }
 
 #[test]
@@ -3397,6 +3515,279 @@ fn a_layout_with_the_same_maps_keeps_the_live_link() {
     t.poll();
     t.quiet();
     assert_eq!(saved_layout(&t), Some(moved));
+}
+
+#[test]
+fn a_gatt_layout_change_releases_only_its_input_and_discards_pending_save() {
+    let mut t = Test::new(true);
+    let classic = connect_saved(&mut t, descriptor());
+    let peer = add_ble(&mut t);
+    let key = cordial_core::storage::record_key(5, 78);
+    t.store
+        .records
+        .insert(key, cordial_core::layouts::encode(&ble_layout()).unwrap());
+    t.event(Event::Incoming { attempt: 1, peer });
+    let ble = t.radio.connects.last().unwrap().0;
+    assert_ne!(ble, classic);
+    t.event(Event::Connected {
+        link: ble,
+        descriptors: descriptor(),
+        max_output: 255,
+        layout: Some(ble_layout()),
+    });
+    drain_forward(&mut t);
+    for (link, report) in [(classic, 1), (ble, 2)] {
+        t.event(Event::Input(
+            InputReport::new(link, ServiceId(7), 0, &[report]).unwrap(),
+        ));
+        assert_eq!(
+            t.app.manager.forward.packet().unwrap().bytes()[0],
+            if link == classic { 16 } else { 48 }
+        );
+        drain_forward(&mut t);
+    }
+    assert!(t.store.records.contains_key(&key));
+    assert!(t.app.manager.connection(ble).unwrap().layout.is_some());
+    t.event(Event::LayoutInvalidated { link: ble });
+    let c = t.app.manager.connection(ble).unwrap();
+    assert!(c.layout.is_none() && c.runtime.is_none());
+    assert!(!t.store.records.contains_key(&key));
+    assert_eq!(t.app.manager.forward.packet().unwrap().bytes()[0], 16);
+    drain_forward(&mut t);
+    t.event(Event::Input(
+        InputReport::new(ble, ServiceId(7), 0, &[2]).unwrap(),
+    ));
+    assert!(t.app.manager.forward.packet().is_none());
+    t.quiet();
+    assert!(!t.store.records.contains_key(&key));
+
+    t.event(Event::Connected {
+        link: ble,
+        descriptors: descriptor(),
+        max_output: 255,
+        layout: Some(ble_layout()),
+    });
+    assert!(t.app.manager.connection(ble).unwrap().runtime.is_some());
+    assert!(t.radio.closes.is_empty());
+    t.event(Event::Input(
+        InputReport::new(ble, ServiceId(7), 0, &[2]).unwrap(),
+    ));
+    assert_eq!(t.app.manager.forward.packet().unwrap().bytes()[0], 48);
+    t.quiet();
+    assert!(t.store.records.contains_key(&key));
+}
+
+#[test]
+fn interrupted_gatt_rediscovery_does_not_supply_the_old_layout() {
+    for removal_fails in [false, true] {
+        let mut t = Test::new(true);
+        let peer = saved_ble(&mut t);
+        let layout = monitored_ble_layout(0x22);
+        t.poll();
+        t.event(Event::Incoming { attempt: 1, peer });
+        let link = t.radio.connects.last().unwrap().0;
+        t.event(Event::Connected {
+            link,
+            descriptors: descriptor(),
+            max_output: 255,
+            layout: Some(layout.clone()),
+        });
+        block_on(t.app.save_all(&mut t.store, t.now));
+        t.event(Event::Disconnected { link, error: None });
+        t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
+        let link = t.radio.connects.last().unwrap().0;
+        assert_eq!(t.radio.layouts, [None, Some(layout.clone())]);
+        if removal_fails {
+            t.store.fail_remove = Some(layout_key());
+        }
+        t.event(Event::LayoutInvalidated { link });
+        assert_eq!(saved_layout(&t).is_some(), removal_fails);
+        t.event(Event::Disconnected {
+            link,
+            error: Some(ErrorCode::ConnectionFailed),
+        });
+        t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
+        assert_eq!(t.radio.layouts, [None, Some(layout), None]);
+        if removal_fails {
+            assert!(saved_layout(&t).is_some());
+            let mut rebooted = Test::with(t.store, Radio::default(), build(false, None));
+            rebooted.event(Event::Incoming { attempt: 1, peer });
+            assert_eq!(rebooted.radio.layouts, [None]);
+            assert!(saved_layout(&rebooted).is_some());
+        }
+    }
+}
+
+#[test]
+fn pre_admission_cache_change_only_invalidates_the_matching_peer() {
+    let mut t = Test::new(true);
+    let first = saved_ble(&mut t);
+    let second = add_ble(&mut t);
+    let layout = monitored_ble_layout(0x22);
+    let second_key = cordial_core::storage::record_key(5, 78);
+    for (attempt, peer) in [(1, first), (2, second)] {
+        t.event(Event::Incoming { attempt, peer });
+        let link = t.radio.incoming.last().unwrap().unwrap();
+        t.event(Event::Connected {
+            link,
+            descriptors: descriptor(),
+            max_output: 255,
+            layout: Some(layout.clone()),
+        });
+        block_on(t.app.save_all(&mut t.store, t.now));
+        t.event(Event::Disconnected { link, error: None });
+    }
+    t.entry(SAVED).paused = true;
+    t.event(Event::Incoming {
+        attempt: 3,
+        peer: first,
+    });
+    assert_eq!(t.radio.incoming.last(), Some(&None));
+    let writes = t.store.writes.len();
+    let reads = t.store.reads.len();
+    t.event(Event::PeerCacheChange {
+        peer: first,
+        change: CacheChange::Candidate(Some(0x23)),
+    });
+    assert_eq!(t.store.writes.len(), writes);
+    assert_eq!(t.store.reads.len(), reads);
+    assert_eq!(saved_layout(&t), Some(layout.clone()));
+    t.event(Event::PeerCacheChange {
+        peer: first,
+        change: CacheChange::Candidate(Some(0x22)),
+    });
+    assert_eq!(saved_layout(&t), None);
+    assert_eq!(&t.store.writes[writes..], &[layout_key()]);
+    assert!(t.store.records.contains_key(&second_key));
+    t.ok(Command::ConnectDevice(p::ConnectDevice { device: 78 }));
+    assert_eq!(t.radio.layouts.last(), Some(&Some(layout)));
+    let link = t.radio.connects.last().unwrap().0;
+    t.event(Event::Disconnected { link, error: None });
+    t.event(Event::PeerCacheChange {
+        peer: second,
+        change: CacheChange::Candidate(None),
+    });
+    assert!(!t.store.records.contains_key(&second_key));
+    t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
+    assert_eq!(t.radio.layouts.last(), Some(&None));
+}
+
+#[test]
+fn pre_admission_cache_change_checks_the_saved_and_pending_layouts() {
+    for (handle, fail_load) in [(0x22, false), (0x25, false), (0x23, true)] {
+        let mut t = Test::new(true);
+        let peer = saved_ble(&mut t);
+        let old = monitored_ble_layout(0x22);
+        let current = monitored_ble_layout(0x25);
+        put_layout(&mut t, &old);
+        t.event(Event::Incoming { attempt: 1, peer });
+        let link = t.radio.incoming.last().unwrap().unwrap();
+        t.event(Event::Connected {
+            link,
+            descriptors: descriptor(),
+            max_output: 255,
+            layout: Some(current.clone()),
+        });
+        t.store.fail_load = fail_load.then_some(layout_key());
+        t.event(Event::PeerCacheChange {
+            peer,
+            change: CacheChange::Candidate(Some(handle)),
+        });
+        assert_eq!(saved_layout(&t), None);
+        assert!(t.app.manager.connection(link).unwrap().runtime.is_some());
+        t.store.fail_load = None;
+        block_on(t.app.save_all(&mut t.store, t.now));
+        assert_eq!(saved_layout(&t), (handle != 0x25).then_some(current));
+    }
+}
+
+#[test]
+fn a_cache_change_after_radio_failure_only_removes_the_matching_peer_layout() {
+    let mut t = Test::new(true);
+    let first = saved_ble(&mut t);
+    let second = add_ble(&mut t);
+    let layout = Layout {
+        hash: Some(cordial_core::bluetooth::DatabaseHash([7; 16])),
+        ..monitored_ble_layout(0x22)
+    };
+    let second_key = cordial_core::storage::record_key(5, 78);
+    let encoded = cordial_core::layouts::encode(&layout).unwrap();
+    for (attempt, peer, key) in [(1, first, layout_key()), (2, second, second_key)] {
+        t.store.records.insert(key, encoded.clone());
+        t.event(Event::Incoming { attempt, peer });
+        let link = t.radio.incoming.last().unwrap().unwrap();
+        t.event(Event::Connected {
+            link,
+            descriptors: descriptor(),
+            max_output: 255,
+            layout: None,
+        });
+    }
+    assert_eq!(
+        t.radio.layouts,
+        [Some(layout.clone()), Some(layout.clone())]
+    );
+    let links: Vec<_> = t.radio.incoming.iter().flatten().copied().collect();
+
+    t.event(Event::Failed(ErrorCode::ConnectionFailed));
+    assert!(
+        links
+            .iter()
+            .all(|&link| t.app.manager.connection(link).is_none())
+    );
+    t.event(Event::PeerCacheChange {
+        peer: first,
+        change: CacheChange::Candidate(Some(0x23)),
+    });
+    assert_eq!(saved_layout(&t), Some(layout.clone()));
+    t.store.fail_load = Some(layout_key());
+    t.store.fail_remove = Some(layout_key());
+    t.event(Event::PeerCacheChange {
+        peer: first,
+        change: CacheChange::Candidate(Some(0x22)),
+    });
+    for link in links {
+        t.event(Event::Disconnected { link, error: None });
+    }
+    assert_eq!(saved_layout(&t), Some(layout.clone()));
+    assert_eq!(t.store.records.get(&second_key), Some(&encoded));
+    t.store.fail_load = None;
+    t.store.fail_remove = None;
+    t.event(Event::Ready);
+    t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
+    assert_eq!(t.radio.layouts.last(), Some(&None));
+    assert_eq!(saved_layout(&t), None);
+    t.ok(Command::ConnectDevice(p::ConnectDevice { device: 78 }));
+    assert_eq!(t.radio.layouts.last(), Some(&Some(layout)));
+}
+
+#[test]
+fn renewed_bond_does_not_reuse_an_old_layout_that_cannot_be_deleted() {
+    let mut t = Test::new(true);
+    let peer = saved_ble(&mut t);
+    let layout = Layout {
+        hash: Some(cordial_core::bluetooth::DatabaseHash([7; 16])),
+        ..monitored_ble_layout(0x22)
+    };
+    put_layout(&mut t, &layout);
+    t.store.fail_remove = Some(layout_key());
+    let candidate = t.candidate(peer, peer);
+    t.pair(candidate);
+    t.poll();
+    let link = t.radio.connects.last().unwrap().0;
+    assert_eq!(t.radio.layouts, [None]);
+    t.event(Event::Bonded {
+        link,
+        identity: peer,
+    });
+    assert!(
+        pairing_steps(&t.events())
+            .contains(&p::pairing::Step::Done(p::PairingDone { device: SAVED }))
+    );
+    assert_eq!(saved_layout(&t), Some(layout));
+    t.event(Event::Disconnected { link, error: None });
+    t.ok(Command::ConnectDevice(p::ConnectDevice { device: SAVED }));
+    assert_eq!(t.radio.layouts, [None, None]);
 }
 
 #[test]

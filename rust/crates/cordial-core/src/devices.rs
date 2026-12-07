@@ -382,6 +382,8 @@ pub struct Device {
     /// An unpair is waiting for the device's link to close.
     pub deleting: bool,
     pub live: Option<Box<Live>>,
+    /// The Service Changed handle, if any, of a layout saved during this boot.
+    pub(crate) validated_layout: Option<Option<u16>>,
     /// When the device may next reconnect through the BLE accept list or an
     /// incoming link.
     admit_at: u64,
@@ -411,6 +413,7 @@ impl Device {
             retiring: false,
             deleting: false,
             live: None,
+            validated_layout: None,
             admit_at: 0,
             page_at: 0,
             ended_at: 0,

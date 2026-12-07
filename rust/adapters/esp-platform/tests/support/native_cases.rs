@@ -52,7 +52,39 @@ fn inventory_updates_without_queuing_payload_events_and_rejects_invalid_records(
     event.handle = 9;
     unsafe { receive(&event) };
     assert!(
-        matches!(native.next_event(), Some(Event::Notification { token: 23, handle: 9, data })
+        matches!(native.next_event(), Some(Event::Notification { token: 23, handle: 9, data, .. })
         if data.length == 3 && data.bytes[..3] == bytes)
     );
+
+    let identity = ffi::Peer {
+        address: [1; 6],
+        random: 1,
+    };
+    let change = ffi::Event {
+        kind: ffi::CACHE_CANDIDATE as u8,
+        peer: identity,
+        handle: 9,
+        ..Default::default()
+    };
+    unsafe { receive(&change) };
+    let broken_inventory = ffi::Event {
+        kind: ffi::BONDS as u8,
+        length: 1,
+        ..Default::default()
+    };
+    unsafe { receive(&broken_inventory) };
+    assert!(matches!(
+        native.next_event(),
+        Some(Event::CacheCandidate { peer: who, handle: Some(9) }) if who == peer(identity)
+    ));
+    assert!(matches!(
+        native.next_event(),
+        Some(Event::Failed(Error::Capacity))
+    ));
+    unsafe { receive(&change) };
+    assert!(matches!(
+        native.next_event(),
+        Some(Event::CacheCandidate { peer: who, handle: Some(9) }) if who == peer(identity)
+    ));
+    assert!(native.next_event().is_none());
 }

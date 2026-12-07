@@ -29,7 +29,7 @@ use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
 use cordial_protocol::{self as p, event::Kind as Ev, request::Command, response::Result as R};
 
 use crate::{
-    bluetooth::{Bluetooth, ConnectionPeer, Event},
+    bluetooth::{Bluetooth, CacheChange, ConnectionPeer, Event, Layout},
     control::Session,
     deferred::{self, Record},
     devices::{self, Backoff, Peer, Policies, Policy},
@@ -309,6 +309,8 @@ pub struct Application {
     scan_done: Option<p::ScanDone>,
     /// Devices whose unpair waits for their link to close.
     unpairing: Vec<u64>,
+    /// Invalid layouts awaiting replacement or confirmed deletion.
+    invalid_layouts: Vec<u64>,
     jobs: Vec<(u64, Jobs)>,
     /// Pending device, settings events, by device ID.
     dirty: Vec<(u64, u8)>,
@@ -514,6 +516,7 @@ impl Application {
             pairing_dirty: false,
             scan_done: None,
             unpairing: Vec::new(),
+            invalid_layouts: Vec::new(),
             jobs: Vec::new(),
             dirty: Vec::new(),
             touched: Vec::new(),
@@ -891,6 +894,7 @@ impl Application {
 
     /// Forgets the pending events of a device that is gone.
     fn forget_device(&mut self, id: u64) {
+        self.invalid_layouts.retain(|&device| device != id);
         self.dirty.retain(|(d, _)| *d != id);
         self.event_retries
             .retain(|(r, _)| *r != EventRead::Device(id) && *r != EventRead::Settings(id));
@@ -2841,7 +2845,7 @@ impl Application {
         };
         let d = self.manager.devices[slot].as_ref().unwrap();
         let layout = if d.state == ConnectionState::Disconnected {
-            crate::layouts::load(store, d.id, d.peer.transport).await
+            self.load_layout(slot, store).await
         } else {
             None
         };
@@ -3175,6 +3179,7 @@ impl Application {
         }
         let reason = match &event {
             Event::Disconnected { .. }
+            | Event::LayoutInvalidated { .. }
             | Event::Failed(_)
             | Event::Restarting(_)
             | Event::Prompt { .. } => Some(p::SessionEndingReason::DeviceDisconnection),
@@ -3430,10 +3435,7 @@ impl Application {
                     return;
                 }
                 let layout = match self.manager.admits(peer, now) {
-                    Some(slot) => {
-                        let id = self.manager.devices[slot].as_ref().unwrap().id;
-                        crate::layouts::load(store, id, peer.transport).await
-                    }
+                    Some(slot) => self.load_layout(slot, store).await,
                     None => None,
                 };
                 if let Ok(Some(slot)) =
@@ -3444,6 +3446,15 @@ impl Application {
                 }
             }
             Event::Bonded { link, identity } => self.bonded(link, identity, radio, now),
+            Event::PeerCacheChange { peer, change } => {
+                self.peer_cache_change(peer, change, store).await;
+            }
+            Event::LayoutInvalidated { link } => {
+                if let Some(slot) = self.manager.invalidate_layout(link) {
+                    self.remove_layout(slot, store).await;
+                    self.mark_slot(slot, DEVICE | SETTINGS);
+                }
+            }
             Event::Connected {
                 link,
                 descriptors,
@@ -3453,6 +3464,7 @@ impl Application {
                 Ok(Some(slot)) => {
                     // The device's profiles load before its first input; nothing else does.
                     self.manager.load_profiles(slot, store).await;
+                    self.manager.reconcile_outputs();
                     self.mark_slot(slot, DEVICE | SETTINGS);
                     if let Some(layout) = layout {
                         let c = self.manager.connection_mut(link).unwrap();
@@ -3485,6 +3497,8 @@ impl Application {
                 else {
                     return;
                 };
+                let id = self.manager.devices[slot].as_ref().unwrap().id;
+                self.invalidate_saved_layout(id);
                 // Changed report characteristics alone leave the parsed maps as they are. The
                 // layout is saved in the background.
                 if unchanged {
@@ -3494,6 +3508,7 @@ impl Application {
                 match self.manager.relayout(link, descriptors) {
                     Ok(Some(slot)) => {
                         self.manager.load_profiles(slot, store).await;
+                        self.manager.reconcile_outputs();
                         let c = self.manager.connection_mut(link).unwrap();
                         c.maps = Some(maps);
                         c.layout = Some(layout);
@@ -3609,12 +3624,7 @@ impl Application {
     }
 
     /// A failed save leaves the next connection to discover the device again.
-    async fn save_layout<S: RecordStore>(
-        &mut self,
-        slot: usize,
-        layout: &crate::bluetooth::Layout,
-        store: &mut S,
-    ) {
+    async fn save_layout<S: RecordStore>(&mut self, slot: usize, layout: &Layout, store: &mut S) {
         if !self.manager.storage_ready {
             return;
         }
@@ -3624,11 +3634,20 @@ impl Application {
         let (id, transport) = (d.id, d.peer.transport);
         let full = self.manager.storage_full();
         let saved = crate::layouts::save(store, id, transport, layout).await;
+        if saved {
+            self.invalid_layouts.retain(|&device| device != id);
+            self.manager.devices[slot]
+                .as_mut()
+                .unwrap()
+                .validated_layout = Some(crate::layouts::change_handle(layout));
+        } else {
+            self.remove_layout_id(id, store).await;
+        }
         self.refresh_available(store).await;
         // Whole-block allocation can take more than the file's size. A layout never takes
         // the room kept for pairing another device.
         if saved && self.manager.storage_full() {
-            crate::layouts::remove(store, id).await;
+            self.remove_layout_id(id, store).await;
             self.refresh_available(store).await;
         }
         self.adapter_dirty |= full != self.manager.storage_full();
@@ -4021,17 +4040,88 @@ impl Application {
                 );
     }
 
-    /// Removes a saved layout that no longer describes the device.
-    async fn remove_layout<S: RecordStore>(&mut self, slot: usize, store: &mut S) {
-        if let Some(d) = self
-            .manager
-            .devices
-            .get(slot)
-            .and_then(Option::as_ref)
-            .filter(|_| self.manager.storage_ready)
-        {
-            crate::layouts::remove(store, d.id).await;
+    async fn load_layout<S: RecordStore>(&mut self, slot: usize, store: &mut S) -> Option<Layout> {
+        let d = self.manager.devices[slot].as_ref()?;
+        let (id, transport) = (d.id, d.peer.transport);
+        if self.invalid_layouts.contains(&id) {
+            self.remove_layout_id(id, store).await;
+            return None;
         }
+        let layout = crate::layouts::load(store, id, transport).await?;
+        // A hashless file from an earlier boot may predate monitoring or have survived a
+        // failed deletion. Only a layout discovered and saved during this boot is trusted.
+        (transport == Transport::Classic || layout.hash.is_some() || d.validated_layout.is_some())
+            .then_some(layout)
+    }
+
+    /// Discards both copies of a link's unused layout.
+    async fn remove_layout<S: RecordStore>(&mut self, slot: usize, store: &mut S) {
+        if let Some(link) = self.manager.link_for(slot)
+            && let Some(c) = self.manager.connection_mut(link)
+        {
+            c.layout = None;
+        }
+        if let Some(id) = self.manager.devices[slot].as_ref().map(|d| d.id) {
+            self.remove_layout_id(id, store).await;
+        }
+    }
+
+    fn invalidate_saved_layout(&mut self, id: u64) {
+        if !self.invalid_layouts.contains(&id) {
+            self.invalid_layouts.push(id);
+        }
+    }
+
+    async fn remove_layout_id<S: RecordStore>(&mut self, id: u64, store: &mut S) {
+        if let Some(slot) = self.manager.find(id) {
+            self.manager.devices[slot]
+                .as_mut()
+                .unwrap()
+                .validated_layout = None;
+        }
+        if self.manager.storage_ready && crate::layouts::remove(store, id).await {
+            self.invalid_layouts.retain(|&device| device != id);
+        } else {
+            self.invalidate_saved_layout(id);
+        }
+    }
+
+    async fn peer_cache_change<S: RecordStore>(
+        &mut self,
+        peer: Peer,
+        change: CacheChange,
+        store: &mut S,
+    ) {
+        if peer.transport != Transport::Ble {
+            return;
+        }
+        let Some(slot) = self.manager.peer(peer) else {
+            return;
+        };
+        let d = self.manager.devices[slot].as_ref().unwrap();
+        let (id, validated_layout) = (d.id, d.validated_layout);
+        let handle = match change {
+            CacheChange::Confirmed => None,
+            CacheChange::Candidate(handle) => handle,
+        };
+        if let Some(link) = self.manager.link_for(slot)
+            && let Some(c) = self.manager.connection_mut(link)
+            && c.layout.as_ref().is_some_and(|layout| {
+                handle.is_none() || crate::layouts::change_handle(layout) == handle
+            })
+        {
+            c.layout = None;
+        } else if let Some(handle) = handle {
+            let cached = match validated_layout {
+                Some(cached) => Ok(cached),
+                None => crate::layouts::saved_change_handle(store, id).await,
+            };
+            // Only a verified nonmatch lets the saved layout survive.
+            if cached.is_ok_and(|cached| cached != Some(handle)) {
+                return;
+            }
+        }
+        self.remove_layout_id(id, store).await;
     }
 
     /// The stack has saved the pairing attempt's bond. The saved device with its identity is
@@ -4152,12 +4242,16 @@ impl Application {
         now: u64,
     ) {
         let name = self.pair.as_ref().unwrap().name.clone();
+        let saved_id = saved.as_ref().map(|p| p.id);
         let result = self
             .manager
             .bonded(link, identity, saved, name.as_bytes(), store, radio)
             .await;
         match result {
             Ok((id, slot, error)) => {
+                if saved_id == Some(id) {
+                    self.remove_layout_id(id, store).await;
+                }
                 if let Some(c) = self.manager.connection_mut(link) {
                     c.deadline = now.saturating_add(CONNECT_TIMEOUT_MS);
                 }
@@ -5241,7 +5335,7 @@ impl Application {
                     continue;
                 };
                 let id = d.id;
-                let layout = crate::layouts::load(store, id, Transport::Classic).await;
+                let layout = self.load_layout(slot, store).await;
                 match self.manager.connect(
                     slot,
                     false,

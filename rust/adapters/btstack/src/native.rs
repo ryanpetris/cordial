@@ -1,7 +1,7 @@
 //! Shared BTstack radio owner and BLE host for the HID-over-GATT profile.
 use crate::{runtime::Runtime, storage::Storage, sys, transport::Io};
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use cordial_ble_hid::native::{Data, Event, Host as NativeHost};
+use cordial_ble_hid::native::{ChangeFence, Data, Event, Host as NativeHost};
 use cordial_core::{
     bluetooth::{ConnectionPeer, ConnectionSecurity},
     devices::{BLE_CONNECTIONS, BLE_DEVICES, Peer},
@@ -36,6 +36,7 @@ const DATA_PACKETS: usize = BLE_CONNECTIONS * 64 + CLASSIC_LINKS * 8;
 const CONTROL_BYTES: usize = 257;
 const PACKET_BASELINE: usize = CONTROL_PACKETS + ROW_BATCH;
 const INVALID: u16 = 0xffff;
+const _: () = assert!(BLE_CONNECTIONS <= u8::MAX as usize);
 static OWNER: AtomicPtr<Core> = AtomicPtr::new(ptr::null_mut());
 
 #[cfg(feature = "classic")]
@@ -59,6 +60,7 @@ pub struct State<S: 'static> {
 pub struct Host<S: 'static> {
     state: &'static State<S>,
 }
+type LostChange = (Binding, Option<u16>);
 struct Core {
     inner: RefCell<Radio>,
     packets: RefCell<VecDeque<Packet>>,
@@ -68,6 +70,9 @@ struct Core {
     #[cfg(feature = "classic")]
     pin_copied: Cell<bool>,
     bindings: [Cell<Binding>; BLE_CONNECTIONS],
+    fences: [Cell<ChangeFence>; BLE_CONNECTIONS],
+    request_revisions: [Cell<u32>; BLE_CONNECTIONS],
+    lost_changes: [Cell<Option<LostChange>>; BLE_CONNECTIONS],
     waits: [Cell<SecurityWait>; BLE_CONNECTIONS],
     overflow: [Cell<bool>; BLE_CONNECTIONS],
     att_fragments: [Cell<bool>; BLE_CONNECTIONS],
@@ -113,9 +118,10 @@ struct Packet {
     bytes: Vec<u8>,
     control: bool,
     binding: Binding,
-    slot: Option<usize>,
+    slot: Option<u8>,
     secure: bool,
     att_response: bool,
+    change_revision: u32,
 }
 #[derive(Clone, Copy)]
 enum Kind {
@@ -314,15 +320,18 @@ impl Radio {
         }
     }
     fn binding(&self, slot: usize, core: &Core) {
-        core.bindings[slot].set(self.links[slot].as_ref().filter(|l| !l.ended).map_or(
-            Binding::EMPTY,
-            |l| Binding {
+        let binding = self.links[slot]
+            .as_ref()
+            .filter(|l| !l.ended)
+            .map_or(Binding::EMPTY, |l| Binding {
                 handle: l.handle,
                 token: l.token,
                 request: l.request.as_ref().map(|r| r.id),
                 attempt: l.attempt,
-            },
-        ));
+            });
+        if binding.token != core.bindings[slot].replace(binding).token {
+            core.fences[slot].set(ChangeFence::default());
+        }
     }
 }
 impl<S: RecordStore> State<S> {
@@ -347,6 +356,9 @@ impl<S: RecordStore> State<S> {
                 #[cfg(feature = "classic")]
                 pin_copied: Cell::new(false),
                 bindings: core::array::from_fn(|_| Cell::new(Binding::EMPTY)),
+                fences: core::array::from_fn(|_| Cell::new(ChangeFence::default())),
+                request_revisions: core::array::from_fn(|_| Cell::new(0)),
+                lost_changes: core::array::from_fn(|_| Cell::new(None)),
                 waits: core::array::from_fn(|_| Cell::new(SecurityWait::EMPTY)),
                 overflow: core::array::from_fn(|_| Cell::new(false)),
                 att_fragments: core::array::from_fn(|_| Cell::new(false)),
@@ -419,6 +431,18 @@ impl Core {
         self.receiving_att.set(self.att_fragments[i].get());
     }
     fn drain(&self) {
+        for (i, lost) in self.lost_changes.iter().enumerate() {
+            if let Some((binding, candidate)) = lost.take() {
+                let mut radio = self.inner.borrow_mut();
+                if radio.links[i].as_ref().is_some_and(|link| {
+                    link.handle == binding.handle
+                        && (link.token == binding.token
+                            || binding.attempt.is_some() && link.attempt == binding.attempt)
+                }) {
+                    radio.cold_candidate(i, candidate, self);
+                }
+            }
+        }
         if self.hardware_error.replace(false) {
             let mut radio = self.inner.borrow_mut();
             let native = unsafe { sys::hci_get_state() };
@@ -644,6 +668,12 @@ fn status(value: u8) -> Result<(), Error> {
     }
 }
 impl<S: RecordStore> NativeHost for Host<S> {
+    fn watch_change(&mut self, token: u32, handle: Option<u16>) {
+        self.update_change(token, |fence| fence.watch(handle));
+    }
+    fn acknowledge_change(&mut self, token: u32, revision: u32) {
+        self.update_change(token, |fence| fence.acknowledged = revision);
+    }
     fn scan_and_connect(&self) -> bool {
         let r = self.state.core.inner.borrow();
         r.ready && r.scan_and_connect

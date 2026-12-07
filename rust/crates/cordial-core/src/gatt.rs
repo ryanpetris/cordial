@@ -19,6 +19,13 @@ const CCCD: u16 = 0x2902;
 const PRESENTATION_FORMAT: u16 = 0x2904;
 const REPORT_REFERENCE: u16 = 0x2908;
 const GENERIC_ACCESS: u16 = 0x1800;
+/// Generic Attribute service UUID.
+pub const GENERIC_ATTRIBUTE: u16 = 0x1801;
+/// Service Changed characteristic UUID.
+pub const SERVICE_CHANGED: u16 = 0x2a05;
+/// Database Hash characteristic UUID.
+pub const DATABASE_HASH: u16 = 0x2b2a;
+const CLIENT_SUPPORTED_FEATURES: u16 = 0x2b29;
 const DEVICE_INFORMATION: u16 = 0x180a;
 const BATTERY: u16 = 0x180f;
 const HID: u16 = 0x1812;
@@ -252,6 +259,29 @@ impl Table {
             .map(|c| c.value)
     }
 
+    fn gatt_characteristic(&self, uuid: u16) -> Option<Characteristic<'_>> {
+        self.primary_services()
+            .filter(|s| s.uuid.as_u16() == Some(GENERIC_ATTRIBUTE))
+            .flat_map(|service| self.characteristics(service))
+            .find(|c| c.uuid == Some(uuid) && c.valid_handle())
+    }
+
+    /// Service Changed value, its CCCD (zero if missing), and characteristic properties.
+    pub fn service_changed(&self) -> Option<(u16, u16, u8)> {
+        let c = self.gatt_characteristic(SERVICE_CHANGED)?;
+        let cccd = c
+            .descriptors()
+            .find(|row| row.kind.as_u16() == Some(CCCD))
+            .map_or(0, |row| row.handle);
+        Some((c.value, cccd, c.properties))
+    }
+
+    /// Client Supported Features in the Generic Attribute service.
+    pub fn client_supported_features(&self) -> Option<u16> {
+        self.gatt_characteristic(CLIENT_SUPPORTED_FEATURES)
+            .filter(|c| c.properties & 0x0a == 0x0a)
+            .map(|c| c.value)
+    }
     fn characteristics(&self, service: PrimaryService) -> impl Iterator<Item = Characteristic<'_>> {
         let start = self.0.partition_point(|row| row.handle <= service.start);
         let end = self.0.partition_point(|row| row.handle <= service.end);

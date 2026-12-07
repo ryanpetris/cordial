@@ -72,9 +72,23 @@ enum Stored {
         result: Result<(), Error>,
         att_error: bool,
     },
+    DatabaseOutOfSync {
+        request: u32,
+    },
+    CacheCandidate {
+        peer: Peer,
+        handle: Option<u16>,
+    },
+    CacheChanged {
+        token: u32,
+        revision: u32,
+        peer: Peer,
+        handle: u16,
+    },
     Notification {
         token: u32,
         handle: u16,
+        early: bool,
         data: Vec<u8>,
     },
 }
@@ -187,13 +201,28 @@ impl TryFrom<Event> for Stored {
                 result,
                 att_error,
             },
+            Event::DatabaseOutOfSync { request } => Stored::DatabaseOutOfSync { request },
+            Event::CacheCandidate { peer, handle } => Stored::CacheCandidate { peer, handle },
+            Event::CacheChanged {
+                token,
+                revision,
+                peer,
+                handle,
+            } => Stored::CacheChanged {
+                token,
+                revision,
+                peer,
+                handle,
+            },
             Event::Notification {
                 token,
                 handle,
+                early,
                 data,
             } => Stored::Notification {
                 token,
                 handle,
+                early,
                 data: copy_bytes(data.bytes())?,
             },
         })
@@ -307,13 +336,28 @@ impl From<Stored> for Event {
                 result,
                 att_error,
             },
+            Stored::DatabaseOutOfSync { request } => Event::DatabaseOutOfSync { request },
+            Stored::CacheCandidate { peer, handle } => Event::CacheCandidate { peer, handle },
+            Stored::CacheChanged {
+                token,
+                revision,
+                peer,
+                handle,
+            } => Event::CacheChanged {
+                token,
+                revision,
+                peer,
+                handle,
+            },
             Stored::Notification {
                 token,
                 handle,
+                early,
                 data,
             } => Event::Notification {
                 token,
                 handle,
+                early,
                 data: Data::new(&data).unwrap(),
             },
         }
@@ -327,6 +371,9 @@ fn critical(event: &Event) -> bool {
             | Event::Failed(_)
             | Event::Disconnected { .. }
             | Event::Complete { .. }
+            | Event::DatabaseOutOfSync { .. }
+            | Event::CacheCandidate { .. }
+            | Event::CacheChanged { .. }
             | Event::Security { .. }
             | Event::Prompt { .. }
     )

@@ -27,6 +27,8 @@ pub struct Connection {
     pub peer: Peer,
     pub device: Option<usize>,
     pub runtime: Option<Box<Link>>,
+    /// The last operation on a link whose runtime is suspended for discovery.
+    layout_sequence: Option<u32>,
     pub security: Option<ConnectionSecurity>,
     pub closing: bool,
     /// A pairing link counts toward the BLE limit or uses the Classic pairing reserve.
@@ -308,16 +310,19 @@ impl Manager {
     }
 
     fn gamepad_source(&self, c: &Connection) -> bool {
-        c.runtime
-            .as_ref()
-            .is_some_and(|r| r.roles & crate::outputs::GAMEPAD != 0)
-            || self.forward.produces_gamepad(c.id.slot as usize)
+        c.runtime.as_ref().is_some_and(|r| {
+            r.roles & crate::outputs::GAMEPAD != 0
+                || self.forward.produces_gamepad(c.id.slot as usize)
+        })
     }
     fn output_candidate(&self, c: &Connection) -> bool {
+        self.gamepad_source(c) && self.output_eligible(c)
+    }
+
+    fn output_eligible(&self, c: &Connection) -> bool {
         self.storage_ready
             && self.radio_ready
             && !c.closing
-            && self.gamepad_source(c)
             && c.device
                 .and_then(|s| self.devices.get(s)?.as_ref())
                 .is_some_and(|d| {
@@ -440,27 +445,34 @@ impl Manager {
             let c = self.connections[index].as_ref()?;
             let d = self.devices[c.device?].as_ref()?;
             let mode = self.outputs.mode(d.id);
-            (self.output_candidate(c)
+            let ready = self.gamepad_source(c);
+            (self.output_eligible(c)
+                && (ready || c.layout_sequence.is_some())
                 && mode != OutputMode::Disabled
                 && crate::outputs::supports(self.output_support, Role::Gamepad, mode))
-            .then_some((c.id, mode))
+            .then_some((c.id, mode, ready))
         });
         for mode in [OutputMode::Hid, OutputMode::Xinput] {
             let capacity = self.output_runtime.slots(mode).unwrap_or(0) as usize;
             for index in 0..crate::outputs::MAX_SLOTS as usize {
                 if let Some(link) = self.output_runtime.pool(mode)[index].occupant
-                    && (index >= capacity || !candidates.contains(&Some((link, mode))))
+                    && (index >= capacity
+                        || !candidates
+                            .iter()
+                            .flatten()
+                            .any(|&(id, selected, _)| id == link && selected == mode))
                 {
                     self.output_runtime.release(link);
                 }
             }
         }
-        for (link, mode) in candidates.into_iter().flatten() {
-            if !self
-                .output_runtime
-                .pool(mode)
-                .iter()
-                .any(|s| s.occupant == Some(link))
+        for (link, mode, ready) in candidates.into_iter().flatten() {
+            if ready
+                && !self
+                    .output_runtime
+                    .pool(mode)
+                    .iter()
+                    .any(|s| s.occupant == Some(link))
                 && self
                     .output_runtime
                     .pool(mode)
@@ -911,6 +923,7 @@ impl Manager {
             peer,
             device,
             runtime: None,
+            layout_sequence: None,
             security: None,
             closing: false,
             pairing: device.is_none(),
@@ -1341,7 +1354,6 @@ impl Manager {
                 policy
             }
         };
-        let retained = policy.id != pending;
         let mut bond = radio.export_bond(identity).await.map_err(unchanged)?;
         bond.owner = policy.id;
         bond.identity = identity;
@@ -1373,10 +1385,6 @@ impl Manager {
         }
         self.outputs.configure(configured);
         self.reconcile_outputs();
-        if retained {
-            // The new bond's connection discovers the device and saves its layout again.
-            crate::layouts::remove(store, policy.id).await;
-        }
         let mut error = None;
         let slot = match resident {
             Some(slot) => Some(slot),
@@ -1454,6 +1462,9 @@ impl Manager {
         if c.runtime.is_some() {
             return Err(Error::ConnectionFailed);
         }
+        if let Some(sequence) = c.layout_sequence {
+            return self.replace_layout(id, descriptors, max_output, sequence);
+        }
         let slot = c.device.ok_or(Error::AuthenticationFailed)?;
         let profiles = parsed(descriptors)?;
         let d = self.devices[slot].as_mut().ok_or(Error::NotFound)?;
@@ -1495,29 +1506,69 @@ impl Manager {
         let (Some(slot), Some(_), false) = (c.device, &c.runtime, c.closing) else {
             return Ok(None);
         };
-        self.output_runtime.release(id);
+        let max_output = c.runtime.as_ref().unwrap().max_output();
+        let sequence = self.release_layout(id, slot)?;
+        self.replace_layout(id, descriptors, max_output, sequence)
+    }
+
+    /// Releases this link's input and work before its backend rediscovers the database.
+    pub fn invalidate_layout(&mut self, id: LinkId) -> Option<usize> {
+        let c = self.connection_mut(id)?;
+        let slot = c.device?;
+        c.layout = None;
+        c.maps = None;
+        c.starting = None;
+        if c.runtime.is_some()
+            && let Ok(sequence) = self.release_layout(id, slot)
+        {
+            self.connection_mut(id).unwrap().layout_sequence = Some(sequence);
+            self.reconcile_outputs();
+        }
+        Some(slot)
+    }
+
+    fn release_layout(&mut self, id: LinkId, slot: usize) -> Result<u32, Error> {
+        self.output_runtime
+            .update(id, crate::hid::Gamepad::default());
         let c = self.connections[id.slot as usize].as_mut().unwrap();
         let d = self.devices[slot].as_mut().ok_or(Error::NotFound)?;
         let live = d.live.as_mut().ok_or(Error::NotConnected)?;
         let mut old = c.runtime.take().unwrap();
         old.disconnected(&mut live.catalog, &mut self.forward);
         old.settings.release(&mut live.catalog);
+        Ok(old.operation_sequence())
+    }
+
+    fn replace_layout(
+        &mut self,
+        id: LinkId,
+        descriptors: Vec<Descriptor>,
+        max_output: usize,
+        sequence: u32,
+    ) -> Result<Option<usize>, Error> {
+        let c = self.connections[id.slot as usize].as_mut().unwrap();
+        let slot = c.device.ok_or(Error::NotFound)?;
+        let d = self.devices[slot].as_mut().ok_or(Error::NotFound)?;
+        let live = d.live.as_mut().ok_or(Error::NotConnected)?;
         let profiles = parsed(descriptors)?;
         let mut runtime = runtime(
             id,
             d.hidpp_enabled,
             live,
             profiles,
-            old.max_output(),
+            max_output,
             self.preference.host_platform,
         )?;
         runtime.gamepad_transport = d.peer.transport;
         runtime.forward(crate::hid::Input::default(), &mut self.forward)?;
-        runtime.continue_sequence(&old);
+        self.forward
+            .profiles_assigned(id.slot as usize, !d.layers.is_empty());
+        runtime.continue_sequence(sequence);
         // Reconnecting the catalog cleared its standard information and battery readings.
         runtime.info_refresh_pending = d.peer.transport == Transport::Ble;
         c.runtime = Some(runtime);
-        self.reconcile_outputs();
+        c.layout_sequence = None;
+        // The caller reloads profiles before reconciling output slots.
         Ok(Some(slot))
     }
     /// Ends a connection: releases its runtime's held input and settings work, and drops what
