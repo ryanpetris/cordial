@@ -23,7 +23,7 @@ fn messages() -> (cordial::ui::app::Sink, Receiver<Msg>) {
     )
 }
 
-fn until(rx: &Receiver<Msg>, wanted: impl Fn(&Msg) -> bool) {
+fn until(rx: &Receiver<Msg>, mut wanted: impl FnMut(&Msg) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let msg = rx
@@ -356,21 +356,53 @@ fn display_pairing_waits_for_the_device_and_migration_reopens_ready() {
             seconds: 30,
         },
     );
-    let pairing = live.run(slot, Command::Pair(Target::Id(3)));
-    until(
-        &rx,
-        |m| matches!(m, Msg::Fleet(s, e) if *s == slot && matches!(&**e, Event::Notice { notice: cordial::controller::Notice::Event { event: p::Event { kind: Some(p::event::Kind::Pairing(pairing)) }, .. }, .. } if matches!(&pairing.step, Some(p::pairing::Step::ShowCode(code)) if code.value == "123456"))),
-    );
-    assert!(world.adapters()[0].complete_pairing());
-    until(
-        &rx,
-        |m| matches!(m, Msg::Fleet(s, e) if *s == slot && matches!(&**e, Event::Notice { notice: cordial::controller::Notice::Event { event: p::Event { kind: Some(p::event::Kind::Pairing(pairing)) }, .. }, .. } if matches!(pairing.step, Some(p::pairing::Step::Done(_))))),
-    );
-    assert!(live.state(slot).unwrap().device(13).is_some());
-    until(
-        &rx,
-        |m| matches!(m, Msg::Fleet(s, e) if *s == slot && matches!(&**e, Event::Done { ticket, result, .. } if *ticket == pairing && result.is_ok())),
-    );
+    let candidate = 3;
+    if live.state(slot).unwrap().candidate(candidate).is_none() {
+        until(
+            &rx,
+            |m| matches!(m, Msg::Fleet(s, e) if *s == slot && matches!(&**e, Event::Notice { notice: cordial::controller::Notice::Event { event: p::Event { kind: Some(p::event::Kind::ScanFound(found)) }, .. }, .. } if found.id == candidate)),
+        );
+    }
+    let pairing_ticket = live.run(slot, Command::Pair(Target::Id(candidate)));
+    let (mut paired, mut command_done) = (false, false);
+    let mut displayed = false;
+    until(&rx, |m| {
+        if let Msg::Fleet(s, e) = m
+            && *s == slot
+        {
+            match &**e {
+                Event::Notice {
+                    notice:
+                        cordial::controller::Notice::Event {
+                            event:
+                                p::Event {
+                                    kind: Some(p::event::Kind::Pairing(pairing)),
+                                },
+                            ..
+                        },
+                    ..
+                } => match &pairing.step {
+                    Some(p::pairing::Step::ShowCode(code)) if !displayed => {
+                        assert_eq!(code.value, "123456");
+                        displayed = true;
+                        assert!(world.adapters()[0].complete_pairing());
+                    }
+                    Some(p::pairing::Step::Done(_)) => {
+                        assert!(displayed);
+                        assert!(live.state(slot).unwrap().device(13).is_some());
+                        paired = true;
+                    }
+                    _ => {}
+                },
+                Event::Done { ticket, result, .. } if *ticket == pairing_ticket => {
+                    assert!(result.is_ok(), "simulated pairing failed: {result:?}");
+                    command_done = true;
+                }
+                _ => {}
+            }
+        }
+        paired && command_done
+    });
     assert!(!world.adapters()[0].complete_pairing());
     live.close(slot);
     until(
