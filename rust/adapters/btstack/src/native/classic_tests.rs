@@ -327,23 +327,29 @@ fn callback_regressions() {
             );
             for i in 0..BLE_CONNECTIONS {
                 for row in 0..64 {
-                    assert!(events.push(
+                    assert_eq!(
+                        events.push(
+                            Some(i),
+                            Event::Data {
+                                request: row,
+                                offset: 0,
+                                data: Data::new(&[1; 64]).unwrap()
+                            }
+                        ),
+                        Ok(())
+                    );
+                }
+                assert_eq!(
+                    events.push(
                         Some(i),
                         Event::Data {
-                            request: row,
+                            request: 65,
                             offset: 0,
-                            data: Data::new(&[1; 64]).unwrap()
+                            data: Data::new(&[1]).unwrap()
                         }
-                    ));
-                }
-                assert!(!events.push(
-                    Some(i),
-                    Event::Data {
-                        request: 65,
-                        offset: 0,
-                        data: Data::new(&[1]).unwrap()
-                    }
-                ));
+                    ),
+                    Err(Error::InputOverflow)
+                );
             }
             assert!(events.capacity() < BLE_CONNECTIONS * 64 + queue::RESERVED + ROW_BATCH);
             for _ in 0..100 {

@@ -13,14 +13,7 @@ use cordial_core::{
 use embassy_futures::block_on;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[path = "../common/mod.rs"]
-mod common;
-pub(crate) mod support {
-    use std::vec::Vec;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/cordial-core/tests/support/mod.rs"
-    ));
-}
+pub(crate) mod common;
 pub static NOW: AtomicU64 = AtomicU64::new(0);
 pub const PEER: Peer = Peer {
     address: [6, 5, 4, 3, 2, 1],
@@ -28,16 +21,22 @@ pub const PEER: Peer = Peer {
     transport: Transport::Ble,
 };
 pub struct Fixture {
-    pub host: Host<support::Store>,
-    pub state: &'static State<support::Store>,
+    pub host: Host,
+    pub state: &'static State,
     pub io: &'static Io,
-    storage: &'static Storage<support::Store>,
 }
 impl Fixture {
     pub fn fail_storage(&self) {
-        let api = Storage::<support::Store>::API;
+        let api = Storage::API;
         assert_eq!(
-            unsafe { (api.store)(self.storage.context(), 0x1234, std::ptr::null(), 513) },
+            unsafe {
+                (api.store)(
+                    self.state.storage().context(),
+                    0x1234,
+                    std::ptr::null(),
+                    513,
+                )
+            },
             -1
         );
     }
@@ -46,26 +45,14 @@ impl Fixture {
     }
     pub fn start() -> Self {
         let io = Box::leak(Box::new(Io::new()));
-        let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
-        block_on(cordial_core::identity::Identity::initialize(
-            &mut storage.handle(),
-            [2; 6],
-            || 42,
-        ))
-        .unwrap();
         let state = Box::leak(Box::new(State::new(
-            storage,
             io,
             || NOW.load(Relaxed),
             || std::process::abort(),
         )));
+        common::initialize_identity(state.storage());
         let host = unsafe { Host::new(state, None) };
-        let mut f = Self {
-            host,
-            state,
-            io,
-            storage,
-        };
+        let mut f = Self { host, state, io };
         f.host.start().unwrap();
         f
     }

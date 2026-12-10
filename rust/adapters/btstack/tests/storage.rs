@@ -87,13 +87,17 @@ impl RecordStore for Records {
 }
 
 #[test]
-fn root_read_failure_is_sticky_and_reported_once() {
-    let bad = Storage::new(Records {
+fn identity_failure_blocks_records_and_leaves_native_read_buffers_zeroed() {
+    let bad = Storage::default();
+    let mut handle = bad.handle(Records {
         fail: true,
         ..Records::default()
     });
-    assert_eq!(bad.cache_identity(), Err(Error::Io));
-    let api = Storage::<Records>::API;
+    assert_eq!(
+        block_on(handle.initialize_identity([2; 6], || panic!("regenerated identity"))),
+        Err(Error::Io)
+    );
+    let api = Storage::API;
     let mut bytes = [7; 16];
     unsafe {
         assert_eq!(
@@ -102,10 +106,9 @@ fn root_read_failure_is_sticky_and_reported_once() {
         );
     }
     assert_eq!(bytes, [0; 16]);
-    assert_eq!(bad.take_error(), Some(Error::Io));
-    assert_eq!(bad.take_error(), None);
+    assert_eq!(bad.error(), Some(Error::Io));
     assert_eq!(
-        block_on(bad.handle().save(record_key(1, 0), &[0])),
+        block_on(handle.save(record_key(1, 0), &[0])),
         Err(Error::Io)
     );
     assert_eq!(
@@ -115,10 +118,11 @@ fn root_read_failure_is_sticky_and_reported_once() {
 }
 
 #[test]
-fn file_commands_forward_through_the_shared_store_even_after_a_native_fault() {
-    let store = Storage::new(Ok::<_, Error>(Records::default()));
-    let mut handle = store.handle();
-    assert_eq!(store.cache_identity(), Err(Error::Corrupt));
+fn file_commands_remain_available_after_a_native_fault() {
+    let store = Storage::default();
+    let mut handle = store.handle(Ok::<_, Error>(Records::default()));
+    unsafe { (Storage::API.delete)(store.context(), u32::from_be_bytes(*b"SMIR")) };
+    assert_eq!(block_on(handle.available()), Err(Error::Corrupt));
     block_on(async {
         assert_eq!(handle.file_size("/data").await, Ok(None));
         handle.file_write("/data", 0, b"start").await.unwrap();
@@ -139,43 +143,16 @@ fn file_commands_forward_through_the_shared_store_even_after_a_native_fault() {
 }
 
 #[test]
-fn file_commands_preserve_backend_errors_and_refuse_reentrant_access() {
+fn file_commands_preserve_backend_errors() {
     block_on(async {
-        let store = Storage::new(Records {
+        let store = Storage::default();
+        let mut handle = store.handle(Records {
             fail: true,
             ..Default::default()
         });
-        let mut handle = store.handle();
         assert_eq!(handle.file_size("/data").await, Err(Error::Io));
         assert_eq!(handle.file_write("/data", 0, b"data").await, Err(Error::Io));
         assert_eq!(handle.file_move("/data", "/other").await, Err(Error::Io));
         assert_eq!(handle.file_delete("/data").await, Err(Error::Io));
-        let store = Storage::new(Records::default());
-        let mut handle = store.handle();
-        let key = record_key(1, 0);
-        handle.save(key, b"data").await.unwrap();
-        let mut entered = false;
-        handle
-            .read_parts(key, &mut |_| {
-                entered = true;
-                let mut other = store.handle();
-                assert_eq!(block_on(other.file_size("/data")), Err(Error::Unavailable));
-                assert_eq!(
-                    block_on(other.file_write("/data", 0, b"data")),
-                    Err(Error::Unavailable)
-                );
-                assert_eq!(
-                    block_on(other.file_move("/data", "/other")),
-                    Err(Error::Unavailable)
-                );
-                assert_eq!(
-                    block_on(other.file_delete("/data")),
-                    Err(Error::Unavailable)
-                );
-                true
-            })
-            .await
-            .unwrap();
-        assert!(entered);
     });
 }

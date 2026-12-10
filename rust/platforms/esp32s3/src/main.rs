@@ -71,10 +71,7 @@ async fn priority_task(owner: &'static App, wake: radio::Wake, available: bool) 
             if read != sys::ESP_OK {
                 Err(cordial_core::model::errors::ErrorCode::RadioUnavailable)
             } else {
-                cordial_core::identity::Identity::initialize(store, address, random)
-                    .await
-                    .map_err(|_| cordial_core::model::errors::ErrorCode::StorageFailed)
-                    .and_then(|_| radio::start(radio, store))
+                radio::start(radio, store, address).await
             }
         } else {
             Err(cordial_core::model::errors::ErrorCode::StorageFailed)

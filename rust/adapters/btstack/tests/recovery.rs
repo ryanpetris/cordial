@@ -14,14 +14,6 @@ use cordial_core::{
 };
 use embassy_futures::block_on;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-#[allow(dead_code)]
-mod support {
-    use std::vec::Vec;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/cordial-core/tests/support/mod.rs"
-    ));
-}
 static NOW: AtomicU64 = AtomicU64::new(0);
 const HCI_INITIALIZING: i32 = 1;
 const HCI_HALTING: i32 = 3;
@@ -43,7 +35,7 @@ struct Trace {
     silent: bool,
 }
 impl Trace {
-    fn drain_events(&mut self, radio: &mut Backend<support::Store>) {
+    fn drain_events(&mut self, radio: &mut Backend) {
         while let Some(event) = radio.next_event() {
             match event {
                 Event::Ready => self.ready += 1,
@@ -68,7 +60,7 @@ fn scan_enable(commands: &[(u16, Vec<u8>)]) -> impl Iterator<Item = u8> + '_ {
         .filter(|(opcode, _)| *opcode == 0x0c1a)
         .map(|(_, params)| params[0])
 }
-fn pump(radio: &mut Backend<support::Store>, io: &Io, trace: &mut Trace) {
+fn pump(radio: &mut Backend, io: &Io, trace: &mut Trace) {
     for sequence in 0..160 {
         embassy_futures::block_on(radio.poll());
         trace.drain_events(radio);
@@ -102,7 +94,7 @@ fn pump(radio: &mut Backend<support::Store>, io: &Io, trace: &mut Trace) {
     }
 }
 
-fn hardware_error_during_initialization(radio: &mut Backend<support::Store>, io: &Io) {
+fn hardware_error_during_initialization(radio: &mut Backend, io: &Io) {
     let mut trace = Trace {
         silent: true,
         ..Trace::default()
@@ -118,7 +110,7 @@ fn hardware_error_during_initialization(radio: &mut Backend<support::Store>, io:
     assert_eq!((trace.restarting, trace.ready), (1, 0));
 }
 
-fn hardware_error_with_open_link(radio: &mut Backend<support::Store>, io: &Io) {
+fn hardware_error_with_open_link(radio: &mut Backend, io: &Io) {
     let mut trace = Trace::default();
     let link = LinkId {
         slot: 2,
@@ -186,19 +178,13 @@ fn hardware_error_with_open_link(radio: &mut Backend<support::Store>, io: &Io) {
 #[test]
 fn failed_le_connection_recovers_through_public_restart_and_preserves_bonds() {
     let io = Box::leak(Box::new(Io::new()));
-    let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
-    embassy_futures::block_on(cordial_core::identity::Identity::initialize(
-        &mut storage.handle(),
-        [2; 6],
-        || 42,
-    ))
-    .unwrap();
     let state = Box::leak(Box::new(State::new(
-        storage,
         io,
         || NOW.load(Relaxed),
         || std::process::abort(),
     )));
+    let storage = state.storage();
+    common::initialize_identity(storage);
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     hardware_error_during_initialization(&mut radio, io);
@@ -210,12 +196,12 @@ fn failed_le_connection_recovers_through_public_restart_and_preserves_bonds() {
         scan_enable(&trace.commands).all(|value| value & 3 == 0),
         "Classic starts off"
     );
-    let roots = |storage: &Storage<support::Store>| {
+    let roots = |storage: &Storage| {
         [*b"SMER", *b"SMIR"].map(|tag| {
             let mut bytes = [0; 16];
             assert_eq!(
                 unsafe {
-                    (Storage::<support::Store>::API.get)(
+                    (Storage::API.get)(
                         storage.context(),
                         u32::from_be_bytes(tag),
                         bytes.as_mut_ptr(),

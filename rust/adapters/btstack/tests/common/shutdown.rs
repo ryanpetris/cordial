@@ -11,26 +11,13 @@ use cordial_core::{
     link::LinkId,
 };
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-#[allow(dead_code)]
-mod support {
-    use std::vec::Vec;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/cordial-core/tests/support/mod.rs"
-    ));
-}
 static NOW: AtomicU64 = AtomicU64::new(0);
 unsafe extern "C" {
     fn hci_get_state() -> i32;
     fn gap_store_link_key_for_bd_addr(address: *const u8, key: *const u8, kind: i32);
 }
 const CLASSIC: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-fn pump(
-    radio: &mut Backend<support::Store>,
-    io: &Io,
-    commands: &mut Vec<(u16, Vec<u8>)>,
-    failures: &mut usize,
-) {
+fn pump(radio: &mut Backend, io: &Io, commands: &mut Vec<(u16, Vec<u8>)>, failures: &mut usize) {
     for sequence in 0..160 {
         embassy_futures::block_on(radio.poll());
         while let Some(event) = radio.next_event() {
@@ -83,19 +70,13 @@ fn le_connected(io: &Io) {
 }
 pub fn pending_create(classic_page: bool) {
     let io = Box::leak(Box::new(Io::new()));
-    let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
-    embassy_futures::block_on(cordial_core::identity::Identity::initialize(
-        &mut storage.handle(),
-        [2; 6],
-        || 42,
-    ))
-    .unwrap();
     let state = Box::leak(Box::new(State::new(
-        storage,
         io,
         || NOW.load(Relaxed),
         || std::process::abort(),
     )));
+    let storage = state.storage();
+    super::initialize_identity(storage);
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut commands = Vec::new();
@@ -150,9 +131,7 @@ pub fn pending_create(classic_page: bool) {
     }
     let mark = commands.len();
     assert_eq!(
-        unsafe {
-            (Storage::<support::Store>::API.store)(storage.context(), 0x1234, std::ptr::null(), 513)
-        },
+        unsafe { (Storage::API.store)(storage.context(), 0x1234, std::ptr::null(), 513) },
         -1
     );
     pump(&mut radio, io, &mut commands, &mut failures);

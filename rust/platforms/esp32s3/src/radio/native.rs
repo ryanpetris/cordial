@@ -18,10 +18,10 @@ pub fn new(store: Store) -> (Radio, Records, Wake) {
 pub async fn changed(_: Wake) {
     cordial_esp32s3::native::changed().await;
 }
-pub fn start(radio: &mut Radio, store: &mut Records) -> Result<(), Error> {
-    let identity = embassy_futures::block_on(cordial_core::identity::Identity::load(store))
-        .map_err(|_| Error::StorageFailed)?
-        .ok_or(Error::StorageFailed)?;
+pub async fn start(radio: &mut Radio, store: &mut Records, address: [u8; 6]) -> Result<(), Error> {
+    let identity = cordial_core::identity::Identity::initialize(store, address, crate::random)
+        .await
+        .map_err(|_| Error::StorageFailed)?;
     cordial_esp32s3::ble::identity(identity.0[40..].try_into().unwrap());
     radio.start()
 }

@@ -3,7 +3,6 @@ mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
     combined::{Backend, State},
-    storage::Storage,
     transport::Io,
 };
 use cordial_core::model::{errors::ErrorCode, identifiers::Transport};
@@ -12,14 +11,6 @@ use cordial_core::{
     devices::Peer,
     link::LinkId,
 };
-#[allow(dead_code)]
-mod support {
-    use std::vec::Vec;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/cordial-core/tests/support/mod.rs"
-    ));
-}
 unsafe extern "C" {
     fn gap_store_link_key_for_bd_addr(address: *const u8, key: *const u8, kind: i32);
 }
@@ -29,7 +20,7 @@ const CLASSIC: Peer = Peer {
     transport: Transport::Classic,
 };
 /// Answers ordinary commands and returns the scan-enable values written.
-fn pump(radio: &mut Backend<support::Store>, io: &Io) -> Vec<u8> {
+fn pump(radio: &mut Backend, io: &Io) -> Vec<u8> {
     let mut written = Vec::new();
     for sequence in 0..160 {
         embassy_futures::block_on(radio.poll());
@@ -49,19 +40,8 @@ fn pump(radio: &mut Backend<support::Store>, io: &Io) -> Vec<u8> {
 #[test]
 fn classic_starts_off_and_follows_the_setting() {
     let io = Box::leak(Box::new(Io::new()));
-    let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
-    embassy_futures::block_on(cordial_core::identity::Identity::initialize(
-        &mut storage.handle(),
-        [2; 6],
-        || 42,
-    ))
-    .unwrap();
-    let state = Box::leak(Box::new(State::new(
-        storage,
-        io,
-        || 0,
-        || std::process::abort(),
-    )));
+    let state = Box::leak(Box::new(State::new(io, || 0, || std::process::abort())));
+    common::initialize_identity(state.storage());
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let written = pump(&mut radio, io);
@@ -169,7 +149,7 @@ fn classic_starts_off_and_follows_the_setting() {
     }
     assert!(ended);
 }
-fn page(radio: &mut Backend<support::Store>, io: &Io) {
+fn page(radio: &mut Backend, io: &Io) {
     for sequence in 0..40 {
         embassy_futures::block_on(radio.poll());
         let packet = take(io).expect("page");

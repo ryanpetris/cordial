@@ -62,6 +62,8 @@ fn callback_regressions() {
             "admission_security",
             "offer_resolution",
             "allocation",
+            "early_queue_pressure",
+            "live_queue_allocation",
             "advertising_batch",
             "control_overflow",
             "oversized_control",
@@ -216,13 +218,16 @@ fn callback_regressions() {
                 l.offered = false;
                 l.peer = private;
                 for _ in 0..64 {
-                    assert!(r.events.push(
-                        Some(0),
-                        Event::Incoming {
-                            attempt: 90,
-                            peer: PEER
-                        }
-                    ));
+                    assert_eq!(
+                        r.events.push(
+                            Some(0),
+                            Event::Incoming {
+                                attempt: 90,
+                                peer: PEER
+                            }
+                        ),
+                        Ok(())
+                    );
                 }
                 r.offer(0, core);
                 assert!(r.links[0].as_ref().unwrap().closing.is_some());
@@ -339,6 +344,62 @@ fn callback_regressions() {
             );
             core.drain();
             assert_eq!(core.packets.borrow().capacity(), PACKET_BASELINE);
+        }
+        "early_queue_pressure" | "live_queue_allocation" => {
+            f.bond(PEER);
+            f.connect(1, PEER, 0x40);
+            while f.host.next_event().is_some() {}
+            if case == "early_queue_pressure" {
+                let mut r = core.inner.borrow_mut();
+                for _ in 0..EVENTS {
+                    r.events
+                        .push(
+                            Some(0),
+                            Event::Notification {
+                                token: 1,
+                                handle: 3,
+                                early: false,
+                                data: Data::new(&[0]).unwrap(),
+                            },
+                        )
+                        .unwrap();
+                }
+                r.links[0]
+                    .as_mut()
+                    .unwrap()
+                    .early
+                    .extend([3, 0, 1, 7, 3, 0, 1, 8]);
+                r.flush_input(0, core);
+                assert_eq!(r.links[0].as_ref().unwrap().early.len(), 8);
+                assert!(r.links[0].as_ref().unwrap().closing.is_none());
+                r.events.pop_front().unwrap();
+                r.flush_input(0, core);
+                assert_eq!(r.links[0].as_ref().unwrap().early.len(), 4);
+                for _ in 1..EVENTS {
+                    r.events.pop_front().unwrap();
+                }
+                assert!(
+                    matches!(r.events.pop_front(), Some(Event::Notification { early: true, data, .. }) if data.bytes() == [7])
+                );
+            }
+            let mut change = notification(0x40, &[1, 0, 0xff, 0xff]);
+            enqueue_bytes(Kind::Gatt, &mut change);
+            ALLOCATION_FAILS.store(true, Relaxed);
+            core.drain();
+            ALLOCATION_FAILS.store(false, Relaxed);
+            let mut r = core.inner.borrow_mut();
+            let link = r.links[0].as_ref().unwrap();
+            assert_eq!(link.error, Some(Error::Capacity));
+            if case == "early_queue_pressure" {
+                assert_eq!(link.early.iter().copied().collect::<Vec<_>>(), [3, 0, 1, 8]);
+            }
+            assert!(matches!(
+                r.events.pop_front(),
+                Some(Event::CacheCandidate {
+                    handle: Some(3),
+                    ..
+                })
+            ));
         }
         "allocation" => {
             f.bond(PEER);

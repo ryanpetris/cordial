@@ -12,6 +12,18 @@ use core::{
     task::Poll,
 };
 use embassy_futures::block_on;
+pub(crate) mod support {
+    use std::vec::Vec;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/cordial-core/tests/support/mod.rs"
+    ));
+}
+
+pub fn initialize_identity(storage: &cordial_btstack::storage::Storage) {
+    let mut store = storage.handle(support::Store::default());
+    block_on(store.initialize_identity([2; 6], || 42)).unwrap();
+}
 pub fn take(io: &Io) -> Option<Packet> {
     let mut next = pin!(io.next_outbound());
     block_on(poll_fn(|cx| {
@@ -61,10 +73,7 @@ pub fn reply(io: &Io, opcode: u16, sequence: u8) {
 }
 /// Turns Classic on and answers the scan-enable write it causes.
 #[cfg(feature = "ffi")]
-pub fn enable_classic<S: cordial_core::storage::RecordStore>(
-    radio: &mut cordial_btstack::combined::Backend<S>,
-    io: &Io,
-) {
+pub fn enable_classic(radio: &mut cordial_btstack::combined::Backend, io: &Io) {
     use cordial_core::{bluetooth::Bluetooth, model::identifiers::Transport};
     radio.set_transport(Transport::Classic, true).unwrap();
     embassy_futures::block_on(radio.poll());

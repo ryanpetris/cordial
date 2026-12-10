@@ -27,7 +27,7 @@ pub(super) enum Operation {
         response: bool,
     },
 }
-impl<S: RecordStore> Host<S> {
+impl Host {
     pub(super) fn update_change(&self, token: u32, update: impl FnOnce(&mut ChangeFence)) {
         let core = &self.state.core;
         if let Some(i) = core
@@ -276,11 +276,17 @@ impl Radio {
                 early: true,
                 data: Data::new(&bytes[3..3 + length]).unwrap(),
             };
-            if !self.events.accepts(Some(i), &event) {
-                return;
+            match self.events.push(Some(i), event) {
+                Ok(()) => {
+                    l.early.drain(..3 + length);
+                    core.changed.signal(());
+                }
+                Err(Error::InputOverflow) => return,
+                Err(error) => {
+                    self.fail(i, error, core);
+                    return;
+                }
             }
-            l.early.drain(..3 + length);
-            self.emit(Some(i), event, core);
         }
     }
     pub(super) fn gatt(&mut self, packet: &Packet, core: &Core) {
@@ -337,56 +343,42 @@ impl Radio {
                 unsafe { cordial_btstack_cancel_stale(packet.binding.handle) };
                 return;
             }
-            let closing = link.closing.is_some();
             let candidate = gap::change_candidate(p).filter(|_| !core.fences[i].get().watched());
-            if !closing {
-                self.flush_input(i, core);
-                if !self.links[i].as_ref().unwrap().early.is_empty() {
-                    if let Some(handle) = candidate {
-                        self.cold_candidate(i, Some(handle), core);
-                    }
-                    self.fail(i, Error::InputOverflow, core);
-                    return;
+            self.flush_input(i, core);
+            let link = self.links[i].as_ref().unwrap();
+            if link.closing.is_some() || !link.early.is_empty() {
+                let closing = link.closing.is_some();
+                if let Some(handle) = candidate {
+                    self.cold_candidate(i, Some(handle), core);
                 }
-            }
-            if p.len() < 12 || usize::from(word(p, 10)) > p.len() - 12 {
                 if !closing {
                     self.fail(i, Error::InputOverflow, core);
                 }
                 return;
             }
-            let bytes = &p[12..12 + usize::from(word(p, 10))];
-            if closing {
-                if let Some(handle) = candidate {
-                    self.cold_candidate(i, Some(handle), core);
-                }
+            if p.len() < 12 || usize::from(word(p, 10)) > p.len() - 12 {
+                self.fail(i, Error::InputOverflow, core);
                 return;
             }
-            match Data::new(bytes) {
-                Ok(data) => {
-                    let event = Event::Notification {
+            let bytes = &p[12..12 + usize::from(word(p, 10))];
+            let result = Data::new(bytes).and_then(|data| {
+                self.events.push(
+                    Some(i),
+                    Event::Notification {
                         token,
                         handle: word(p, 8),
                         early: false,
                         data,
-                    };
-                    let error = if !self.events.accepts(Some(i), &event) {
-                        Some(Error::InputOverflow)
-                    } else if !self.events.push(Some(i), event) {
-                        Some(Error::Capacity)
-                    } else {
-                        None
-                    };
-                    if let Some(error) = error {
-                        if let Some(handle) = candidate {
-                            self.cold_candidate(i, Some(handle), core);
-                        }
-                        self.fail(i, error, core);
-                    }
-                    core.changed.signal(());
+                    },
+                )
+            });
+            if let Err(error) = result {
+                if let Some(handle) = candidate {
+                    self.cold_candidate(i, Some(handle), core);
                 }
-                Err(error) => self.fail(i, error, core),
+                self.fail(i, error, core);
             }
+            core.changed.signal(());
             return;
         }
         let Some(request) = packet.binding.request else {

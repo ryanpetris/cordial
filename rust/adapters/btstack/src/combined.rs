@@ -7,19 +7,19 @@ use cordial_core::{
     link::{LinkId, ServiceId, WriteId},
 };
 
-pub struct Backend<S: 'static> {
-    state: &'static State<S>,
-    ble: cordial_ble_hid::Backend<Host<S>>,
+pub struct Backend {
+    state: &'static State,
+    ble: cordial_ble_hid::Backend<Host>,
     links: [Option<(LinkId, Transport)>; ACTIVE_CONNECTIONS],
     pairing: Option<LinkId>,
     ble_offer: Option<u32>,
     enabled: [bool; 2],
 }
-impl<S: RecordStore> Backend<S> {
+impl Backend {
     /// # Safety
     /// Initialize one BTstack owner per boot, and call it only on its owner task.
     pub unsafe fn new(
-        state: &'static State<S>,
+        state: &'static State,
         chipset: Option<&'static sys::btstack_chipset_t>,
     ) -> Self {
         let host = unsafe { Host::new(state, chipset) };
@@ -99,7 +99,7 @@ impl<S: RecordStore> Backend<S> {
     pub fn timeout_ms(&self) -> u32 {
         self.state.timeout_ms()
     }
-    fn host(&self) -> Host<S> {
+    fn host(&self) -> Host {
         Host { state: self.state }
     }
     fn checked(&self) -> Result<(), Error> {
@@ -123,7 +123,7 @@ impl<S: RecordStore> Backend<S> {
         Ok(())
     }
 }
-impl<S: RecordStore> Bluetooth for Backend<S> {
+impl Bluetooth for Backend {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             classic: cfg!(feature = "classic"),
@@ -448,7 +448,7 @@ impl<S: RecordStore> Bluetooth for Backend<S> {
         self.checked()
     }
 }
-impl<S: RecordStore> EventSource for Backend<S> {
+impl EventSource for Backend {
     async fn poll(&mut self) {
         Backend::poll(self).await;
     }
@@ -462,7 +462,7 @@ impl<S: RecordStore> EventSource for Backend<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::gap::tests::fixture::{Fixture, NOW, PEER, support};
+    use super::super::gap::tests::fixture::{Fixture, NOW, PEER, common::support};
     use super::*;
     use alloc::vec;
     use cordial_core::{
@@ -514,17 +514,17 @@ mod tests {
         let fill_native = || {
             let mut r = core.inner.borrow_mut();
             for _ in 0..EVENTS {
-                r.events.push(None, found());
+                let _ = r.events.push(None, found());
             }
         };
-        let fill = |radio: &mut Backend<_>| {
+        let fill = |radio: &mut Backend| {
             fill_native();
             block_on(radio.poll());
             fill_native();
             block_on(radio.poll());
             // The profile stops pulling when full, leaving native scan rows behind.
             let mut r = core.inner.borrow_mut();
-            assert!(!r.events.push(None, found()));
+            assert_eq!(r.events.push(None, found()), Err(Error::InputOverflow));
             #[cfg(feature = "classic")]
             {
                 let mut peer = PEER;
@@ -541,7 +541,7 @@ mod tests {
                 });
             }
         };
-        let next_control = |radio: &mut Backend<_>| {
+        let next_control = |radio: &mut Backend| {
             for _ in 0..=EVENTS {
                 block_on(radio.poll());
                 while let Some(event) = radio.next_event() {

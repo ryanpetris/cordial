@@ -1,4 +1,5 @@
 use super::*;
+use embassy_futures::block_on;
 #[allow(dead_code)]
 mod support {
     use alloc::vec::Vec;
@@ -10,22 +11,29 @@ mod support {
 
 #[test]
 fn native_callbacks_cannot_replace_committed_identity_roots() {
-    let store = Storage::new(support::Store::default());
-    let identity = block_on(cordial_core::identity::Identity::initialize(
-        &mut store.handle(),
-        [2; 6],
-        || 42,
-    ))
+    let store = Storage::default();
+    let mut handle = store.handle(support::Store::default());
+    let mut next = 0u64;
+    block_on(handle.initialize_identity([2; 6], || {
+        next += 1;
+        next
+    }))
     .unwrap();
-    store.cache_identity().unwrap();
-    let api = Storage::<support::Store>::API;
+    let api = Storage::API;
     let mut bytes = [0; 16];
     unsafe {
         assert_eq!(
             (api.get)(store.context(), 0x534d4952, bytes.as_mut_ptr(), 16),
             16
         );
-        assert_eq!(bytes, identity.0[8..24]);
+        assert_eq!(bytes[..8], 1u64.to_be_bytes());
+        assert_eq!(bytes[8..], 2u64.to_be_bytes());
+        assert_eq!(
+            (api.get)(store.context(), 0x534d4552, bytes.as_mut_ptr(), 16),
+            16
+        );
+        assert_eq!(bytes[..8], 3u64.to_be_bytes());
+        assert_eq!(bytes[8..], 4u64.to_be_bytes());
         assert_eq!(
             (api.store)(store.context(), 0x534d4952, [9; 16].as_ptr(), 16),
             -1

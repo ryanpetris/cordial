@@ -3,7 +3,6 @@ mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
     combined::{Backend, State},
-    storage::Storage,
     transport::Io,
 };
 use cordial_core::bluetooth::{Bluetooth, Event};
@@ -11,14 +10,6 @@ use cordial_core::devices::Peer;
 use cordial_core::model::identifiers::Transport;
 use embassy_futures::block_on;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-#[allow(dead_code)]
-mod support {
-    use std::vec::Vec;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/cordial-core/tests/support/mod.rs"
-    ));
-}
 static NOW: AtomicU64 = AtomicU64::new(0);
 
 fn fatal() -> ! {
@@ -27,19 +18,9 @@ fn fatal() -> ! {
 #[test]
 fn accept_list_admits_any_advertiser_and_serializes_cancellation() {
     let io = Box::leak(Box::new(Io::new()));
-    let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
-    embassy_futures::block_on(cordial_core::identity::Identity::initialize(
-        &mut storage.handle(),
-        [2; 6],
-        || 42,
-    ))
-    .unwrap();
-    let state = Box::leak(Box::new(State::new(
-        storage,
-        io,
-        || NOW.load(Relaxed),
-        fatal,
-    )));
+    let state = Box::leak(Box::new(State::new(io, || NOW.load(Relaxed), fatal)));
+    let storage = state.storage();
+    common::initialize_identity(storage);
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     let mut ready = false;
@@ -69,7 +50,7 @@ fn accept_list_admits_any_advertiser_and_serializes_cancellation() {
         "initialization did not reach Ready; opcodes {commands:04x?}"
     );
     assert!(block_on(radio.bonds()).unwrap().is_empty());
-    assert!(storage.take_error().is_none());
+    assert!(storage.error().is_none());
 
     let first = Peer {
         address: [1, 2, 3, 4, 5, 6],

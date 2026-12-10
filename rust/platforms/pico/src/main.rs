@@ -8,7 +8,7 @@ include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
 use alloc::boxed::Box;
 use cordial_btstack::{
     combined::{Backend, State},
-    storage::{Handle, Storage},
+    storage::Handle,
     transport::Io,
 };
 use cordial_core::{
@@ -37,7 +37,7 @@ type Records = cordial_record_storage::Storage<
 
 // A bad layout remains unavailable, while status and development recovery work.
 type Store = Result<Records, Error>;
-type App = Owner<'static, Handle<'static, Store>, Backend<Store>>;
+type App = Owner<'static, Handle<'static, Store>, Backend>;
 
 fn now() -> u64 {
     Instant::now().as_millis()
@@ -86,22 +86,19 @@ async fn usb_task(
     }
 }
 #[embassy_executor::task]
-async fn priority_task(owner: &'static App, state: &'static State<Store>) {
+async fn priority_task(owner: &'static App, state: &'static State) {
     let mut indicated = false;
     owner
         .priority(
-            async |shared: &mut Shared<Handle<'static, Store>, Backend<Store>>| {
+            async |shared: &mut Shared<Handle<'static, Store>, Backend>| {
                 let Shared { app, store, radio } = shared;
                 // Management runs while the Bluetooth host completes initialization.
                 if let Some(address) = RADIO_ADDRESS.try_take() {
-                    let started = cordial_core::identity::Identity::initialize(
-                        store,
-                        address,
-                        services::random_u64,
-                    )
-                    .await
-                    .map_err(|_| cordial_core::model::errors::ErrorCode::StorageFailed)
-                    .and_then(|_| radio.start(Some(address)));
+                    let started = store
+                        .initialize_identity(address, services::random_u64)
+                        .await
+                        .map_err(|_| cordial_core::model::errors::ErrorCode::StorageFailed)
+                        .and_then(|_| radio.start(Some(address)));
                     if let Err(error) = started {
                         app.event(Event::Failed(error), store, radio, now()).await;
                     }
@@ -214,9 +211,8 @@ async fn main_task(spawner: Spawner) {
     .await;
     let interfaces = topology.interfaces;
     USB_IO.set_topology(topology);
-    let store = Box::leak(Box::new(Storage::new(records)));
     let unique = identity.unique;
-    let state = Box::leak(Box::new(State::new(store, &RADIO_IO, now, fatal)));
+    let state = Box::leak(Box::new(State::new(&RADIO_IO, now, fatal)));
     let chipset = Box::leak(Box::new(cordial_btstack::sys::btstack_chipset_t {
         name: c"CYW43".as_ptr(),
         init: None,
@@ -228,8 +224,12 @@ async fn main_task(spawner: Spawner) {
     let backend = unsafe { Backend::new(state, Some(chipset)) };
     let mut app = Application::new(build);
     app.manager.output_support = cordial_usb::outputs::SUPPORT;
-    let owner: &'static App =
-        Box::leak(Box::new(Owner::new(&USB_IO, app, store.handle(), backend)));
+    let owner: &'static App = Box::leak(Box::new(Owner::new(
+        &USB_IO,
+        app,
+        state.storage().handle(records),
+        backend,
+    )));
     spawner.spawn(priority_task(owner, state).unwrap());
     spawner.spawn(secondary_task(owner, interfaces).unwrap());
     // Queue USB after storage reads, immediately before radio initialization.

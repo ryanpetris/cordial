@@ -1,25 +1,20 @@
 //! Transport, storage, and run-loop services shared by the radio owners.
 use crate::{storage::Storage, sys, transport::Io};
-use cordial_core::{model::errors::ErrorCode as Error, storage::RecordStore};
+use cordial_core::model::errors::ErrorCode as Error;
 use core::ffi::{c_int, c_void};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 
-pub struct Runtime<S: 'static> {
-    pub(crate) storage: &'static Storage<S>,
+pub struct Runtime {
+    pub(crate) storage: Storage,
     io: &'static Io,
     pub(crate) now: fn() -> u64,
     fatal: fn() -> !,
     pub(crate) wake: Signal<NoopRawMutex, ()>,
 }
-impl<S: RecordStore> Runtime<S> {
-    pub fn new(
-        storage: &'static Storage<S>,
-        io: &'static Io,
-        now: fn() -> u64,
-        fatal: fn() -> !,
-    ) -> Self {
+impl Runtime {
+    pub fn new(io: &'static Io, now: fn() -> u64, fatal: fn() -> !) -> Self {
         Self {
-            storage,
+            storage: Storage::default(),
             io,
             now,
             fatal,
@@ -44,7 +39,7 @@ impl<S: RecordStore> Runtime<S> {
         unsafe {
             initialize(
                 callbacks,
-                core::ptr::from_ref(&Storage::<S>::API).cast(),
+                core::ptr::from_ref(&Storage::API).cast(),
                 self.storage.context(),
                 chipset.map_or(core::ptr::null(), |c| core::ptr::from_ref(c).cast()),
             );

@@ -6,21 +6,13 @@ use cordial_btstack::{
     transport::Io,
 };
 use cordial_core::{bluetooth::Event, model::errors::ErrorCode as Error};
-#[allow(dead_code)]
-mod support {
-    use std::vec::Vec;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/cordial-core/tests/support/mod.rs"
-    ));
-}
 mod common;
 thread_local! {
-    static STORAGE: std::cell::Cell<Option<&'static Storage<support::Store>>> = const { std::cell::Cell::new(None) };
+    static STORAGE: std::cell::Cell<Option<&'static Storage>> = const { std::cell::Cell::new(None) };
 }
 
-fn fail_storage(storage: &Storage<support::Store>) {
-    let api = Storage::<support::Store>::API;
+fn fail_storage(storage: &Storage) {
+    let api = Storage::API;
     assert_eq!(
         unsafe { (api.store)(storage.context(), 0x1234, std::ptr::null(), 513) },
         -1
@@ -52,13 +44,8 @@ fn storage_failure_takes_precedence_over_transport_failure() {
         return;
     };
     let io = Box::leak(Box::new(Io::new()));
-    let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
-    let state = Box::leak(Box::new(State::new(
-        storage,
-        io,
-        || 0,
-        || std::process::abort(),
-    )));
+    let state = Box::leak(Box::new(State::new(io, || 0, || std::process::abort())));
+    let storage = state.storage();
     let mut host = unsafe { Backend::new(state, None) };
     let expected = if case == "latched" {
         fail_storage(storage);

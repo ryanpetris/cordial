@@ -396,10 +396,7 @@ impl Events {
     pub(super) fn entry_bytes() -> usize {
         core::mem::size_of::<(Option<usize>, Stored)>()
     }
-    pub fn accepts(&self, slot: Option<usize>, event: &Event) -> bool {
-        if critical(event) {
-            return true;
-        }
+    fn accepts(&self, slot: Option<usize>, event: &Event) -> bool {
         if let Event::Found { .. } = event {
             return self
                 .0
@@ -407,9 +404,6 @@ impl Events {
                 .filter(|(_, e)| matches!(e, Stored::Found { .. }))
                 .count()
                 < EVENTS;
-        }
-        if matches!(event, Event::Security { .. }) {
-            return true;
         }
         let Some(slot) = slot else {
             return self.0.iter().filter(|(slot, _)| slot.is_none()).count() < EVENTS;
@@ -435,40 +429,29 @@ impl Events {
             && bytes <= 4096
             && (!matches!(event, Event::Notification { .. }) || notifications < EVENTS)
     }
-    pub fn push(&mut self, slot: Option<usize>, event: Event) -> bool {
-        if !self.accepts(slot, &event) {
-            return false;
+    pub fn push(&mut self, slot: Option<usize>, event: Event) -> Result<(), Error> {
+        if !critical(&event) {
+            if !self.accepts(slot, &event) {
+                return Err(Error::InputOverflow);
+            }
+            super::reserve_rows(&mut self.0, RESERVED)?;
         }
-        if !critical(&event) && super::reserve_rows(&mut self.0, RESERVED).is_err() {
-            return false;
+        let stored = Stored::try_from(event)?;
+        // Only the latest pending transition, prompt, or security update is needed.
+        match &stored {
+            Stored::Ready | Stored::Restarting(_) | Stored::Failed(_) => {
+                let kind = core::mem::discriminant(&stored);
+                self.0.retain(|(_, old)| core::mem::discriminant(old) != kind);
+            }
+            Stored::Prompt { token, .. } => self.0.retain(|(_, old)| !matches!(old, Stored::Prompt { token: previous, .. } if previous == token)),
+            Stored::Security { token, .. } => self.0.retain(|(_, old)| !matches!(old, Stored::Security { token: previous, .. } if previous == token)),
+            _ => {}
         }
-        let Ok(stored) = Stored::try_from(event) else {
-            return false;
-        };
-        // Undrained radio transitions and security refreshes retain their latest value.
-        self.0.retain(|(_, old)| !match (&stored, old) {
-            (Stored::Ready, Stored::Ready)
-            | (Stored::Restarting(_), Stored::Restarting(_))
-            | (Stored::Failed(_), Stored::Failed(_)) => true,
-            (
-                Stored::Prompt { token, .. },
-                Stored::Prompt {
-                    token: previous, ..
-                },
-            ) => token == previous,
-            (
-                Stored::Security { token, .. },
-                Stored::Security {
-                    token: previous, ..
-                },
-            ) => token == previous,
-            _ => false,
-        });
         self.0.push_back((slot, stored));
-        true
+        Ok(())
     }
     pub fn push_back(&mut self, event: Event) {
-        self.push(None, event);
+        let _ = self.push(None, event);
     }
     pub fn pop_front(&mut self) -> Option<Event> {
         let event = self.0.pop_front().map(|(_, event)| event.into());
@@ -486,17 +469,20 @@ mod tests {
     fn discovery_rows_grow_in_batches() {
         let mut events = Events::new();
         for row in 0..40 {
-            assert!(events.push(
-                Some(0),
-                Event::Incoming {
-                    attempt: row,
-                    peer: Peer {
-                        address: [0; 6],
-                        random: false,
-                        transport: Transport::Ble,
+            assert_eq!(
+                events.push(
+                    Some(0),
+                    Event::Incoming {
+                        attempt: row,
+                        peer: Peer {
+                            address: [0; 6],
+                            random: false,
+                            transport: Transport::Ble,
+                        }
                     }
-                }
-            ));
+                ),
+                Ok(())
+            );
             assert_eq!(
                 events.capacity(),
                 RESERVED + (row as usize / super::super::ROW_BATCH + 1) * super::super::ROW_BATCH

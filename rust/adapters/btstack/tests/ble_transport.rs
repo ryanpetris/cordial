@@ -3,7 +3,6 @@ mod common;
 use common::{receive, reply, take};
 use cordial_btstack::{
     combined::{Backend, State},
-    storage::Storage,
     transport::Io,
 };
 use cordial_core::model::{errors::ErrorCode, identifiers::Transport};
@@ -12,15 +11,7 @@ use cordial_core::{
     devices::Peer,
     link::LinkId,
 };
-#[allow(dead_code)]
-mod support {
-    use std::vec::Vec;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/cordial-core/tests/support/mod.rs"
-    ));
-}
-type Radio = Backend<support::Store>;
+type Radio = Backend;
 const BLE: Peer = Peer {
     address: [6, 5, 4, 3, 2, 1],
     random: false,
@@ -82,19 +73,8 @@ fn cancel_completes(radio: &mut Radio, io: &Io) {
 #[test]
 fn disabled_ble_neither_scans_nor_initiates_nor_admits() {
     let io = Box::leak(Box::new(Io::new()));
-    let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
-    embassy_futures::block_on(cordial_core::identity::Identity::initialize(
-        &mut storage.handle(),
-        [2; 6],
-        || 42,
-    ))
-    .unwrap();
-    let state = Box::leak(Box::new(State::new(
-        storage,
-        io,
-        || 0,
-        || std::process::abort(),
-    )));
+    let state = Box::leak(Box::new(State::new(io, || 0, || std::process::abort())));
+    common::initialize_identity(state.storage());
     let mut radio = unsafe { Backend::new(state, None) };
     radio.start(Some([2, 3, 4, 5, 6, 7])).unwrap();
     settle(&mut radio, io);

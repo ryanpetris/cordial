@@ -2,39 +2,18 @@
 mod common;
 use cordial_btstack::{
     combined::{Backend, State},
-    storage::Storage,
     transport::Io,
 };
 use cordial_core::application::{Application, Bootloader, Build};
 use embassy_futures::block_on;
 
-#[allow(dead_code)]
-mod support {
-    use std::vec::Vec;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/cordial-core/tests/support/mod.rs"
-    ));
-}
-
 #[test]
 fn management_and_development_recovery_work_before_controller_start() {
     let io = Box::leak(Box::new(Io::new()));
-    let storage = Box::leak(Box::new(Storage::new(support::Store::default())));
-    embassy_futures::block_on(cordial_core::identity::Identity::initialize(
-        &mut storage.handle(),
-        [2; 6],
-        || 42,
-    ))
-    .unwrap();
-    let state = Box::leak(Box::new(State::new(
-        storage,
-        io,
-        || 0,
-        || std::process::abort(),
-    )));
+    let state = Box::leak(Box::new(State::new(io, || 0, || std::process::abort())));
+    let mut store = state.storage().handle(common::support::Store::default());
+    block_on(store.initialize_identity([2; 6], || 42)).unwrap();
     let mut radio = unsafe { Backend::new(state, None) };
-    let mut store = storage.handle();
     let mut app = Application::new(Build {
         development: true,
         version: "test",

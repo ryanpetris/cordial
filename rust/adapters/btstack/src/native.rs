@@ -6,7 +6,6 @@ use cordial_core::{
     bluetooth::{ConnectionPeer, ConnectionSecurity},
     devices::{BLE_CONNECTIONS, BLE_DEVICES, Peer},
     model::{errors::ErrorCode as Error, identifiers::Transport, link::PromptMethod},
-    storage::RecordStore,
 };
 use core::{
     cell::{Cell, RefCell},
@@ -68,12 +67,12 @@ pub(crate) fn command_queued(kind: u8, bytes: &[u8]) {
 }
 
 /// State is pinned for the lifetime of BTstack's callbacks and used on one task.
-pub struct State<S: 'static> {
-    runtime: Runtime<S>,
+pub struct State {
+    runtime: Runtime,
     core: Core,
 }
-pub struct Host<S: 'static> {
-    state: &'static State<S>,
+pub struct Host {
+    state: &'static State,
 }
 type LostChange = (Binding, Option<u16>);
 struct Core {
@@ -323,15 +322,9 @@ impl Radio {
             .position(|l| l.as_ref().is_some_and(|l| l.handle == handle && !l.ended))
     }
     fn emit(&mut self, slot: Option<usize>, event: Event, core: &Core) {
-        if !self.events.accepts(slot, &event) {
+        if let Err(error) = self.events.push(slot, event) {
             if let Some(slot) = slot {
-                self.fail(slot, Error::InputOverflow, core);
-            }
-            return;
-        }
-        if !self.events.push(slot, event) {
-            if let Some(slot) = slot {
-                self.fail(slot, Error::Capacity, core);
+                self.fail(slot, error, core);
             }
             return;
         }
@@ -361,15 +354,10 @@ impl Radio {
         }
     }
 }
-impl<S: RecordStore> State<S> {
-    pub fn new(
-        storage: &'static Storage<S>,
-        io: &'static Io,
-        now: fn() -> u64,
-        fatal: fn() -> !,
-    ) -> Self {
+impl State {
+    pub fn new(io: &'static Io, now: fn() -> u64, fatal: fn() -> !) -> Self {
         Self {
-            runtime: Runtime::new(storage, io, now, fatal),
+            runtime: Runtime::new(io, now, fatal),
             core: Core {
                 inner: RefCell::new(Radio::new()),
                 packets: RefCell::new(VecDeque::with_capacity(PACKET_BASELINE)),
@@ -401,6 +389,9 @@ impl<S: RecordStore> State<S> {
             },
         }
     }
+    pub fn storage(&self) -> &Storage {
+        &self.runtime.storage
+    }
     pub async fn changed(&self) {
         embassy_futures::select::select(self.runtime.changed(), self.core.changed.wait()).await;
     }
@@ -425,9 +416,7 @@ impl<S: RecordStore> State<S> {
         );
         self.core.drain();
         let transport_failed = error.is_some();
-        let error = if self.runtime.storage.take_error().is_some()
-            || self.runtime.storage.error().is_some()
-        {
+        let error = if self.runtime.storage.error().is_some() {
             Some(Error::StorageFailed)
         } else {
             error
@@ -573,11 +562,11 @@ impl Core {
         }
     }
 }
-impl<S: RecordStore> Host<S> {
+impl Host {
     /// # Safety
     /// Initialize only one BTstack owner per boot. Call all methods on its task.
     pub unsafe fn new(
-        state: &'static State<S>,
+        state: &'static State,
         chipset: Option<&'static sys::btstack_chipset_t>,
     ) -> Self {
         assert!(
@@ -737,7 +726,7 @@ fn status(value: u8) -> Result<(), Error> {
         _ => Err(Error::ConnectionFailed),
     }
 }
-impl<S: RecordStore> NativeHost for Host<S> {
+impl NativeHost for Host {
     fn watch_change(&mut self, token: u32, handle: Option<u16>) {
         self.update_change(token, |fence| fence.watch(handle));
     }
@@ -752,10 +741,10 @@ impl<S: RecordStore> NativeHost for Host<S> {
         crate::bond_db::capacity(2)
     }
     fn start(&mut self) -> Result<(), Error> {
+        self.checked()?;
         self.state
-            .runtime
-            .storage
-            .cache_identity()
+            .storage()
+            .roots()
             .map_err(|_| Error::StorageFailed)?;
         self.state.core.inner.borrow_mut().start(&self.state.core)
     }
