@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -27,8 +26,7 @@ class HostPackaging(unittest.TestCase):
             root = Path(directory)
             binary = root / "rust/target" / host.TARGET / "release/cordial"
             binary.parent.mkdir(parents=True)
-            binary.write_bytes(b"\x7fELF\x02\x01" + b"\0" * 12 + b"\x3e\0")
-            binary.chmod(0o755)
+            shutil.copy2(shutil.which("true"), binary)
             for name in ("docs/protocol/README.md", "proto/serial/current", "LICENSE",
                          "configs/50-cordial.rules", "packaging/dev.petris.cordial.desktop",
                          "packaging/icons/app-512.png", "packaging/icons/app.svg"):
@@ -79,7 +77,7 @@ class HostPackaging(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "missing notice"):
                         host.package(host.TARGET)
                 self.assertEqual(archive.read_bytes(), original)
-                binary.write_bytes(b"wrong architecture")
+                binary.write_bytes(binary.read_bytes()[:20])
                 with self.assertRaisesRegex(ValueError, "Linux x86-64"):
                     host.package(host.TARGET)
                 self.assertEqual(archive.read_bytes(), original)
@@ -150,43 +148,7 @@ class HostPackaging(unittest.TestCase):
             for name, data in files.items():
                 self.assertEqual((appdir / "usr/share" / name).read_bytes(), data)
 
-    def test_appimage_tools_execute_verified_private_copies(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            cache = root / "cache"
-            cache.mkdir()
-            marker = root / "poisoned"
-            (cache / "bash").write_text(
-                '#!/bin/sh\ntouch "$POISON_LOG"\nexec /bin/bash "$@"\n')
-            (cache / "bash").chmod(0o755)
-            approved = {
-                name: (b"#!/usr/bin/env bash\n:\n" if name == "linuxdeploy-plugin-gtk.sh"
-                       else name.encode())
-                for name in build_appimage.TOOLS
-            }
-            tools = {
-                name: ("unused", hashlib.sha256(data).hexdigest())
-                for name, data in approved.items()
-            }
-            for name, data in approved.items():
-                (cache / name).write_bytes(data)
-
-            private = root / "private"
-            with patch.dict(build_appimage.TOOLS, tools, clear=True), \
-                    patch.dict(os.environ, PATH=str(cache), POISON_LOG=str(marker)):
-                build_appimage.prepare_tools(cache, private)
-                env = build_appimage.appimage_environment(private, 123)
-                (cache / "linuxdeploy-plugin-gtk.sh").write_bytes(b"changed after verification")
-                subprocess.run([str(private / "linuxdeploy-plugin-gtk.sh")], check=True, env=env)
-
-            self.assertEqual(set(path.name for path in private.iterdir()), set(approved))
-            for name, data in approved.items():
-                self.assertEqual((private / name).read_bytes(), data)
-            self.assertNotIn(str(cache), env["PATH"].split(os.pathsep))
-            self.assertEqual(env["TMPDIR"], str(private.parent))
-            self.assertFalse(marker.exists())
-
-    def test_appimage_gtk_plugin_copies_only_existing_module_directories(self):
+    def test_appimage_pins_tools_and_patches_private_gtk_plugin(self):
         script = '''#!/bin/bash
 set -e
 copy_lib_tree() { cp -a "$1" "$2"; }
@@ -199,28 +161,38 @@ printf finished
             root = Path(directory)
             cache = root / "cache"
             private = root / "private"
-            approved = script.encode()
-            pin = ("unused", hashlib.sha256(approved).hexdigest())
-            cache.mkdir()
-            (cache / "linuxdeploy-plugin-gtk.sh").write_bytes(approved)
-            with patch.dict(build_appimage.TOOLS, {"linuxdeploy-plugin-gtk.sh": pin}, clear=True):
-                build_appimage.prepare_tools(cache, private)
             plugin = private / "linuxdeploy-plugin-gtk.sh"
+            approved = {name: script.encode() if name == plugin.name else name.encode()
+                        for name in build_appimage.TOOLS}
+            pins = {name: (name, hashlib.sha256(data).hexdigest()) for name, data in approved.items()}
+            cache.mkdir()
+            for name, data in approved.items():
+                (cache / name).write_bytes(b"different version" if name == plugin.name else data)
+            with patch.dict(build_appimage.TOOLS, pins, clear=True), \
+                    patch.object(build_appimage, "urlopen", return_value=io.BytesIO(approved[plugin.name])) as download:
+                build_appimage.prepare_tools(cache, private)
+            download.assert_called_once_with(pins[plugin.name][0], timeout=120)
+            self.assertEqual({path.name: path.read_bytes() for path in private.iterdir()}, approved)
+            env = build_appimage.appimage_environment(private, 123)
+            self.assertEqual(env["PATH"], str(private) + os.pathsep + os.defpath)
+            self.assertEqual(env["TMPDIR"], str(private.parent))
             build_appimage.prepare_gtk_plugin(plugin)
             modules = root / "gtk-4.0"
             destination = root / "AppDir"
             destination.mkdir()
-            env = dict(os.environ, MODULES=str(modules), DESTINATION=str(destination))
+            env.update(MODULES=str(modules), DESTINATION=str(destination))
             self.assertEqual(subprocess.check_output([str(plugin)], env=env), b"finished")
             self.assertEqual(list(destination.iterdir()), [])
             modules.mkdir()
             (modules / "module.so").write_bytes(b"module")
             self.assertEqual(subprocess.check_output([str(plugin)], env=env), b"finished")
             self.assertEqual((destination / "gtk-4.0/module.so").read_bytes(), b"module")
-            self.assertEqual((cache / plugin.name).read_bytes(), approved)
-            plugin.write_text(script.replace('"$gtk4_libdir"', '"$other_libdir"'))
-            with self.assertRaisesRegex(ValueError, "Pinned GTK plugin module copy does not match"):
-                build_appimage.prepare_gtk_plugin(plugin)
+            self.assertEqual((cache / plugin.name).read_bytes(), approved[plugin.name])
+
+            upstream = root / "upstream-gtk.sh"
+            upstream.write_text(script.replace("$gtk4_libdir", "$other_libdir"))
+            with self.assertRaisesRegex(ValueError, "Pinned GTK plugin module copy"):
+                build_appimage.prepare_gtk_plugin(upstream)
 
     def test_appimage_runtime_preserves_notices_and_rejects_mismatched_text(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -261,21 +233,6 @@ class EspBuild(unittest.TestCase):
                 root = Path(temp)
                 current = root / "build/esp-idf-sys-current/out/build"
                 stale = root / "build/esp-idf-sys-stale/out/build"
-                settings = {"flash_size": "8MB", "flash_mode": "dio", "flash_freq": "80m"}
-                for sdk, label in ((current, b"current"), (stale, b"stale")):
-                    (sdk / "bootloader").mkdir(parents=True)
-                    (sdk / "partition_table").mkdir()
-                    selected = settings if sdk == current else settings | {"flash_size": "4MB"}
-                    (sdk / "flasher_args.json").write_text(json.dumps({"flash_settings": selected}))
-                    (sdk.parent / "sdkconfig").write_text(
-                        "CONFIG_ESP_REV_MIN_FULL=0\nCONFIG_ESP_REV_MAX_FULL=99\n"
-                        "CONFIG_BT_CTRL_BLE_MAX_ACT=10\nCONFIG_BT_NIMBLE_MAX_CONNECTIONS=4\n"
-                        "CONFIG_BT_NIMBLE_MAX_BONDS=9\n" if sdk == current else
-                        "CONFIG_ESP_REV_MIN_FULL=1\nCONFIG_ESP_REV_MAX_FULL=2\n")
-                    (sdk / "bootloader/bootloader.bin").write_bytes(label + b" bootloader")
-                    (sdk / "partition_table/partition-table.bin").write_bytes(label + b" partitions")
-                os.utime(current / "flasher_args.json", (1, 1))
-                os.utime(stale / "flasher_args.json", (2, 2))
                 messages = [
                     {"reason": "build-script-executed", "package_id": "registry+test#other@1.0.0",
                      "out_dir": str(stale.parent)},
@@ -291,25 +248,19 @@ class EspBuild(unittest.TestCase):
                 output.mkdir()
                 elf = root / "firmware.elf"
                 elf.write_bytes(b"elf")
-                def esptool(argv, env):
-                    self.assertEqual(argv[argv.index("--min-rev-full") + 1], 0)
-                    self.assertEqual(argv[argv.index("--max-rev-full") + 1], 99)
-                    Path(argv[argv.index("--output") + 1]).write_bytes(b"application")
+                board = root / "board.json"
+                def package_images(argv, env):
+                    self.assertEqual(argv, [root / "bin/python", build.ROOT / "tools/esp_images.py",
+                                            str(board), "production", current, elf, output / "cordial-board.bin"])
+                    argv[-1].write_bytes(b"application")
                 with patch.object(build.subprocess, "check_output", return_value=""), \
                         patch.object(build, "esp_startup_frames", return_value={}), \
-                        patch.object(build, "esp_image_header") as header, \
-                        patch.object(build, "esp_partitions") as partitions, \
-                        patch.object(build, "command", side_effect=esptool), \
+                        patch.object(build, "command", side_effect=package_images) as run, \
                         patch.object(build.artifact, "inspect", return_value={}), \
                         patch.object(build.artifact, "manifest", return_value={}):
-                    build.package({"chip": "esp32s3", "bluetooth_backend": "esp-nimble",
-                                   "minimum_flash_bytes": 8 * 1048576,
-                                   "storage_offset": 0x200000}, sdk, elf, output, "board",
-                                  Path("gcc"), {"IDF_PYTHON_ENV_PATH": str(root)})
-                self.assertEqual(header.call_args_list[0].args, (b"current bootloader", settings, (0, 99)))
-                self.assertEqual(partitions.call_args.args[0], b"current partitions")
-                self.assertEqual((output / "bootloader.bin").read_bytes(), b"current bootloader")
-                self.assertEqual((output / "partition-table.bin").read_bytes(), b"current partitions")
+                    build.package({"chip": "esp32s3", "profile": "production"}, sdk, elf, output, "board",
+                                  Path("gcc"), {"IDF_PYTHON_ENV_PATH": str(root), "CORDIAL_CONFIG": str(board)})
+                run.assert_called_once()
 
     def test_invalid_or_missing_sdk_messages_fail_clearly(self):
         message = {"reason": "build-script-executed", "package_id": "registry+test#esp-idf-sys@0.38.1"}
@@ -391,34 +342,6 @@ class Packaging(unittest.TestCase):
             self.assertEqual({p.name for p in output.iterdir()}, {"new.bin", "SHA256SUMS"})
             self.assertEqual((output / "SHA256SUMS").read_text(),
                              hashlib.sha256(b"new").hexdigest() + "  new.bin\n")
-
-    def test_esp_rejects_wrong_images_and_partitions(self):
-        config = {"storage_offset": 0x200000}
-        entries = [(1, 1, 0xf000, 0x1000, b"phy_init"),
-                   (0, 0, 0x10000, 0x1f0000, b"factory")]
-        def table(rows):
-            data = b"".join(struct.pack("<HBBII16sI", 0x50aa, *row, 0) for row in rows)
-            data += b"\xeb\xeb" + b"\xff" * 14 + hashlib.md5(data).digest()
-            return data.ljust(0xc00, b"\xff")
-        data = table(entries)
-        build.esp_partitions(data, config)
-        # A wrong table with a valid checksum is still rejected.
-        for malformed in (table(entries[:-1]), table(entries[::-1]),
-                          data[:150] + b"\0" + data[151:], data + b"\xff"):
-            with self.assertRaises(ValueError):
-                build.esp_partitions(malformed, config)
-        settings = {"flash_mode": "dio", "flash_freq": "80m", "flash_size": "8MB"}
-        header = bytearray(24)
-        header[0], header[2], header[3] = 0xe9, 2, 0x3f
-        struct.pack_into("<H", header, 12, 9)
-        struct.pack_into("<HH", header, 15, 0, 99)
-        build.esp_image_header(header, settings, (0, 99))
-        for offset in (0, 2, 3, 12, 15, 17):
-            wrong = bytearray(header)
-            wrong[offset] ^= 1
-            with self.assertRaises(ValueError):
-                build.esp_image_header(wrong, settings, (0, 99))
-
 
 if __name__ == "__main__":
     unittest.main()

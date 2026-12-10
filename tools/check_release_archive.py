@@ -2,7 +2,11 @@
 """Check a Linux release archive before native packaging and print its timestamp."""
 import argparse
 from pathlib import PurePosixPath
+import shutil
 import tarfile
+import tempfile
+
+from host_elf import check_host_elf
 
 
 def check(path, application, version):
@@ -52,9 +56,10 @@ def check(path, application, version):
             raise ValueError("Archive must contain dependency notices")
         if not binary or not binary.isfile() or not binary.mode & 0o111:
             raise ValueError("Archive must contain the application executable")
-        header = archive.extractfile(binary).read(20)
-        if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-            raise ValueError("Distribution archives require Linux x86-64 executables")
+        with archive.extractfile(binary) as source, tempfile.NamedTemporaryFile() as extracted:
+            shutil.copyfileobj(source, extracted)
+            extracted.flush()
+            check_host_elf(extracted.name)
         return int(metadata.mtime)
 
 

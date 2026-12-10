@@ -8,7 +8,12 @@ from email.parser import Parser
 from pathlib import Path
 import sys
 
-binary = Parser().parsestr(Path(sys.argv[1]).read_text().split('\n\n')[1])
+for stanza in Path(sys.argv[1]).read_text().split('\n\n'):
+    binary = Parser().parsestr(stanza)
+    if binary['Package'] == 'cordial':
+        break
+else:
+    sys.exit('Missing cordial binary stanza in debian/control')
 print(', '.join(dependency.strip() for dependency in binary['Depends'].split(',')
                 if '${' not in dependency))
 PY

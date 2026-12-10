@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -14,6 +15,9 @@ import time
 import dependency_notices
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from host_elf import check_host_elf
+
 TARGET = "x86_64-unknown-linux-gnu"
 
 
@@ -27,10 +31,7 @@ def package(target):
     version = subprocess.check_output(
         ["python3", "tools/version.py"], cwd=ROOT, text=True).strip()
     binary = ROOT / "rust/target" / target / "release/cordial"
-    with binary.open("rb") as stream:
-        header = stream.read(20)
-    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-        raise ValueError("Host packages require a Linux x86-64 executable")
+    check_host_elf(binary)
     output = ROOT / "build/release"
     output.mkdir(parents=True, exist_ok=True)
     name = f"cordial-{version}-linux-amd64"

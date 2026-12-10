@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -88,34 +87,6 @@ def publish(output, populate):
             raise
 
 
-def esp_image_header(data, settings, revisions):
-    mode = {"qio": 0, "qout": 1, "dio": 2, "dout": 3}[settings["flash_mode"]]
-    frequency = {"40m": 0, "26m": 1, "20m": 2, "80m": 15}[settings["flash_freq"]]
-    size = {f"{1 << i}MB": i for i in range(8)}[settings["flash_size"]]
-    if (len(data) < 24 or data[0] != 0xe9 or data[2:4] != bytes([mode, size << 4 | frequency])
-            or struct.unpack_from("<H", data, 12)[0] != 9
-            or struct.unpack_from("<HH", data, 15) != revisions):
-        raise ValueError("ESP image header differs from SDK flash/chip configuration")
-
-
-def esp_partitions(data, config):
-    expected = [
-        (1, 1, 0xf000, 0x1000, b"phy_init", 0),
-        (0, 0, 0x10000, config["storage_offset"] - 0x10000, b"factory", 0),
-    ]
-    if len(data) != 0xc00:
-        raise ValueError("ESP partition table has an unexpected size")
-    for i, entry in enumerate(expected):
-        magic, kind, subtype, start, size, label, flags = struct.unpack_from("<HBBII16sI", data, i * 32)
-        if magic != 0x50aa or (kind, subtype, start, size, label.rstrip(b"\0"), flags) != entry:
-            raise ValueError("ESP partition table differs from selected storage layout")
-    end = len(expected) * 32
-    if (data[end:end+16] != b"\xeb\xeb" + b"\xff" * 14
-            or data[end+16:end+32] != hashlib.md5(data[:end]).digest()
-            or data[end+32:] != b"\xff" * (len(data)-end-32)):
-        raise ValueError("ESP partition table checksum or trailing entries are invalid")
-
-
 def esp_startup_frames(disassembly):
     """Bound the known Rust construction frames, including constructors not inlined into start.
 
@@ -178,39 +149,10 @@ def package(config, sdk, elf, output, name, gcc, env):
             [str(gcc).removesuffix("gcc") + "objdump", "-dC", str(elf)], env=env, text=True)
         frames = esp_startup_frames(disassembly)
         print(f"ESP startup stack frames: {frames}", flush=True)
-        settings = json.loads((sdk / "flasher_args.json").read_text())["flash_settings"]
-        if settings["flash_size"] != f"{config['minimum_flash_bytes']//1048576}MB":
-            raise ValueError("ESP SDK flash size differs from board configuration")
-        sdkconfig = dict(line.split("=", 1) for line in (sdk.parent / "sdkconfig").read_text().splitlines()
-                         if line.startswith("CONFIG_"))
-        from bluetooth_config import limits
-        _, ble_devices, ble_connections = limits(config)
-        expected = {"CONFIG_BT_CTRL_BLE_MAX_ACT": ble_devices + 2}
-        if config["bluetooth_backend"] == "esp-nimble":
-            expected.update(CONFIG_BT_NIMBLE_MAX_CONNECTIONS=ble_connections,
-                            CONFIG_BT_NIMBLE_MAX_BONDS=ble_devices + 1)
-        for key, value in expected.items():
-            if sdkconfig.get(key) != str(value):
-                raise ValueError(f"ESP Bluetooth capacity differs from board configuration: {key}")
-        revisions = tuple(int(sdkconfig[f"CONFIG_ESP_REV_{bound}_FULL"]) for bound in ("MIN", "MAX"))
-        bootloader = sdk / "bootloader/bootloader.bin"
-        partitions = sdk / "partition_table/partition-table.bin"
-        esp_image_header(bootloader.read_bytes(), settings, revisions)
-        esp_partitions(partitions.read_bytes(), config)
         python = Path(env["IDF_PYTHON_ENV_PATH"]) / "bin/python"
-        command([python, "-m", "esptool", "--chip", "esp32s3", "elf2image",
-                 "--flash-mode", settings["flash_mode"], "--flash-freq", settings["flash_freq"],
-                 "--flash-size", settings["flash_size"], "--elf-sha256-offset", "0xb0",
-                 "--min-rev-full", revisions[0], "--max-rev-full", revisions[1],
-                 "--output", destination.with_suffix(".bin"), elf], env)
+        command([python, ROOT / "tools/esp_images.py", env["CORDIAL_CONFIG"], config["profile"],
+                 sdk, elf, destination.with_suffix(".bin")], env)
         binary = destination.with_suffix(".bin").read_bytes()
-        esp_image_header(binary, settings, revisions)
-        if 0x10000 + len(binary) > config["storage_offset"]:
-            raise ValueError("ESP application image overlaps storage")
-        shutil.copy2(bootloader, output / "bootloader.bin")
-        shutil.copy2(partitions, output / "partition-table.bin")
-        (output / "flash.json").write_text(json.dumps({"chip": "esp32s3", "files": {
-            "0x0": "bootloader.bin", "0x8000": "partition-table.bin", "0x10000": destination.name + ".bin"}}, indent=2) + "\n")
     actual = artifact.inspect(binary)
     if actual != artifact.manifest(config):
         raise ValueError("Linked artifact metadata differs from selected build")

@@ -7,6 +7,8 @@ import re
 import subprocess
 import tempfile
 
+from host_elf import check_host_elf
+
 
 def metadata(package, field, debian):
     if debian:
@@ -18,43 +20,6 @@ def metadata(package, field, debian):
     if not match:
         raise ValueError(f"Missing {field} metadata for {package}")
     return " ".join(match[1].split())
-
-
-def check_debian_dependencies(required, declared):
-    """Check shlibdeps minimums against declared exact versions or lower bounds."""
-    pattern = r"([a-z0-9][a-z0-9+.:_-]*)(?:\s+\((>=|>>|=)\s+([^() ]+)\))?"
-
-    def parse(value):
-        match = re.fullmatch(pattern, value.strip())
-        return match.groups() if match else None
-
-    declarations = [parse(item) for item in declared.split(",")]
-    for requirement in required.split(","):
-        parsed = parse(requirement)
-        if parsed is None or parsed[1] not in (None, ">=", ">>"):
-            raise ValueError(f"Unsupported shared library requirement: {requirement.strip()}")
-        name, operation, minimum = parsed
-        satisfied = False
-        for candidate in declarations:
-            if candidate is None or candidate[0] != name:
-                continue
-            if operation is None:
-                satisfied = True
-                break
-            _, bound, version = candidate
-            if bound is None:
-                continue
-            # A strict declared lower bound at the same version also implies a strict minimum.
-            comparison = ">=" if operation == ">>" and bound == ">>" else operation
-            result = subprocess.run(["dpkg", "--compare-versions", version, comparison, minimum],
-                                    check=False)
-            if result.returncode not in (0, 1):
-                raise ValueError(f"Invalid Debian dependency version: {candidate}")
-            if result.returncode == 0:
-                satisfied = True
-                break
-        if not satisfied:
-            raise ValueError(f"Missing or too weak package dependency: {requirement.strip()}")
 
 
 def check(debian, version):
@@ -101,6 +66,7 @@ def check(debian, version):
     binary = Path("/usr/bin/cordial")
     if binary.is_symlink() or not os.access(binary, os.X_OK):
         raise ValueError("The package must install an executable regular cordial file")
+    check_host_elf(binary)
     reported = subprocess.check_output([str(binary), "--version"], text=True).strip()
     if reported != "cordial " + installed.rsplit("-", 1)[0]:
         raise ValueError(f"Unexpected executable version: {reported}")
@@ -117,13 +83,11 @@ def check(debian, version):
         if path.suffix in (".uf2", ".elf") or path.name in ("bootloader.bin", "partition-table.bin"):
             raise ValueError(f"Firmware in host package: {path}")
         with path.open("rb") as stream:
-            header = stream.read(20)
-        if not header.startswith(b"\x7fELF"):
+            header = stream.read(4)
+        if header != b"\x7fELF":
             continue
         if path != binary:
             raise ValueError(f"Unexpected executable: {path}")
-        if header[4:6] != b"\x02\x01" or header[18:20] != b"\x3e\x00":
-            raise ValueError(f"Unexpected ELF architecture: {path}")
         dynamic = subprocess.check_output(["readelf", "-d", str(path)], text=True)
         if "libgtk-4.so" not in dynamic or "libadwaita-1.so" not in dynamic:
             raise ValueError("The executable must link GTK4 and libadwaita")
@@ -133,7 +97,7 @@ def check(debian, version):
         elfs.append(path)
     if elfs != [binary]:
         raise ValueError("The package must contain exactly one native executable")
-    if debian and elfs:
+    if debian:
         with tempfile.TemporaryDirectory(prefix="cordial-shlibs-") as directory:
             root = Path(directory)
             (root / "debian").mkdir()
@@ -145,7 +109,8 @@ def check(debian, version):
             dependencies = next(line.removeprefix("shlibs:Depends=") for line in result.splitlines()
                                 if line.startswith("shlibs:Depends="))
             declared = metadata(package, "Depends", True)
-            check_debian_dependencies(dependencies, declared)
+            subprocess.run(["perl", str(Path(__file__).with_name("check_debian_dependencies.pl")),
+                            dependencies, declared], check=True)
             subprocess.run(["dpkg-checkbuilddeps", "-I", "-d", declared], cwd=root, check=True)
     print(f"Checked {package}: {len(elfs)} dynamically linked ELF files")
 

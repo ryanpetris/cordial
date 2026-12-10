@@ -157,7 +157,7 @@ firmware: (_image-firmware firmware_platform)
     {{ just }} _build firmware {{ firmware_platform }} {{ quote(firmware_command) }} 'build/firmware/*/*'
 
 check-and-build-firmware: (_image-firmware firmware_platform)
-    {{ just }} _build check-and-build-firmware {{ firmware_platform }} {{ quote('time ' + firmware_command + ' --clippy && time ' + firmware_command) }} 'build/firmware/*/*'
+    {{ just }} _build check-and-build-firmware {{ firmware_platform }} {{ quote((if firmware_platform == 'esp32s3' { 'time python3 rust/tests/esp_sdk_packaging.py && ' } else { '' }) + 'time ' + firmware_command + ' --clippy && time ' + firmware_command) }} 'build/firmware/*/*'
 
 firmware-all:
     for board in {{ BOARDS }}; do {{ just }} BOARD="$board" firmware; done

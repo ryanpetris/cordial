@@ -204,7 +204,7 @@ export CORDIAL_VERSION=1.2.3
 just package-host-tar package-host-appimage
 ```
 
-- `just package-host-tar` produces `build/release/cordial-<version>-linux-amd64.tar.gz` (Resolute glibc 2.43 baseline, executable, compiled GSettings schema, docs, proto schemas, `50-cordial.rules`, and third-party notices from `notices/`).
+- `just package-host-tar` produces `build/release/cordial-<version>-linux-amd64.tar.gz` (Resolute glibc 2.43 baseline, executable, compiled GSettings schema, docs, proto schemas, `50-cordial.rules`, and third-party notices from `notices/`). Host packaging and `tools/check_release_archive.py` use GNU `readelf` (`binutils`) on the application executable.
 - `just package-host-appimage` produces `build/release/cordial-<version>-x86_64.AppImage`, bundling GTK, libadwaita, icons, text libraries, and the `dconf` GIO module (using the host's session D-Bus, `dconf` service, compiler runtime, window system, and graphics drivers).
 - Pass `HOST_ARCHIVE=path/to/cordial-<version>-linux-amd64.tar.gz` to repack an existing archive. Local variants (`just local-package-host-tar` and `just local-package-host-appimage`) run without Docker (local AppImage packaging requires the Resolute environment defined in `docker/host.Dockerfile`).
 
@@ -237,7 +237,7 @@ just check
 
 1. `check-rust`: fetches the pinned BTstack source, runs workspace tests (`--all-features`, including process-isolated Rust fixtures against the real configured BTstack build for capacity, profiles, discovery, layouts, and saved security, and ESP Rust fixtures for NimBLE callbacks and flash), and runs Clippy (`--all-targets --all-features -- -D warnings`; install with `(cd rust && rustup component add clippy)`).
 2. `check-protocol`: `buf lint` and `buf breaking` against `buf.yaml` using [Buf 1.75.0](https://github.com/bufbuild/buf/releases/tag/v1.75.0) (`BUF` overrides the binary). Permanent handshake and retained serial revisions compare against every local release tag (overridable via `PROTOCOL_STABLE_BASE`); storage and migration IPC compare against the newest earlier ancestor release in the same application series (overridable via `PROTOCOL_BASE`).
-3. `check-tools`: Python unit tests under `tools/test_*.py` and `rust/tests/test_*.py`. Preference and packaging tests require `glib-compile-schemas`; Debian dependency-version tests require `dpkg` (run inside a Debian/Ubuntu container if absent on the host).
+3. `check-tools`: Python unit tests under `tools/test_*.py` and `rust/tests/test_*.py`. Preference and packaging tests require `glib-compile-schemas`, and host packaging and archive validation tests use GNU `readelf` (`binutils`) on the application executable. Debian dependency-relationship fixtures (`packaging/test_debian_dependencies.py`) run with `Dpkg::Deps` in each `check-package-deb` container (`trixie` and `resolute`) rather than on the host.
 
 Run protocol checks alone with `just check-protocol` (requires only `just`, Python, Git, and `buf`).
 
@@ -298,7 +298,7 @@ just BOARD=pico2_w PROFILE=production check-and-build-firmware
 just BOARD=pico2_w PROFILE=debug check-and-build-firmware
 ```
 
-`check-firmware` and `check-firmware-all` run Clippy only and do not replace artifact validation.
+For `esp32s3`, `check-and-build-firmware` also runs `rust/tests/esp_sdk_packaging.py` inside the ESP32-S3 toolchain container to validate vendor-generated ESP images and partition tables with the pinned SDK before checking Clippy and packaging. `check-firmware` and `check-firmware-all` run Clippy only and do not replace artifact or ESP SDK validation.
 
 ### Native Container Validation
 
@@ -313,7 +313,7 @@ just DEB_DISTRIBUTION=resolute CHECK_IMAGE_FLAGS='--pull --no-cache' \
 just DEB_DISTRIBUTION=trixie CHECK_IMAGE_FLAGS='--pull --no-cache' image-check-package-deb
 ```
 
-Run the Resolute checks in one invocation so the current-source host archive and Resolute `.deb` package are built once and shared across checks, then run the Trixie package check and archive validator:
+Run the Resolute checks in one invocation so the current-source host archive and Resolute `.deb` package are built once and shared across checks, then run the Trixie package check and archive validator (`tools/check_release_archive.py` uses GNU `readelf` from `binutils` on the application executable):
 
 ```sh
 export CORDIAL_VERSION="${CORDIAL_VERSION:-0.0.0}"
@@ -326,7 +326,7 @@ python3 tools/check_release_archive.py \
 
 Validation coverage and rules:
 
-- **Package lifecycle** (`check-package-arch`, `check-package-deb`): clean install, reinstall, native dependencies, GSettings schema registration, file ownership/contents, Namcap or Lintian, removal, and Debian purge.
+- **Package lifecycle** (`check-package-arch`, `check-package-deb`): clean install, reinstall, native dependencies, GSettings schema registration, file ownership/contents, Namcap or Lintian, removal, and Debian purge. Each `check-package-deb` container (Debian 13 `trixie` and Ubuntu 26.04 `resolute`) also runs the Debian dependency-relationship fixtures (`packaging/test_debian_dependencies.py`) with `Dpkg::Deps`.
 - **Installed desktop** (`check-installed-desktop`, Resolute only): runs three AT-SPI smoke scenarios against the installed `.deb` (`normal`, `--empty-states`, and `--pairing-reconnect`), writing logs and screenshots to `build/package-smoke`, `build/empty-states-smoke`, and `build/pairing-reconnect-smoke`.
 - **AppImage runtime** (`check-appimage-resolute`, `check-appimage-arch`): verifies packaged launch, bundled GIO modules, and persistent default-backend GSettings (using software Mesa on Resolute and Cairo on Arch, with `APPIMAGE_EXTRACT_AND_RUN` fallback when FUSE is absent), writing evidence to `build/appimage-smoke-resolute` and `build/appimage-smoke-arch`.
 - **`HOST_ARCHIVE` freshness**: Supply `HOST_ARCHIVE` only when its source, version, target, and build configuration exactly match the sources under test. Never substitute a stale archive.

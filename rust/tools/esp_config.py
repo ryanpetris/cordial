@@ -37,15 +37,19 @@ def normalize(config, profile):
                      "storage_identity": marker}
 
 
+def partitions_csv(config):
+    return f"""# Name,Type,SubType,Offset,Size
+phy_init,data,phy,0xf000,0x1000
+factory,app,factory,0x10000,{config['storage_offset'] - 0x10000:#x}
+"""
+
+
 def generate_sdk(config, out):
     from bluetooth_config import limits
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     partitions = out / "partitions.csv"
-    write_text_if_changed(partitions, f"""# Name,Type,SubType,Offset,Size
-phy_init,data,phy,0xf000,0x1000
-factory,app,factory,0x10000,{config['storage_offset'] - 0x10000:#x}
-""")
+    write_text_if_changed(partitions, partitions_csv(config))
     _, ble_devices, ble_connections = limits(config)
     values = {
         "IDF_TARGET": "esp32s3", "BT_ENABLED": True, "BT_CONTROLLER_ENABLED": True,

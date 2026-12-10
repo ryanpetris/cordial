@@ -7,6 +7,7 @@ if dpkg-query -W cordial; then echo 'Use a fresh prerequisite container' >&2; ex
 package="./build/packages/host-deb/$DEB_DISTRIBUTION/cordial_$CORDIAL_VERSION-${DEB_REVISION:-1~$DEB_DISTRIBUTION}_amd64.deb"
 check_output "release/$(basename "$package")" "release/SHA256SUMS-$DEB_DISTRIBUTION"
 test -f "$package"
+python3 -m unittest discover -s packaging -p test_debian_dependencies.py
 apt-get install -y --no-install-recommends "$package"
 python3 tools/check_linux_package.py --debian --version "$CORDIAL_VERSION"
 # The package retains the release executable and its symbol table.
