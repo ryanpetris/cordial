@@ -2243,8 +2243,8 @@ fn a_failure_reported_after_cancel_ends_the_migration() {
     app.m.tick();
     assert_eq!(app.calls(), [Call::CancelMigration]);
     app.m.update(migration_failed());
-    assert!(app.m.migration.is_none());
-    assert!(app.m.declined.contains(MIGRATING_ID));
+    assert!(app.m.migrations.current().is_none());
+    assert!(app.m.migrations.declined(MIGRATING_ID));
     app.m.tick();
     app.m.update(Msg::Ports(Ok(vec![
         port("/dev/ttyACM0", "00000000000FA001"),

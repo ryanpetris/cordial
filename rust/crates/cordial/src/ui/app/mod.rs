@@ -39,7 +39,10 @@ use crate::{
     controller::{AdapterUpdate, Command, DeviceUpdate, Event, Notice, Outcome, Phase, Ticket},
     error::Error,
     migration,
-    ui::text,
+    ui::{
+        migrations::{Ended, Migration, Migrations, Next, Stage},
+        text,
+    },
     view::State,
 };
 use add::AddDevice;
@@ -48,7 +51,7 @@ use cordial_client::{
     migration::{Outcome as Migrated, Result as MigrationResult},
     serial::PortInfo,
 };
-use cordial_protocol::migration::{MigrationEvent, migration_event};
+use cordial_protocol::migration::MigrationEvent;
 use cordial_protocol::{self as p, ConfigurationInterface, OutputMode, Platform, Transport};
 pub use fleet::{Fleet, Live, Sink, Slot};
 pub use input::Input;
@@ -371,40 +374,23 @@ pub(crate) struct Session {
     pub(crate) storage: Storage,
 }
 
-/// A migration, which owns every adapter connection while it lasts.
-pub(crate) struct Migration {
-    pub(crate) id: String,
-    /// The port the adapter was on, where the worker looks first.
-    pub(crate) port: String,
-    /// The adapter's status when its session closed.
-    pub(crate) status: p::Status,
-    pub(crate) stage: Stage,
-    /// The worker has started; it exits before the migration ends.
-    pub(crate) started: bool,
-    pub(crate) waiting: bool,
-    pub(crate) progress: Option<(u64, u64)>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Stage {
-    /// Every session is closing; the worker starts once all have released their ports.
-    Closing,
-    Running,
-    Cancelling,
-    /// The worker failed: what to tell the user, and its reason.
-    Failed(String, String),
-}
-
 impl Migration {
     pub(crate) fn storage(&self) -> Storage {
         match &self.stage {
-            Stage::Failed(text, reason) => Storage::Failed {
-                text: text.clone(),
-                reason: reason.clone(),
+            Stage::Failed(e) => Storage::Failed {
+                text: text::sentence(if e.outcome_unknown {
+                    migration::UNKNOWN
+                } else {
+                    migration::FAILED
+                }),
+                reason: e.reason.clone(),
             },
             stage => Storage::Migrating {
                 waiting: self.waiting,
-                cancelling: *stage == Stage::Cancelling,
+                cancelling: matches!(
+                    stage,
+                    Stage::Cancelling | Stage::Closing { cancelled: true }
+                ),
                 progress: self.progress,
             },
         }
@@ -514,9 +500,7 @@ pub struct App<F: Fleet> {
     pub(crate) add: Option<AddDevice>,
     /// Adapters whose scan from a closed Add Device stops once its start is answered.
     pub(crate) scan_stops: HashSet<(Slot, Ticket)>,
-    pub(crate) migration: Option<Migration>,
-    /// Adapters whose migration the user cancelled; they migrate again only with Migrate.
-    pub(crate) declined: HashSet<String>,
+    pub(crate) migrations: Migrations,
 }
 
 impl<F: Fleet> App<F> {
@@ -561,8 +545,7 @@ impl<F: Fleet> App<F> {
             editing: None,
             add: None,
             scan_stops: HashSet::new(),
-            migration: None,
-            declined: HashSet::new(),
+            migrations: Migrations::default(),
         };
         m.discover();
         m
@@ -579,16 +562,8 @@ impl<F: Fleet> App<F> {
             return;
         }
         self.quitting = true;
-        if let Some(m) = &mut self.migration {
-            match m.stage {
-                Stage::Running => {
-                    m.stage = Stage::Cancelling;
-                    self.fleet.cancel_migration();
-                }
-                Stage::Failed(..) => self.migration = None,
-                _ => {}
-            }
-        }
+        let next = self.migrations.quit();
+        self.follow_migration(next);
         self.close_all();
         self.check_done();
     }
@@ -623,9 +598,9 @@ impl<F: Fleet> App<F> {
 
     /// Whether a migration's worker runs or is about to.
     pub fn migrating(&self) -> bool {
-        self.migration
-            .as_ref()
-            .is_some_and(|m| !matches!(m.stage, Stage::Failed(..)))
+        self.migrations
+            .current()
+            .is_some_and(|m| !matches!(m.stage, Stage::Failed(_)))
     }
 
     /// Closes every session, stops discovery, and migrates the adapter once every port is
@@ -638,57 +613,38 @@ impl<F: Fleet> App<F> {
             .state(slot)
             .map(|st| st.status)
             .unwrap_or_default();
-        self.declined.remove(id);
-        self.migration = Some(Migration {
-            id: id.to_owned(),
-            port,
-            status,
-            stage: Stage::Closing,
-            started: false,
-            waiting: false,
-            progress: None,
-        });
+        self.migrations.begin(id.to_owned(), port, status);
         self.close_all();
         self.start_migration();
     }
 
     /// Starts the worker once every session has released its port.
     pub(crate) fn start_migration(&mut self) {
-        let Some(m) = &mut self.migration else { return };
-        if m.started || !self.closing.is_empty() {
-            return;
+        if self.closing.is_empty() {
+            let next = self.migrations.closed(self.quitting);
+            self.follow_migration(next);
         }
-        if self.quitting {
-            self.migration = None;
-            return self.check_done();
-        }
-        if m.stage == Stage::Cancelling {
-            return self.end_migration(false);
-        }
-        m.stage = Stage::Running;
-        m.started = true;
-        self.fleet.migrate(&m.id, &m.port);
     }
 
-    /// Ends the migration and lets the adapters open again. Unless the migration succeeded, the
-    /// adapter migrates again only with Migrate.
-    pub(crate) fn end_migration(&mut self, succeeded: bool) {
-        let Some(m) = self.migration.take() else {
-            return;
-        };
-        if !succeeded {
-            self.declined.insert(m.id);
+    /// Carries out a migration transition. When the migration ends, the adapters are listed
+    /// again at once.
+    fn follow_migration(&mut self, next: Next) {
+        match next {
+            Next::Nothing | Next::Failed(_) => {}
+            Next::Start { id, port } => self.fleet.migrate(&id, &port),
+            Next::Cancel => self.fleet.cancel_migration(),
+            Next::End {
+                how: Ended::Quit, ..
+            } => self.check_done(),
+            Next::End { .. } => self.list_due = Instant::now(),
         }
-        self.list_due = Instant::now();
     }
 
     pub(crate) fn migrate_adapter(&mut self, id: &str) {
-        match &mut self.migration {
-            Some(m) if m.id == id && matches!(m.stage, Stage::Failed(..)) => {
-                m.stage = Stage::Running;
-                m.waiting = false;
-                m.progress = None;
-                self.fleet.migrate(&m.id, &m.port);
+        match self.migrations.current() {
+            Some(m) if m.id == id => {
+                let next = self.migrations.retry();
+                self.follow_migration(next);
             }
             Some(_) => {}
             None => {
@@ -703,54 +659,8 @@ impl<F: Fleet> App<F> {
     }
 
     pub(crate) fn cancel_migration(&mut self) {
-        let Some(m) = &mut self.migration else { return };
-        match m.stage {
-            Stage::Running => {
-                m.stage = Stage::Cancelling;
-                self.fleet.cancel_migration();
-            }
-            Stage::Closing => m.stage = Stage::Cancelling,
-            Stage::Cancelling => {}
-            Stage::Failed(..) => self.end_migration(false),
-        }
-    }
-
-    pub(crate) fn migration_event(&mut self, event: MigrationEvent) {
-        let Some(m) = &mut self.migration else { return };
-        match event.event {
-            Some(migration_event::Event::Waiting(_)) => m.waiting = true,
-            Some(migration_event::Event::Progress(p)) => {
-                m.waiting = false;
-                m.progress = (p.total_bytes > 0).then_some((p.completed_bytes, p.total_bytes));
-            }
-            _ => {}
-        }
-    }
-
-    /// The worker exited with its result.
-    pub(crate) fn migrated(&mut self, result: MigrationResult<Migrated>) {
-        let Some(m) = &mut self.migration else { return };
-        if self.quitting {
-            self.migration = None;
-            return self.check_done();
-        }
-        match result {
-            Ok(Migrated::Success) => self.end_migration(true),
-            // A cancellation the user asked for ends the migration however the worker ended.
-            Ok(Migrated::Cancelled) | Err(_) if m.stage == Stage::Cancelling => {
-                self.end_migration(false)
-            }
-            Ok(Migrated::Cancelled) => self.end_migration(false),
-            Err(e) => {
-                let what = if e.outcome_unknown {
-                    migration::UNKNOWN
-                } else {
-                    migration::FAILED
-                };
-                m.stage = Stage::Failed(text::sentence(what), e.reason);
-                m.waiting = false;
-            }
-        }
+        let next = self.migrations.cancel();
+        self.follow_migration(next);
     }
 
     pub(crate) fn close_slot(&mut self, slot: Slot) {
@@ -795,8 +705,13 @@ impl<F: Fleet> App<F> {
         match msg {
             Msg::Interrupt => self.quit(),
             Msg::Ports(result) => self.ports_listed(result),
-            Msg::Migration(e) => self.migration_event(e),
-            Msg::Migrated(result) => self.migrated(result),
+            Msg::Migration(e) => {
+                self.migrations.event(e);
+            }
+            Msg::Migrated(result) => {
+                let next = self.migrations.finished(result, self.quitting);
+                self.follow_migration(next);
+            }
             Msg::Fleet(slot, e) => self.fleet_event(slot, *e),
         }
         self.refresh();
@@ -831,7 +746,7 @@ impl<F: Fleet> App<F> {
     pub(crate) fn discover(&mut self) {
         if self.quitting
             || self.listing
-            || self.migration.is_some()
+            || self.migrations.current().is_some()
             || Instant::now() < self.list_due
         {
             return;
@@ -846,7 +761,7 @@ impl<F: Fleet> App<F> {
         for retry in self.failed.values_mut() {
             retry.at = Instant::now();
         }
-        if self.migration.is_none() {
+        if self.migrations.current().is_none() {
             for refused in self.refused.values_mut() {
                 refused.retry = true;
             }
@@ -860,7 +775,7 @@ impl<F: Fleet> App<F> {
         self.list_due = Instant::now() + LIST_EVERY;
         self.listed = true;
         // A migration owns the ports until it ends.
-        if self.migration.is_some() {
+        if self.migrations.current().is_some() {
             return;
         }
         let Ok(ports) = result else {
@@ -1054,8 +969,8 @@ impl<F: Fleet> App<F> {
                 };
                 let id = s.id.clone();
                 if s.storage == Storage::Required
-                    && !self.declined.contains(&id)
-                    && self.migration.is_none()
+                    && !self.migrations.declined(&id)
+                    && self.migrations.current().is_none()
                     && !self.quitting
                 {
                     self.begin_migration(&id);
@@ -1337,7 +1252,7 @@ impl<F: Fleet> App<F> {
 
     /// Opens a disconnected adapter again, or a refused port on the next listing.
     pub(crate) fn connect_adapter(&mut self, id: &str) {
-        if self.refused.contains_key(id) && self.migration.is_some() {
+        if self.refused.contains_key(id) && self.migrations.current().is_some() {
             return self.toast(text::sentence(migration::BUSY));
         }
         if let Some(refused) = self.refused.get_mut(id) {
@@ -1351,7 +1266,7 @@ impl<F: Fleet> App<F> {
         if off.connecting.is_some() || off.waiting || self.quitting {
             return;
         }
-        if self.migration.is_some() {
+        if self.migrations.current().is_some() {
             return self.connect_failed(id, &text::sentence(migration::BUSY));
         }
         let Some(port) = off.port.clone() else {

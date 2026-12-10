@@ -13,16 +13,14 @@ use crate::{
         Backend, Interrupter, Live, Msg, UiError, UiOptions,
         command::{self, Line},
         field::Field,
+        migrations::{Ended, Migrations, Next, Stage},
         reconnect::{Reconnect, Step},
         term::{self, Input, Modes},
         text::{self, Filter, safe},
     },
 };
-use cordial_client::{
-    migration::{Outcome as Migrated, Result as MigrationResult},
-    serial::PortInfo,
-};
-use cordial_protocol::migration::{MigrationEvent, migration_event};
+use cordial_client::serial::PortInfo;
+use cordial_protocol as p;
 use ratatui::crossterm::{
     cursor,
     event::{KeyCode, KeyEvent, KeyModifiers},
@@ -30,7 +28,7 @@ use ratatui::crossterm::{
     terminal::{self as crossterm_terminal, Clear, ClearType},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::{self, Write},
     sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
     time::{Duration, Instant},
@@ -50,28 +48,6 @@ struct Job {
     /// The session it was sent to. A replaced session's result is still reported, without the
     /// state of the session that replaced it.
     session: Option<SessionId>,
-}
-
-/// A migration, which owns every adapter connection while it lasts.
-struct Migration {
-    id: String,
-    /// The port the adapter was on, where the worker looks first.
-    port: String,
-    stage: Stage,
-    /// The worker has started; it exits before the migration ends.
-    started: bool,
-    /// The worker waits for the adapter to return.
-    waiting: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Stage {
-    /// The session is closing; the worker starts once it has released its port.
-    Closing,
-    Running,
-    Cancelling,
-    /// The worker failed. Nothing opens until the user cancels or migrates again.
-    Failed,
 }
 
 const MIGRATING: &str = "Migrating the adapter's saved data…";
@@ -102,9 +78,7 @@ pub(crate) struct Model<B: Backend> {
     pub(crate) output: Vec<String>,
     /// The wait for the adapter to return after its connection dropped.
     reconnect: Option<Reconnect>,
-    migration: Option<Migration>,
-    /// Adapters whose migration the user cancelled; they migrate again only with migrate.
-    declined: HashSet<String>,
+    migrations: Migrations,
 }
 
 impl<B: Backend> Model<B> {
@@ -129,8 +103,7 @@ impl<B: Backend> Model<B> {
             jobs: HashMap::new(),
             output: Vec::new(),
             reconnect: None,
-            migration: None,
-            declined: HashSet::new(),
+            migrations: Migrations::default(),
         };
         match port {
             Some(port) => m.open(port),
@@ -190,35 +163,23 @@ impl<B: Backend> Model<B> {
             return;
         }
         self.quitting = true;
-        match &mut self.migration {
-            None => self.backend.close(),
-            Some(m) if m.stage == Stage::Running => {
-                m.stage = Stage::Cancelling;
-                self.backend.cancel_migration();
-            }
-            Some(m) if m.stage == Stage::Failed => {
-                self.migration = None;
-                self.done = true;
-            }
-            Some(_) => {}
+        if self.migrating() {
+            let next = self.migrations.quit();
+            self.follow_migration(next);
+        } else {
+            self.backend.close();
         }
     }
 
     /// Whether a migration owns the adapter connections.
     pub(crate) fn migrating(&self) -> bool {
-        self.migration.is_some()
+        self.migrations.current().is_some()
     }
 
     /// Closes the session and migrates its adapter once the port is released.
-    fn begin_migration(&mut self, id: String) {
-        self.declined.remove(&id);
-        self.migration = Some(Migration {
-            id,
-            port: self.port.clone(),
-            stage: Stage::Closing,
-            started: false,
-            waiting: false,
-        });
+    fn begin_migration(&mut self, status: p::Status) {
+        self.migrations
+            .begin(status.id.clone(), self.port.clone(), status);
         self.session = None;
         self.opening = None;
         self.preparing = false;
@@ -227,37 +188,39 @@ impl<B: Backend> Model<B> {
         self.log(MIGRATING);
     }
 
-    fn start_worker(&mut self) {
-        if let Some(m) = &mut self.migration {
-            m.stage = Stage::Running;
-            m.started = true;
-            m.waiting = false;
-            self.backend.migrate(m.id.clone(), m.port.clone());
+    /// Carries out a migration transition. When the migration ends, the shell opens its
+    /// adapter again once it is found.
+    fn follow_migration(&mut self, next: Next) {
+        match next {
+            Next::Nothing => {}
+            Next::Start { id, port } => self.backend.migrate(id, port),
+            Next::Cancel => self.backend.cancel_migration(),
+            Next::Failed(e) => self.log(format!("Error: {}", safe(&migration::failure_text(&e)))),
+            Next::End {
+                how: Ended::Quit, ..
+            } => self.done = true,
+            Next::End { id, port, how } => {
+                self.log(if how == Ended::Migrated {
+                    MIGRATED
+                } else {
+                    MIGRATION_CANCELLED
+                });
+                self.port = port;
+                self.reconnect =
+                    Reconnect::after_migration(&id, &Error::new("the adapter didn't return"));
+            }
         }
-    }
-
-    /// Ends the migration and opens its adapter again once it is found. Unless the migration
-    /// succeeded, the adapter migrates again only with migrate.
-    fn resume(&mut self, succeeded: bool) {
-        let Some(m) = self.migration.take() else {
-            return;
-        };
-        if !succeeded {
-            self.declined.insert(m.id.clone());
-        }
-        self.port = m.port;
-        self.reconnect =
-            Reconnect::after_migration(&m.id, &Error::new("the adapter didn't return"));
     }
 
     /// `migrate`: migrates the adapter, or tries a failed migration again.
     fn migrate_command(&mut self) {
-        if let Some(m) = &self.migration {
-            if m.stage == Stage::Failed {
-                self.log(MIGRATING);
-                self.start_worker();
-            } else {
-                self.log(format!("Error: {}", migration::BUSY));
+        if self.migrating() {
+            match self.migrations.retry() {
+                Next::Nothing => self.log(format!("Error: {}", migration::BUSY)),
+                next => {
+                    self.log(MIGRATING);
+                    self.follow_migration(next);
+                }
             }
             return;
         }
@@ -266,7 +229,7 @@ impl<B: Backend> Model<B> {
                 .log("Error: no adapter selected; use adapter list and adapter select PORT");
         };
         match migration::gate(&st.status) {
-            Gate::Assist => self.begin_migration(st.status.id),
+            Gate::Assist => self.begin_migration(st.status),
             Gate::Normal => self.log("The adapter's saved data doesn't need migration."),
             Gate::Blocked(e) => self.log(format!("Error: {}", safe(&text::blocked_line(&e)))),
             Gate::Unsupported(e) => self.log(format!("Error: {}", safe(&e.message))),
@@ -275,59 +238,11 @@ impl<B: Backend> Model<B> {
 
     /// `migrate cancel`: stops the migration, or ends a failed one and resumes.
     fn cancel_command(&mut self) {
-        let Some(m) = &mut self.migration else {
+        if !self.migrating() {
             return self.log("Error: no migration is running");
-        };
-        match m.stage {
-            Stage::Running => {
-                m.stage = Stage::Cancelling;
-                self.backend.cancel_migration();
-            }
-            Stage::Closing => m.stage = Stage::Cancelling,
-            Stage::Cancelling => {}
-            Stage::Failed => self.cancelled(),
         }
-    }
-
-    fn migration_event(&mut self, event: MigrationEvent) {
-        let Some(m) = &mut self.migration else { return };
-        match event.event {
-            Some(migration_event::Event::Waiting(_)) if !m.waiting => {
-                m.waiting = true;
-                self.log("Waiting for the adapter…");
-            }
-            Some(migration_event::Event::Progress(_)) => m.waiting = false,
-            _ => {}
-        }
-    }
-
-    /// The worker exited with its result.
-    fn migrated(&mut self, result: MigrationResult<Migrated>) {
-        let Some(m) = &mut self.migration else { return };
-        if self.quitting {
-            self.migration = None;
-            self.done = true;
-            return;
-        }
-        match result {
-            Ok(Migrated::Success) => {
-                self.log(MIGRATED);
-                self.resume(true);
-            }
-            // A cancellation the user asked for ends the migration however the worker ended.
-            Ok(Migrated::Cancelled) => self.cancelled(),
-            Err(_) if m.stage == Stage::Cancelling => self.cancelled(),
-            Err(e) => {
-                m.stage = Stage::Failed;
-                m.waiting = false;
-                self.log(format!("Error: {}", safe(&migration::failure_text(&e))));
-            }
-        }
-    }
-
-    fn cancelled(&mut self) {
-        self.log(MIGRATION_CANCELLED);
-        self.resume(false);
+        let next = self.migrations.cancel();
+        self.follow_migration(next);
     }
 
     fn run(&mut self, command: Command, filter: Option<Filter>) {
@@ -406,8 +321,15 @@ impl<B: Backend> Model<B> {
                 }
             }
             Msg::Ports(result) => self.ports_listed(result),
-            Msg::Migration(e) => self.migration_event(e),
-            Msg::Migrated(result) => self.migrated(result),
+            Msg::Migration(e) => {
+                if self.migrations.event(e) {
+                    self.log("Waiting for the adapter…");
+                }
+            }
+            Msg::Migrated(result) => {
+                let next = self.migrations.finished(result, self.quitting);
+                self.follow_migration(next);
+            }
             Msg::Controller(e) => self.controller(*e),
             Msg::Key(k) => self.key(k),
         }
@@ -443,21 +365,11 @@ impl<B: Backend> Model<B> {
 
     fn controller(&mut self, e: Event) {
         match e {
-            Event::Closed => match &self.migration {
-                Some(m) if !m.started => {
-                    if self.quitting {
-                        self.migration = None;
-                        self.done = true;
-                    } else if m.stage == Stage::Cancelling {
-                        self.cancelled();
-                    } else {
-                        self.start_worker();
-                    }
-                }
-                Some(_) => {}
-                None if self.quitting => self.done = true,
-                None => {}
-            },
+            Event::Closed if self.migrating() => {
+                let next = self.migrations.closed(self.quitting);
+                self.follow_migration(next);
+            }
+            Event::Closed => self.done |= self.quitting,
             Event::Connection { session, phase, .. } => self.connection(session, phase),
             Event::Notice { session, notice } => {
                 if Some(session) == self.session {
@@ -510,11 +422,11 @@ impl<B: Backend> Model<B> {
                     }
                     _ => {}
                 }
-                let id = self.state().map(|st| st.status.id).unwrap_or_default();
-                if self.declined.contains(&id) {
+                let status = self.state().map(|st| st.status).unwrap_or_default();
+                if self.migrations.declined(&status.id) {
                     self.log(format!("Error: {}", migration::REQUIRED));
                 } else {
-                    self.begin_migration(id);
+                    self.begin_migration(status);
                 }
             }
             Phase::Ready if self.session == Some(session) => self.preparing = false,
@@ -708,13 +620,13 @@ impl<B: Backend> Model<B> {
             Ok(line) => line,
             Err(e) => return self.log(format!("Error: {}", safe(&e))),
         };
-        if let Some(m) = &self.migration
+        if let Some(m) = self.migrations.current()
             && !matches!(
                 parsed,
                 Line::Quit | Line::Help(_) | Line::Migrate | Line::MigrateCancel
             )
         {
-            let why = if m.stage == Stage::Failed {
+            let why = if matches!(m.stage, Stage::Failed(_)) {
                 format!(
                     "{}. Use migrate to try again or migrate cancel to stop",
                     migration::FAILED
@@ -757,10 +669,10 @@ impl<B: Backend> Model<B> {
         if self.opening.is_some() {
             lines.push("Opening adapter…".to_owned());
         }
-        if let Some(m) = &self.migration {
+        if let Some(m) = self.migrations.current() {
             lines.push(
                 match m.stage {
-                    Stage::Failed => "Needs Attention",
+                    Stage::Failed(_) => "Needs Attention",
                     _ if m.waiting => "Waiting for Adapter",
                     _ => "Migrating…",
                 }
@@ -919,7 +831,11 @@ mod tests {
             fake::{Call, Fake},
         },
     };
-    use cordial_protocol::{self as p, CodeKind, ErrorCode};
+    use cordial_client::migration::Outcome as Migrated;
+    use cordial_protocol::{
+        CodeKind, ErrorCode,
+        migration::{MigrationEvent, migration_event},
+    };
 
     struct App {
         m: Model<Fake>,
@@ -1733,6 +1649,30 @@ mod tests {
     }
 
     #[test]
+    fn quitting_while_ports_close_finishes_without_starting_the_worker() {
+        let mut app = needing_migration();
+        app.fake.calls.borrow_mut().clear();
+        app.m.quit();
+        assert!(!app.m.done);
+        app.m.update(Msg::Controller(Box::new(Event::Closed)));
+        assert!(app.m.done);
+        assert!(app.calls().is_empty());
+        assert!(!app.m.migrations.declined("0123456789ABCDEF"));
+    }
+
+    #[test]
+    fn quitting_after_migration_fails_finishes_without_cancelling() {
+        let mut app = needing_migration();
+        app.m.update(Msg::Controller(Box::new(Event::Closed)));
+        app.m.update(failed());
+        app.fake.calls.borrow_mut().clear();
+        app.m.quit();
+        assert!(app.m.done);
+        assert!(app.calls().is_empty());
+        assert!(!app.m.migrations.declined("0123456789ABCDEF"));
+    }
+
+    #[test]
     fn quitting_cancels_the_migration_and_waits_for_the_worker() {
         let mut app = needing_migration();
         app.m.update(Msg::Controller(Box::new(Event::Closed)));
@@ -1763,7 +1703,7 @@ mod tests {
         assert!(app.calls().is_empty());
         app.m.update(Msg::Migrated(Ok(Migrated::Cancelled)));
         assert_eq!(app.calls(), [Call::List]);
-        assert!(app.m.declined.contains("0123456789ABCDEF"));
+        assert!(app.m.migrations.declined("0123456789ABCDEF"));
     }
 
     #[test]
@@ -1778,7 +1718,7 @@ mod tests {
         app.m.update(failed());
         assert!(!app.m.migrating());
         assert!(app.m.output.iter().any(|l| l == MIGRATION_CANCELLED));
-        assert!(app.m.declined.contains("0123456789ABCDEF"));
+        assert!(app.m.migrations.declined("0123456789ABCDEF"));
         // The adapter is found again by its ID, and another adapter on its port is passed over.
         assert_eq!(app.calls(), [Call::CancelMigration, Call::List]);
         app.m.update(Msg::Ports(Ok(vec![PortInfo {

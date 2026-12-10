@@ -234,7 +234,7 @@ impl<F: Fleet> App<F> {
                 hello: None,
             });
         }
-        if let Some(m) = &self.migration {
+        if let Some(m) = self.migrations.current() {
             adapters.push(AdapterView {
                 id: m.id.clone(),
                 name: adapter_name(&m.status, &m.id),
@@ -249,7 +249,7 @@ impl<F: Fleet> App<F> {
                 hello: None,
             });
         }
-        let migrating = self.migration.as_ref().map(|m| m.id.as_str());
+        let migrating = self.migrations.current().map(|m| m.id.as_str());
         for (id, h) in &self.held {
             if self.sessions.iter().any(|s| &s.id == id) || migrating == Some(id) {
                 continue;

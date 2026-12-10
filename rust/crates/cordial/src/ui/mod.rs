@@ -5,6 +5,7 @@ pub mod command;
 #[cfg(test)]
 mod fake;
 pub mod field;
+mod migrations;
 mod reconnect;
 mod shell;
 mod term;
