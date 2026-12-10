@@ -78,23 +78,26 @@ impl Status {
 }
 pub use cordial_core::usb::{Budget, Topology};
 
-/// Match Embassy's compiled limits and this adapter's enabled classes.
-pub const fn compiled_budget(mut budget: Budget) -> Budget {
+const fn builder_limits(interfaces: Option<&str>, handlers: Option<&str>) -> (u8, u8) {
     const fn number(value: Option<&str>, default: u8) -> u8 {
         let Some(value) = value else {
             return default;
         };
-        let bytes = value.as_bytes();
-        let mut result = 0u8;
-        let mut i = 0;
-        while i < bytes.len() {
-            result = result.saturating_mul(10).saturating_add(bytes[i] - b'0');
-            i += 1;
+        match u8::from_str_radix(value, 10) {
+            Ok(limit) => limit,
+            Err(_) => panic!("Embassy USB limit must be an integer in 0..=255"),
         }
-        result
     }
-    budget.interfaces = number(option_env!("EMBASSY_USB_MAX_INTERFACE_COUNT"), 4);
-    budget.handlers = number(option_env!("EMBASSY_USB_MAX_HANDLER_COUNT"), 4);
+    (number(interfaces, 4), number(handlers, 5))
+}
+
+/// Match Embassy's compiled limits and this adapter's enabled classes.
+pub const fn compiled_budget(mut budget: Budget) -> Budget {
+    const LIMITS: (u8, u8) = builder_limits(
+        option_env!("EMBASSY_USB_MAX_INTERFACE_COUNT"),
+        option_env!("EMBASSY_USB_MAX_HANDLER_COUNT"),
+    );
+    (budget.interfaces, budget.handlers) = LIMITS;
     if !cfg!(feature = "gamepad") {
         budget.hid_slots = 0;
         budget.xinput_slots = 0;

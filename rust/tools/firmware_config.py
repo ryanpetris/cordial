@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 
-from firmware_artifact import write_text_if_changed
+from firmware_artifact import unique_object, write_text_if_changed
 
 ROOT = Path(__file__).resolve().parent.parent
 PICO_TARGETS = {
@@ -15,23 +15,12 @@ PICO_TARGETS = {
     ("rp2350", "b"): ("rp235xb", "thumbv8m.main-none-eabihf", 47, 524288),
 }
 
-# Profile memory budgets stay below 1 MiB, above any supported chip's internal RAM.
-PROFILE_MEMORY_LIMIT = 1048576
-
-
 def integer(value, low, high, label, alignment=1):
     if type(value) is not int or not low <= value <= high or value % alignment:
+        if low == high:
+            raise ValueError(f"{label} must be the integer {low}")
         raise ValueError(f"{label} must be {low}..{high}, aligned to {alignment}")
     return value
-
-
-def unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Duplicate configuration field: {key}")
-        result[key] = value
-    return result
 
 
 def indicator(value, maximum, label):
@@ -59,8 +48,8 @@ def load(path, profile):
             or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in name)):
         raise ValueError("default_adapter_name must be a trimmed name of 1..64 UTF-8 bytes without controls")
     budget = config["profile_memory_budget"]
-    if budget is not None and (type(budget) is not int or not 0 < budget < PROFILE_MEMORY_LIMIT):
-        raise ValueError(f"profile_memory_budget must be null or 1..{PROFILE_MEMORY_LIMIT - 1}")
+    if budget is not None:
+        integer(budget, 1, 0xffffffff, "profile_memory_budget")
     if config["chip"] == "esp32s3":
         from esp_config import normalize
         return normalize(config, profile)
@@ -75,8 +64,7 @@ def load(path, profile):
         raise ValueError("Pico requires pico-sdk-cyw43 or embassy-cyw43 radio")
     flash = integer(config["minimum_flash_bytes"], 2097152, 16777216, "minimum_flash_bytes", 4096)
     offset = 1048576 if flash < 4194304 else 2097152
-    if config["firmware_bytes"] != offset:
-        raise ValueError("firmware_bytes must equal the stable firmware reservation")
+    integer(config["firmware_bytes"], offset, offset, "firmware_bytes")
     if config["chip"] == "rp2350" and flash < 4194304:
         raise ValueError("RP2350 firmware requires at least 4 MiB flash")
     # The timer/watchdog use an integer reference-cycle count per microsecond.

@@ -222,7 +222,7 @@ def build(config_path, profile, output, clippy=False):
     config = firmware_config.load(config_path, profile)
     # All board values and the profile affect this directory, including settings
     # that don't affect physical wiring identity (backend and storage layout).
-    raw = json.loads(Path(config_path).read_text(), object_pairs_hook=firmware_config.unique_object)
+    raw = json.loads(Path(config_path).read_text(), object_pairs_hook=artifact.unique_object)
     digest = hashlib.sha256(json.dumps([raw, profile], sort_keys=True).encode()).hexdigest()[:12]
     name = f"{config['name']}-{config['bluetooth_backend']}-{config['radio_backend']}"
     directory = ROOT.parent / "target/firmware" / f"{name}-{digest}"

@@ -186,6 +186,26 @@ class BoardConfigTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "requires exactly"):
                         config.load(path, "production")
 
+    def test_fixed_board_settings_require_integers(self):
+        for name, field in (("pico_w", "firmware_bytes"), ("pico2_w", "firmware_bytes"),
+                            ("esp32s3", "firmware_bytes"), ("esp32s3", "xosc_hz")):
+            raw = json.loads((config.ROOT / "boards" / f"{name}.json").read_text())
+            with tempfile.TemporaryDirectory() as out:
+                path = Path(out, "board.json")
+                for value in (float(raw[field]), raw[field] + 1):
+                    with self.subTest(board=name, field=field, value=value):
+                        path.write_text(json.dumps(raw | {field: value}))
+                        with self.assertRaisesRegex(ValueError, field):
+                            config.load(path, "production")
+
+    def test_duplicate_board_fields_are_rejected(self):
+        raw = (config.ROOT / "boards/pico_w.json").read_text().lstrip()
+        with tempfile.TemporaryDirectory() as out:
+            path = Path(out, "board.json")
+            path.write_text('{"firmware_bytes": 1048576, ' + raw[1:])
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON field 'firmware_bytes'"):
+                config.load(path, "production")
+
     def test_pico_linker_reserves_e10_inside_the_firmware_area(self):
         for name, origin, size in (("pico_w", 0x10000100, 0xfff00),
                                    ("pico2_w", 0x10000000, 0x1ff000),
@@ -250,6 +270,14 @@ class BoardConfigTests(unittest.TestCase):
             self.assertIn('HARDWARE: &str = "esp32s3";', generated)
             self.assertIn("MCU_LED: Option<(u8, bool)> = None;", generated)
 
+    def test_bluetooth_limits_require_a_supported_chip_in_board_configuration(self):
+        from bluetooth_config import limits
+        self.assertEqual(limits(), (6, 14, 5))
+        for board in ({}, {"chip": None}, {"chip": False}, {"chip": 42}, {"chip": []},
+                      {"chip": {}}, {"chip": "unknown"}, {"chip": "default"}):
+            with self.subTest(board=board), self.assertRaisesRegex(ValueError, "chip"):
+                limits(board)
+
     def test_bluetooth_limits_and_esp_controller_activities(self):
         from bluetooth_config import limits
         for name, expected in (("pico_w", (2, 8, 5)), ("pico2_w", (6, 14, 5)),
@@ -299,7 +327,7 @@ class BoardConfigTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temp:
                 path = Path(temp, "board.json")
                 for budget, constant in ((None, "None"), (1, "Some(1)"), (24576, "Some(24576)"),
-                                         (1048575, "Some(1048575)")):
+                                         (1048576, "Some(1048576)"), (4294967295, "Some(4294967295)")):
                     path.write_text(json.dumps(raw | {"profile_memory_budget": budget}))
                     changed = config.load(path, "production")
                     out = Path(temp, str(budget))
@@ -308,7 +336,7 @@ class BoardConfigTests(unittest.TestCase):
                                   (out / "board.rs").read_text())
                     for key in ("hardware_digest", "storage_identity"):
                         self.assertEqual(baseline[key], changed[key])
-                for invalid in (0, -1, 1048576, 24576.0, "24576", True, [], {}):
+                for invalid in (0, -1, 4294967296, 24576.0, "24576", True, [], {}):
                     path.write_text(json.dumps(raw | {"profile_memory_budget": invalid}))
                     with self.assertRaisesRegex(ValueError, "profile_memory_budget"):
                         config.load(path, "production")

@@ -10,11 +10,8 @@ pub(super) unsafe fn initialize() {
         sys::sm_init();
         sys::gatt_client_init();
         sys::gatt_client_mtu_enable_auto_negotiation(0);
-        sys::att_server_init(
-            include_bytes!(concat!(env!("OUT_DIR"), "/host.bin")).as_ptr(),
-            None,
-            None,
-        );
+        // BTstack retains the pointer to the static ATT database.
+        sys::att_server_init(sys::cordial_btstack_att_db(), None, None);
         sys::sm_set_secure_connections_only_mode(false);
         sys::sm_set_io_capabilities(sys::IO_CAPABILITY_KEYBOARD_DISPLAY);
         sys::sm_set_authentication_requirements(

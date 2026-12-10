@@ -3,7 +3,13 @@ import json
 from pathlib import Path
 
 
-def limits(config):
+def limits(config=None):
     values = json.loads(Path(__file__).with_name("bluetooth_limits.json").read_text())
-    chip = config.get("chip")
-    return tuple(values.get(chip, values["default"]) if isinstance(chip, str) else values["default"])
+    if config is None:
+        return tuple(values["rp2350"])
+    chip = config.get("chip") if isinstance(config, dict) else None
+    if not isinstance(chip, str):
+        raise ValueError("Bluetooth configuration requires a chip string")
+    if chip not in values:
+        raise ValueError(f"Unsupported Bluetooth chip: {chip!r}")
+    return tuple(values[chip])

@@ -20,3 +20,7 @@
 #include "ble/le_device_db.h"
 #include "ble/sm.h"
 #include "host.h"
+
+static inline const uint8_t *cordial_btstack_att_db(void) {
+    return profile_data;
+}

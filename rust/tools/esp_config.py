@@ -10,18 +10,17 @@ BACKENDS = {"btstack": "BT_CONTROLLER_ONLY", "esp-nimble": "BT_NIMBLE_ENABLED"}
 
 def normalize(config, profile):
     from firmware_config import integer, indicator
-    if (config["package"] != "esp32s3" or config["radio"] is not None or
-            config["xosc_hz"] != 40000000 or config["radio_backend"] != "esp-idf"):
-        raise ValueError("ESP32-S3 uses its internal radio and a 40 MHz crystal")
+    if config["package"] != "esp32s3" or config["radio"] is not None or config["radio_backend"] != "esp-idf":
+        raise ValueError("ESP32-S3 uses its internal radio")
+    integer(config["xosc_hz"], 40000000, 40000000, "xosc_hz")
     backend = config["bluetooth_backend"]
     if backend not in BACKENDS or config["usb_backend"] != "embassy" or config["storage_backend"] != "littlefs":
         raise ValueError("ESP32-S3 requires a selected Bluetooth host, embassy USB, and LittleFS")
     flash = integer(config["minimum_flash_bytes"], 4194304, 134217728, "minimum_flash_bytes")
     if flash & (flash - 1):
         raise ValueError("ESP32-S3 flash capacity must be a power of two")
-    if flash < 4194304 or config["firmware_bytes"] != 2097152:
-        raise ValueError("ESP32-S3 requires at least 4 MiB and a 2 MiB firmware reservation")
     offset = 2097152
+    integer(config["firmware_bytes"], offset, offset, "firmware_bytes")
     storage = flash - offset
     led = indicator(config["mcu_led"], 48, "mcu_led")
     if led is not None:

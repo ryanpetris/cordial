@@ -22,15 +22,6 @@ class SubmissionUnconfirmed(OSError):
     """All UF2 bytes were accepted, but the ROM may have disconnected at fsync."""
 
 
-def unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate manifest field")
-        result[key] = value
-    return result
-
-
 def inspect_uf2(data):
     if not data or len(data) % 512 or len(data) > 32 * 1024 * 1024:
         raise ValueError("UF2 size is invalid")

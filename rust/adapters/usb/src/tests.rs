@@ -11,6 +11,22 @@ use cordial_core::{
 use embassy_futures::block_on;
 use owner::{Owner, Shared};
 use std::vec::Vec;
+
+#[test]
+fn compiled_budget_matches_embassy_limits() {
+    assert_eq!(builder_limits(None, None), (4, 5));
+    assert_eq!(builder_limits(Some("+012"), Some("010")), (12, 10));
+    let budget = compiled_budget(Budget::PICO);
+    assert_eq!(
+        budget.interfaces,
+        option_env!("EMBASSY_USB_MAX_INTERFACE_COUNT").map_or(4, |value| value.parse().unwrap())
+    );
+    assert_eq!(
+        budget.handlers,
+        option_env!("EMBASSY_USB_MAX_HANDLER_COUNT").map_or(5, |value| value.parse().unwrap())
+    );
+}
+
 #[allow(dead_code)]
 pub(super) mod support {
     use std::vec::Vec;

@@ -30,7 +30,7 @@ HID report-map and forwarding limits are documented in [HID forwarding](hid-forw
 
 Each transport reports its enabled-device allowance in `DEVICES.limit` and its link allowance in `CONNECTIONS.limit`. `DEVICES.count` and both limits are omitted until storage is ready. Connecting and closing links occupy their slots until freed. BLE links count against the link allowance during pairing too, while Classic keeps a separate slot for pairing. At the BLE link limit, enabled BLE devices wait for a link to close before automatically reconnecting. At that limit, `ConnectDevice` for a disconnected BLE device returns `NO_CAPACITY` with reason `CONNECTIONS`, and a BLE pairing request returns the same error unless it closes a BLE link itself, as described in [Commands](commands.md).
 
-`rust/tools/bluetooth_config.rs` generates matching Rust and C pool sizes from `CORDIAL_CONFIG` and `rust/tools/bluetooth_limits.json` (defaulting to RP2350 allowances when `chip` is absent/unknown):
+`rust/tools/bluetooth_config.rs` generates matching Rust and C pool sizes from `CORDIAL_CONFIG` and `rust/tools/bluetooth_limits.json`. Builds without a board configuration use RP2350 allowances. A supplied board configuration must name a supported `chip`.
 
 | Board Preset | Enabled Classic Devices and Normal Links | Enabled BLE Devices | Simultaneous BLE Links | Runtime Slots (incl. Pairing) | Native Classic Bonds | Native BLE Bonds |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

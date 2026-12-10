@@ -63,11 +63,11 @@ def generate(config, out):
         + f'pub static CORDIAL_METADATA: [u8; {len(blob)}] = {list(blob)!r};\n')
 
 
-def unique(pairs):
+def unique_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("Duplicate manifest field")
+            raise ValueError(f"Duplicate JSON field {key!r}")
         result[key] = value
     return result
 
@@ -79,7 +79,7 @@ def inspect(data):
     end = data.find(b"\0", start, start + 1024)
     if end < 0:
         raise ValueError("Manifest is missing its terminator or too large")
-    value = json.loads(data[start:end], object_pairs_hook=unique)
+    value = json.loads(data[start:end], object_pairs_hook=unique_object)
     required = {"schema", "profile", "bootloader", "hardware", "hardware_digest", "chip", "package",
                 "minimum_flash_bytes", "firmware_bytes", "storage_policy", "bluetooth_backend", "radio_backend", "usb_backend", "storage_backend", "erase_bytes", "storage_identity", "version"}
     if not isinstance(value, dict):

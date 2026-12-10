@@ -41,18 +41,10 @@ fn generates_matching_rust_and_c_capacities() {
     let config = output.join("board.json");
 
     assert_generated(&output, None, [6, 14, 5, 12]);
-    assert_generated(&output, Some(Path::new("")), [6, 14, 5, 12]);
     for (json, expected) in [
-        ("{}", [6, 14, 5, 12]),
-        (r#"{"chip":"unknown"}"#, [6, 14, 5, 12]),
         (r#"{"chip":"rp2350"}"#, [6, 14, 5, 12]),
         (r#"{"chip":"rp2040"}"#, [2, 8, 5, 8]),
         (r#"{"chip":"esp32s3"}"#, [0, 8, 4, 4]),
-        (r#"{"chip":null}"#, [6, 14, 5, 12]),
-        (r#"{"chip":42}"#, [6, 14, 5, 12]),
-        (r#"{"chip":false}"#, [6, 14, 5, 12]),
-        (r#"{"chip":[]}"#, [6, 14, 5, 12]),
-        (r#"{"chip":{}}"#, [6, 14, 5, 12]),
     ] {
         fs::write(&config, json).unwrap();
         assert_generated(&output, Some(&config), expected);
@@ -74,7 +66,23 @@ fn generates_matching_rust_and_c_capacities() {
 
     let rust = fs::read(output.join("bluetooth.rs")).unwrap();
     let header = fs::read(output.join("cordial_bluetooth.h")).unwrap();
-    for json in ["", "{", "null", "[]", "false", "42", r#""rp2040""#] {
+    for json in [
+        "",
+        "{",
+        "null",
+        "[]",
+        "false",
+        "42",
+        r#""rp2040""#,
+        "{}",
+        r#"{"chip":"unknown"}"#,
+        r#"{"chip":"default"}"#,
+        r#"{"chip":null}"#,
+        r#"{"chip":42}"#,
+        r#"{"chip":false}"#,
+        r#"{"chip":[]}"#,
+        r#"{"chip":{}}"#,
+    ] {
         fs::write(&config, json).unwrap();
         assert!(bluetooth_config::generate(&output, Some(&config)).is_err());
         assert_eq!(fs::read(output.join("bluetooth.rs")).unwrap(), rust);
@@ -85,5 +93,6 @@ fn generates_matching_rust_and_c_capacities() {
     }
     fs::remove_file(&config).unwrap();
     assert!(bluetooth_config::generate(&output, Some(&config)).is_err());
+    assert!(bluetooth_config::generate(&output, Some(Path::new(""))).is_err());
     fs::remove_dir_all(output).unwrap();
 }

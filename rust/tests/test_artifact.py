@@ -104,9 +104,17 @@ class Artifact(unittest.TestCase):
         self.assertEqual(artifact.inspect(blob(expected)), expected)
         for changes in ({'bootloader': 'bootsel'},
                         {'firmware_bytes': 4096}, {'storage_identity': '0' * 64},
+                        {'firmware_bytes': float(expected['firmware_bytes'])},
                         {'profile': 'production'}, {'unused': True}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 artifact.inspect(blob(expected | changes))
+
+    def test_duplicate_manifest_fields_are_rejected(self):
+        config = firmware_config.load(ROOT / 'boards/pico_w.json', 'development')
+        value = json.dumps(artifact.manifest(config)).encode()
+        payload = artifact.MAGIC + b'{"schema": 2, ' + value[1:] + b'\0'
+        with self.assertRaisesRegex(ValueError, "Duplicate JSON field 'schema'"):
+            artifact.inspect(payload)
 
     def test_profile_selects_version_suffix_and_bootloader(self):
         expected = {'production': ('1.2.3', None), 'debug': ('1.2.3-debug', 'bootsel'),
