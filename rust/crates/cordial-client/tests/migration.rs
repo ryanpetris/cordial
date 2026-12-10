@@ -1,9 +1,6 @@
 use cordial_client::{
     Error as ClientError,
-    migration::{
-        self, AdapterPort, Change, Checkpoint, Discovery, Edge, Format, Graph, Outcome, Snapshot,
-        Transformation, Transport,
-    },
+    migration::{self, AdapterPort, Discovery, Outcome, Transport},
 };
 use cordial_protocol::{
     self as p, migration as ipc,
@@ -268,11 +265,6 @@ impl State {
     }
     fn current(&self) -> Option<u32> {
         let root = self.files.get("/format.pb")?;
-        if (self.target == 5 || self.target == 10)
-            && let [format] = root.as_slice()
-        {
-            return Some(u32::from(*format));
-        }
         match cordial_core::migration::classify_root(Some(root)).ok()? {
             cordial_core::migration::Root::Legacy { .. } => Some(1),
             cordial_core::migration::Root::Current { .. } => Some(2),
@@ -508,23 +500,6 @@ impl Drop for Session {
     }
 }
 fn run(
-    state: &Arc<Mutex<State>>,
-    graph: &Graph,
-) -> (migration::Result<Outcome>, Vec<ipc::MigrationEvent>) {
-    let cancelled = state.lock().unwrap().cancel.clone();
-    let mut events = vec![];
-    let result = migration::migrate_with(
-        &mut Fake(state.clone()),
-        graph,
-        ID,
-        Some("wrong-hint"),
-        &cancelled,
-        |e| events.push(e),
-    );
-    assert_eq!(state.lock().unwrap().handles, 0);
-    (result, events)
-}
-fn standard(
     state: State,
 ) -> (
     Arc<Mutex<State>>,
@@ -532,7 +507,16 @@ fn standard(
     Vec<ipc::MigrationEvent>,
 ) {
     let state = Arc::new(Mutex::new(state));
-    let (result, events) = run(&state, &Graph::standard());
+    let cancelled = state.lock().unwrap().cancel.clone();
+    let mut events = vec![];
+    let result = migration::migrate_with(
+        &mut Fake(state.clone()),
+        ID,
+        Some("wrong-hint"),
+        &cancelled,
+        |e| events.push(e),
+    );
+    assert_eq!(state.lock().unwrap().handles, 0);
     (state, result, events)
 }
 
@@ -541,7 +525,7 @@ fn full_conversion_preserves_unknowns_and_commits_root_last() {
     let mut original = fixture();
     original.insert("/devices/1/extension/data".into(), vec![0xff; 700]);
     original.insert("/profiles/1/extension/data".into(), vec![0xfe; 700]);
-    let (state, result, events) = standard(State::new(original.clone()));
+    let (state, result, events) = run(State::new(original.clone()));
     assert_eq!(result.unwrap(), Outcome::Success);
     let s = state.lock().unwrap();
     assert_eq!(s.files, current(original));
@@ -560,6 +544,25 @@ fn full_conversion_preserves_unknowns_and_commits_root_last() {
         .filter(|s| s.starts_with("write:") || s.starts_with("move:") || s.starts_with("delete:"))
         .collect();
     assert_eq!(writes.last().unwrap().as_str(), "write:/format.pb:0");
+    let checkpoints: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Some(ipc::migration_event::Event::Checkpoint(c)) => {
+                Some((c.committed_format, c.target_format))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checkpoints, [(2, 2)]);
+    for (phase, source) in [
+        (ipc::MigrationPhase::Checkpoint, 1),
+        (ipc::MigrationPhase::Confirm, 2),
+    ] {
+        assert!(events.iter().any(|e| matches!(&e.event,
+            Some(ipc::migration_event::Event::Progress(p)) if p.phase() == phase
+                && (p.source_format, p.target_format, p.checkpoint_format) == (source, 2, 2)
+        )));
+    }
     assert!(matches!(
         events.last().unwrap().event,
         Some(ipc::migration_event::Event::Success(_))
@@ -569,13 +572,13 @@ fn full_conversion_preserves_unknowns_and_commits_root_last() {
 #[test]
 fn every_durable_prefix_recovers_without_the_original_host_snapshot() {
     let original = fixture();
-    let (complete, result, _) = standard(State::new(original.clone()));
+    let (complete, result, _) = run(State::new(original.clone()));
     result.unwrap();
     let count = complete.lock().unwrap().mutations.len();
     for prefix in 1..=count {
         let mut state = State::new(original.clone());
         state.cancel_at = Some(prefix);
-        let (state, result, events) = standard(state);
+        let (state, result, events) = run(state);
         assert_eq!(result.unwrap(), Outcome::Cancelled);
         assert!(matches!(
             events.last().unwrap().event,
@@ -583,7 +586,7 @@ fn every_durable_prefix_recovers_without_the_original_host_snapshot() {
         ));
         let durable = state.lock().unwrap().files.clone();
         drop(state);
-        let (state, result, _) = standard(State::new(durable));
+        let (state, result, _) = run(State::new(durable));
         assert_eq!(result.unwrap(), Outcome::Success, "prefix {prefix}");
         assert_eq!(
             state.lock().unwrap().files,
@@ -599,7 +602,7 @@ fn unsupported_targets_and_changed_targets_are_bootstrap_only() {
         let mut state = State::new(fixture());
         state.target = target;
         state.startup();
-        let (state, result, events) = standard(state);
+        let (state, result, events) = run(state);
         assert!(result.unwrap_err().reason.contains("updated client"));
         assert_eq!(state.lock().unwrap().requests, ["status"]);
         assert!(matches!(
@@ -617,7 +620,7 @@ fn unsupported_targets_and_changed_targets_are_bootstrap_only() {
     state
         .bootstrap
         .extend([status(2, Some(1), false), status(7, Some(1), false)]);
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     assert!(result.is_err());
     assert!(state.lock().unwrap().mutations.is_empty());
     assert_eq!(state.lock().unwrap().requests.last().unwrap(), "status");
@@ -638,7 +641,7 @@ fn absent_target_rejects_present_information_before_inventory() {
                     .target_storage_format = None;
                 bootstrap.errors = errors;
                 state.bootstrap.push_back(bootstrap);
-                let (state, result, events) = standard(state);
+                let (state, result, events) = run(state);
                 let error = result.unwrap_err();
                 assert!(error.reason.contains("missing storage target"));
                 assert!(!error.outcome_unknown);
@@ -666,7 +669,7 @@ fn no_marker_never_authorizes_files_regardless_of_informational_current() {
                 let mut bootstrap = status(2, reported, ready);
                 bootstrap.errors = errors.clone();
                 state.bootstrap.push_back(bootstrap);
-                let (state, result, _) = standard(state);
+                let (state, result, _) = run(state);
                 if !errors.is_empty() {
                     assert_eq!(result.unwrap_err().reason, STORAGE_FAILED);
                 } else if ready {
@@ -682,7 +685,7 @@ fn no_marker_never_authorizes_files_regardless_of_informational_current() {
     }
     let mut state = State::new(fixture());
     state.bootstrap.push_back(status(3, None, false));
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     assert!(result.unwrap_err().reason.contains("updated client"));
     assert_eq!(state.lock().unwrap().requests, ["status"]);
 }
@@ -694,7 +697,7 @@ fn marker_uses_downloaded_source_despite_absent_matching_or_misleading_current()
         let mut bootstrap = status(2, reported, false);
         bootstrap.errors = vec![assisted_error()];
         state.bootstrap.push_back(bootstrap);
-        let (state, result, events) = standard(state);
+        let (state, result, events) = run(state);
         assert_eq!(result.unwrap(), Outcome::Success);
         assert_eq!(state.lock().unwrap().files, current(fixture()));
         assert!(events.iter().any(|e| matches!(
@@ -748,7 +751,7 @@ fn blocked_known_storage_errors_precede_inventory_and_preserve_details() {
         let mut bootstrap = status(2, Some(1), false);
         bootstrap.errors = errors;
         state.bootstrap.push_back(bootstrap);
-        let (state, result, events) = standard(state);
+        let (state, result, events) = run(state);
         let error = result.unwrap_err();
         assert_eq!(
             (error.reason.as_str(), error.outcome_unknown),
@@ -791,7 +794,7 @@ fn only_a_plain_not_found_reply_proves_a_file_is_absent() {
         let original = fixture();
         let mut state = State::new(original.clone());
         state.not_found = Some(error);
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         let error = result.unwrap_err();
         assert_eq!(error.reason, reason);
         assert!(error.outcome_unknown || !unknown);
@@ -826,7 +829,7 @@ fn only_the_exact_migration_marker_authorizes_file_access() {
             errors: vec![error],
             ..status(2, Some(1), false)
         });
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert!(result.is_err());
         assert_eq!(state.lock().unwrap().requests, ["status"]);
     }
@@ -840,7 +843,7 @@ fn marker_with_unknown_downloaded_source_stops_before_writes() {
         errors: vec![assisted_error()],
         ..status(2, Some(1), false)
     });
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     assert!(
         result
             .unwrap_err()
@@ -856,7 +859,7 @@ fn marker_with_unknown_downloaded_source_stops_before_writes() {
 #[test]
 fn matching_ready_storage_needs_only_status_with_file_access_disabled() {
     let original = current(fixture());
-    let (state, result, _) = standard(State::new(original.clone()));
+    let (state, result, _) = run(State::new(original.clone()));
     assert_eq!(result.unwrap(), Outcome::Success);
     let s = state.lock().unwrap();
     assert!(!s.assisted);
@@ -881,7 +884,7 @@ fn newer_committed_storage_is_preserved_without_inventory() {
         errors: vec![storage_failure()],
         ..status(2, Some(3), false)
     });
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     assert_eq!(result.unwrap_err().reason, STORAGE_FAILED);
     let s = state.lock().unwrap();
     assert_eq!(s.requests, ["status"]);
@@ -899,7 +902,7 @@ fn malformed_and_ambiguous_datasets_make_no_writes() {
         let mut state = State::new(fixture());
         state.files.insert(path.into(), bytes);
         state.bootstrap.push_back(status(2, Some(1), false));
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert!(result.is_err(), "{path}");
         let s = state.lock().unwrap();
         assert!(s.requests.iter().any(|r| r == "read:/format.pb:0"));
@@ -912,7 +915,7 @@ fn read_metadata_and_exact_chunk_lengths_are_checked_before_conversion() {
     for corruption in ["path", "offset", "size", "short", "long"] {
         let mut state = State::new(fixture());
         state.corrupt_read = Some(corruption);
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert!(
             result.unwrap_err().reason.contains("mismatch"),
             "{corruption}"
@@ -947,7 +950,7 @@ fn inventory_caps_and_checked_sizes_precede_download() {
     ] {
         let mut state = State::new(fixture());
         state.listing = Some(listing);
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert!(result.is_err());
         assert_eq!(state.lock().unwrap().requests, ["status", "list:/"]);
     }
@@ -958,7 +961,7 @@ fn missing_adapter_waits_without_a_deadline_until_explicit_cancel() {
     let mut state = State::new(fixture());
     state.ports.clear();
     state.cancel_after_waits = Some(100_000);
-    let (state, result, events) = standard(state);
+    let (state, result, events) = run(state);
     assert_eq!(result.unwrap(), Outcome::Cancelled);
     assert_eq!(state.lock().unwrap().waits, 100_000);
     assert!(state.lock().unwrap().requests.is_empty());
@@ -978,7 +981,7 @@ fn usb_metadata_filters_candidates_and_bootstrap_confirms_the_identity() {
             adapter_id: "other-adapter".into(),
         },
     );
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     result.unwrap();
     assert!(
         state
@@ -991,7 +994,7 @@ fn usb_metadata_filters_candidates_and_bootstrap_confirms_the_identity() {
     let mut state = State::new(fixture());
     state.status_id = "another-adapter".into();
     state.cancel_after_waits = Some(4);
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     assert_eq!(result.unwrap(), Outcome::Cancelled);
     assert_eq!(state.lock().unwrap().requests, ["status"; 4]);
 }
@@ -1019,7 +1022,7 @@ fn lost_write_readback_and_restart_acknowledgements_resume_by_content() {
             reboot: false,
             finish_on_device: false,
         });
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert_eq!(result.unwrap(), Outcome::Success, "{key}");
         assert!(state.lock().unwrap().faults.is_empty());
         assert_eq!(state.lock().unwrap().files, current(fixture()));
@@ -1039,7 +1042,7 @@ fn status_failure_after_a_lost_write_or_restart_keeps_the_outcome_unknown() {
         let mut blocked = status(2, Some(2), false);
         blocked.errors = vec![storage_failure()];
         state.bootstrap.extend([status(2, Some(1), false), blocked]);
-        let (state, result, events) = standard(state);
+        let (state, result, events) = run(state);
         let error = result.unwrap_err();
         assert_eq!(error.reason, STORAGE_FAILED);
         assert!(error.outcome_unknown, "{key}");
@@ -1062,7 +1065,7 @@ fn restart_waits_through_normal_startup_without_issuing_file_commands() {
         status(2, Some(2), false),
         status(2, Some(2), true),
     ]);
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     assert_eq!(result.unwrap(), Outcome::Success);
     let s = state.lock().unwrap();
     let complete = s.requests.iter().position(|s| s == "restart").unwrap();
@@ -1090,7 +1093,7 @@ fn final_root_ack_loss_reads_back_latched_root_without_rewriting_files() {
             reboot: false,
             finish_on_device: false,
         });
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert_eq!(result.unwrap(), Outcome::Success);
         let s = state.lock().unwrap();
         let root = s
@@ -1133,7 +1136,7 @@ fn active_download_waits_through_unready_status_without_marker_or_file_access() 
             reboot: false,
             finish_on_device: false,
         });
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert_eq!(result.unwrap(), Outcome::Success);
         let s = state.lock().unwrap();
         let read = s
@@ -1163,7 +1166,7 @@ fn final_root_ack_loss_waits_for_bootstrap_after_a_real_reset() {
         reboot: true,
         finish_on_device: false,
     });
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     assert_eq!(result.unwrap(), Outcome::Success);
     let s = state.lock().unwrap();
     let root = s
@@ -1186,7 +1189,7 @@ fn active_restart_retries_marker_and_waits_without_it_but_fails_on_storage_error
             status(2, Some(2), false),
             status(2, Some(2), true),
         ]);
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         let s = state.lock().unwrap();
         let restart = s.requests.iter().position(|r| r == "restart").unwrap();
         if errors == [storage_failure()] {
@@ -1231,7 +1234,7 @@ fn restart_succeeds_with_normal_warnings_and_fails_on_other_errors() {
                 ..status(2, Some(2), true)
             },
         ]);
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert_eq!(result.unwrap(), Outcome::Success, "{code:?}");
         let s = state.lock().unwrap();
         let restart = s.requests.iter().position(|r| r == "restart").unwrap();
@@ -1277,7 +1280,7 @@ fn restart_succeeds_with_normal_warnings_and_fails_on_other_errors() {
                 ..status(2, Some(2), true)
             },
         ]);
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         let error = result.unwrap_err();
         assert_eq!(error.reason, reason);
         assert!(error.outcome_unknown);
@@ -1294,7 +1297,7 @@ fn active_restart_remains_cancellable_while_normal_startup_is_not_ready() {
         .bootstrap
         .extend([status(2, Some(1), false), status(2, Some(2), false)]);
     state.cancel_after_waits = Some(1);
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     assert_eq!(result.unwrap(), Outcome::Cancelled);
     let s = state.lock().unwrap();
     let restart = s.requests.iter().position(|r| r == "restart").unwrap();
@@ -1313,7 +1316,7 @@ fn a_changed_target_after_final_root_loss_cannot_be_mistaken_for_success() {
     state
         .bootstrap
         .extend([status(2, Some(1), false), status(3, Some(3), true)]);
-    let (state, result, events) = standard(state);
+    let (state, result, events) = run(state);
     assert!(result.unwrap_err().outcome_unknown);
     assert_eq!(state.lock().unwrap().requests.last().unwrap(), "status");
     assert!(matches!(
@@ -1327,7 +1330,7 @@ fn invalid_readback_is_failure_with_unknown_outcome_and_never_commits_the_root()
     let mut state = State::new(fixture());
     state.corrupt_read = Some("size");
     state.corrupt_read_min_mutations = 1;
-    let (state, result, events) = standard(state);
+    let (state, result, events) = run(state);
     assert!(result.unwrap_err().outcome_unknown);
     assert_eq!(
         saved::Format::decode(state.lock().unwrap().files["/format.pb"].as_slice())
@@ -1345,7 +1348,7 @@ fn empty_and_unusable_cache_records_are_deleted_and_current_roots_are_not_rewrit
     let mut files = fixture();
     files.insert("/adapter.pb".into(), vec![]);
     files.insert("/devices/1/layout.pb".into(), vec![0xff]);
-    let (state, result, _) = standard(State::new(files));
+    let (state, result, _) = run(State::new(files));
     result.unwrap();
     let s = state.lock().unwrap();
     assert!(!s.files.contains_key("/adapter.pb"));
@@ -1353,7 +1356,7 @@ fn empty_and_unusable_cache_records_are_deleted_and_current_roots_are_not_rewrit
     drop(s);
     let mut files = current(fixture());
     files.insert("/.file-upload".into(), vec![0xff; 512]);
-    let (state, result, _) = standard(State::new(files));
+    let (state, result, _) = run(State::new(files));
     result.unwrap();
     let s = state.lock().unwrap();
     assert!(
@@ -1380,7 +1383,7 @@ fn arbitrary_mixed_v1_v2_files_keep_their_committed_nested_payloads() {
                 files.insert((*path).clone(), target[*path].clone());
             }
         }
-        let (state, result, _) = standard(State::new(files));
+        let (state, result, _) = run(State::new(files));
         assert_eq!(result.unwrap(), Outcome::Success, "mask {mask}");
         assert_eq!(state.lock().unwrap().files, target, "mask {mask}");
     }
@@ -1392,7 +1395,7 @@ fn arbitrary_mixed_v1_v2_files_keep_their_committed_nested_payloads() {
     }
     .encode_to_vec();
     files.insert("/sequence.pb".into(), sequence.clone());
-    let (state, result, _) = standard(State::new(files));
+    let (state, result, _) = run(State::new(files));
     result.unwrap();
     assert_eq!(state.lock().unwrap().files["/sequence.pb"], sequence);
 }
@@ -1407,7 +1410,7 @@ fn final_root_loss_or_on_device_completion_never_reads_disabled_files() {
             reboot: !on_device,
             finish_on_device: on_device,
         });
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert_eq!(result.unwrap(), Outcome::Success);
         assert_eq!(state.lock().unwrap().requests.last().unwrap(), "status");
         assert_eq!(state.lock().unwrap().files, current(fixture()));
@@ -1421,7 +1424,7 @@ fn fresh_matching_unready_adapter_without_marker_reports_readiness_without_resta
         let mut bootstrap = status(2, Some(2), false);
         bootstrap.errors = errors;
         state.bootstrap.push_back(bootstrap);
-        let (state, result, _) = standard(state);
+        let (state, result, _) = run(state);
         assert!(result.is_err());
         assert_eq!(state.lock().unwrap().requests, ["status"]);
     }
@@ -1439,7 +1442,7 @@ fn fresh_marker_with_target_root_validates_dataset_then_restarts_without_writes(
             let mut bootstrap = status(2, reported, false);
             bootstrap.errors = vec![assisted_error()];
             state.bootstrap.push_back(bootstrap);
-            let (state, result, _) = standard(state);
+            let (state, result, _) = run(state);
             let s = state.lock().unwrap();
             assert!(s.requests.iter().any(|r| r == "list:/"));
             assert!(s.mutations.is_empty());
@@ -1484,7 +1487,7 @@ fn chunked_replacements_verify_scratch_move_and_destination_despite_lost_replies
                 reboot: false,
                 finish_on_device: false,
             });
-            let (state, result, _) = standard(state);
+            let (state, result, _) = run(state);
             assert_eq!(result.unwrap(), Outcome::Success, "{key}, after={after}");
             let s = state.lock().unwrap();
             assert!(s.faults.is_empty());
@@ -1511,11 +1514,11 @@ fn chunked_replacements_verify_scratch_move_and_destination_despite_lost_replies
 #[test]
 fn partial_large_scratch_files_are_not_source_records_on_fresh_resume() {
     let original = large_fixture();
-    let (complete, result, _) = standard(State::new(original.clone()));
+    let (complete, result, _) = run(State::new(original.clone()));
     result.unwrap();
     let prefixes = complete.lock().unwrap().mutations.clone();
     for files in prefixes {
-        let (state, result, _) = standard(State::new(files));
+        let (state, result, _) = run(State::new(files));
         assert_eq!(result.unwrap(), Outcome::Success);
         assert_eq!(state.lock().unwrap().files, current(original.clone()));
     }
@@ -1531,408 +1534,9 @@ fn scratch_readback_reconnect_rebuilds_temporary_data_cleaned_by_startup() {
         reboot: false,
         finish_on_device: false,
     });
-    let (state, result, _) = standard(state);
+    let (state, result, _) = run(state);
     assert_eq!(result.unwrap(), Outcome::Success);
     assert_eq!(state.lock().unwrap().files, current(large_fixture()));
-}
-
-fn invalid(reason: &str) -> migration::Error {
-    migration::Error {
-        reason: reason.into(),
-        outcome_unknown: false,
-    }
-}
-fn synthetic_source(s: &Snapshot) -> migration::Result<u32> {
-    match s.file("/format.pb") {
-        Some([id]) => Ok(u32::from(*id)),
-        _ => Err(invalid("invalid synthetic root")),
-    }
-}
-fn validate_one(s: &Snapshot) -> migration::Result<()> {
-    if s.file("/source").is_some()
-        || s.file("/left").is_some() && s.file("/right").is_some()
-        || s.file("/merged").is_some()
-    {
-        Ok(())
-    } else {
-        Err(invalid("source data is missing"))
-    }
-}
-fn validate_five(s: &Snapshot) -> migration::Result<()> {
-    if (s.file("/left").is_some() && s.file("/right").is_some() || s.file("/merged").is_some())
-        && s.file("/source").is_none()
-    {
-        Ok(())
-    } else {
-        Err(invalid("split data is missing"))
-    }
-}
-fn validate_ten(s: &Snapshot) -> migration::Result<()> {
-    if s.file("/merged").is_some()
-        && s.file("/source").is_none()
-        && s.file("/left").is_none()
-        && s.file("/right").is_none()
-    {
-        Ok(())
-    } else {
-        Err(invalid("merged data is missing"))
-    }
-}
-fn split(s: &Snapshot) -> migration::Result<Transformation> {
-    let bytes = if let Some(bytes) = s.file("/source").or_else(|| s.file("/merged")) {
-        bytes.to_vec()
-    } else {
-        [
-            s.file("/left").ok_or_else(|| invalid("missing left"))?,
-            s.file("/right").ok_or_else(|| invalid("missing right"))?,
-        ]
-        .concat()
-    };
-    let middle = bytes.len() / 2;
-    Ok(Transformation {
-        root: vec![5],
-        changes: vec![
-            Change::replace("/left", bytes[..middle].into()),
-            Change::replace("/right", bytes[middle..].into()),
-            Change::delete("/source"),
-        ],
-    })
-}
-fn merge(s: &Snapshot) -> migration::Result<Transformation> {
-    let bytes = if let Some(bytes) = s.file("/merged") {
-        bytes.to_vec()
-    } else {
-        [
-            s.file("/left").ok_or_else(|| invalid("missing left"))?,
-            s.file("/right").ok_or_else(|| invalid("missing right"))?,
-        ]
-        .concat()
-    };
-    Ok(Transformation {
-        root: vec![10],
-        changes: vec![
-            Change::replace("/merged", bytes),
-            Change::delete("/left"),
-            Change::delete("/right"),
-        ],
-    })
-}
-fn shortcut(s: &Snapshot) -> migration::Result<Transformation> {
-    let bytes = s
-        .file("/source")
-        .or_else(|| s.file("/merged"))
-        .ok_or_else(|| invalid("missing source"))?;
-    Ok(Transformation {
-        root: vec![10],
-        changes: vec![
-            Change::replace("/merged", bytes.into()),
-            Change::delete("/source"),
-        ],
-    })
-}
-fn graph(checkpoint: Checkpoint, direct: bool) -> Graph {
-    let mut edges = vec![
-        Edge {
-            from: 1,
-            to: 5,
-            checkpoint,
-            allocation_bound: synthetic_bound,
-            transform: split,
-        },
-        Edge {
-            from: 5,
-            to: 10,
-            checkpoint: Checkpoint::Immediate,
-            allocation_bound: synthetic_bound,
-            transform: merge,
-        },
-    ];
-    if direct {
-        edges.push(Edge {
-            from: 1,
-            to: 10,
-            checkpoint: Checkpoint::Immediate,
-            allocation_bound: synthetic_bound,
-            transform: shortcut,
-        });
-    }
-    Graph::new(
-        vec![
-            Format {
-                id: 1,
-                validate: validate_one,
-            },
-            Format {
-                id: 5,
-                validate: validate_five,
-            },
-            Format {
-                id: 10,
-                validate: validate_ten,
-            },
-        ],
-        edges,
-        synthetic_source,
-    )
-    .unwrap()
-}
-fn synthetic_bound(s: &Snapshot) -> migration::Result<usize> {
-    Ok(s.files().map(|(_, b)| b.len()).sum::<usize>() * 4 + 4096)
-}
-fn synthetic_state() -> State {
-    let mut s = State::new(Files::from([
-        ("/format.pb".into(), vec![1]),
-        ("/source".into(), b"split and merge payload".to_vec()),
-        ("/unknown".into(), b"keep".to_vec()),
-    ]));
-    s.target = 10;
-    s.startup();
-    s
-}
-#[test]
-fn graph_uses_deterministic_shortest_routes_with_gaps_and_shortcuts() {
-    let g = graph(Checkpoint::Immediate, true);
-    assert_eq!(
-        g.route(1, 10)
-            .unwrap()
-            .iter()
-            .map(|e| (e.from, e.to))
-            .collect::<Vec<_>>(),
-        [(1, 10)]
-    );
-    assert!(g.route(10, 1).is_err());
-    assert!(g.route(1, 8).is_err());
-    assert_eq!(
-        graph(Checkpoint::Immediate, false)
-            .route(1, 10)
-            .unwrap()
-            .len(),
-        2
-    );
-    let s = Arc::new(Mutex::new(synthetic_state()));
-    let (result, events) = run(&s, &g);
-    assert_eq!(result.unwrap(), Outcome::Success);
-    let checkpoints = events
-        .iter()
-        .filter_map(|e| match &e.event {
-            Some(ipc::migration_event::Event::Checkpoint(v)) => Some(v.committed_format),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(checkpoints, [10]);
-}
-
-#[test]
-fn intermediate_checkpoint_updates_source_progress_and_resumes_lost_root_ack() {
-    let graph = graph(Checkpoint::Immediate, false);
-    let mut state = synthetic_state();
-    state.faults.push_back(Fault {
-        key: "write:/format.pb:0".into(),
-        after: true,
-        reboot: true,
-        finish_on_device: false,
-    });
-    let state = Arc::new(Mutex::new(state));
-    let (result, events) = run(&state, &graph);
-    assert_eq!(result.unwrap(), Outcome::Success);
-    assert!(events.iter().any(|event| matches!(
-        &event.event,
-        Some(ipc::migration_event::Event::Progress(progress))
-            if progress.checkpoint_format == 10 && progress.source_format == 5
-    )));
-    let s = state.lock().unwrap();
-    assert!(s.faults.is_empty());
-    assert_eq!(s.files["/format.pb"], [10]);
-    assert_eq!(s.requests.iter().filter(|r| *r == "restart").count(), 1);
-}
-
-#[test]
-fn reconnect_rejects_a_changed_target_even_when_both_targets_are_supported() {
-    let graph = graph(Checkpoint::Immediate, false);
-    let mut state = synthetic_state();
-    state
-        .bootstrap
-        .extend([status(10, Some(1), false), status(5, Some(1), false)]);
-    state.faults.push_back(Fault {
-        key: "read:/format.pb:0".into(),
-        after: false,
-        reboot: false,
-        finish_on_device: false,
-    });
-    let state = Arc::new(Mutex::new(state));
-    let (result, _) = run(&state, &graph);
-    assert!(result.unwrap_err().reason.contains("target changed"));
-    let s = state.lock().unwrap();
-    assert_eq!(s.requests.last().unwrap(), "status");
-    assert!(s.mutations.is_empty());
-}
-
-#[test]
-fn split_merge_recovers_from_every_durable_prefix_with_immediate_or_proven_deferred_roots() {
-    for checkpoint in [Checkpoint::Immediate, Checkpoint::MayDefer] {
-        let g = graph(checkpoint, false);
-        let s = Arc::new(Mutex::new(synthetic_state()));
-        let (result, events) = run(&s, &g);
-        assert_eq!(result.unwrap(), Outcome::Success);
-        let checkpoints = events
-            .iter()
-            .filter_map(|e| match &e.event {
-                Some(ipc::migration_event::Event::Checkpoint(v)) => Some(v.committed_format),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            checkpoints,
-            if checkpoint == Checkpoint::Immediate {
-                vec![5, 10]
-            } else {
-                vec![10]
-            }
-        );
-        let expected = s.lock().unwrap().files.clone();
-        let prefixes = s.lock().unwrap().mutations.clone();
-        drop(s);
-        for files in prefixes {
-            let mut state = State::new(files);
-            state.target = 10;
-            state.startup();
-            let s = Arc::new(Mutex::new(state));
-            let (result, _) = run(&s, &g);
-            assert_eq!(result.unwrap(), Outcome::Success);
-            assert_eq!(s.lock().unwrap().files, expected);
-            assert_eq!(s.lock().unwrap().files["/unknown"], b"keep");
-        }
-    }
-}
-
-fn unsafe_split(s: &Snapshot) -> migration::Result<Transformation> {
-    let mut split = split(s)?;
-    split.changes.swap(0, 2);
-    Ok(split)
-}
-#[test]
-fn destructive_split_order_is_rejected_before_any_mutation() {
-    let g = Graph::new(
-        vec![
-            Format {
-                id: 1,
-                validate: validate_one,
-            },
-            Format {
-                id: 5,
-                validate: validate_five,
-            },
-        ],
-        vec![Edge {
-            from: 1,
-            to: 5,
-            checkpoint: Checkpoint::Immediate,
-            allocation_bound: synthetic_bound,
-            transform: unsafe_split,
-        }],
-        synthetic_source,
-    )
-    .unwrap();
-    let mut state = synthetic_state();
-    state.target = 5;
-    state.startup();
-    let s = Arc::new(Mutex::new(state));
-    let (result, _) = run(&s, &g);
-    assert!(result.is_err());
-    assert!(s.lock().unwrap().mutations.is_empty());
-}
-
-fn strict_split(s: &Snapshot) -> migration::Result<Transformation> {
-    if s.file("/merged").is_some() {
-        return Err(invalid("future representation needs a checkpoint"));
-    }
-    split(s)
-}
-#[test]
-fn a_deferrable_edge_keeps_its_checkpoint_when_composition_is_not_recoverable() {
-    let g = Graph::new(
-        vec![
-            Format {
-                id: 1,
-                validate: validate_one,
-            },
-            Format {
-                id: 5,
-                validate: validate_five,
-            },
-            Format {
-                id: 10,
-                validate: validate_ten,
-            },
-        ],
-        vec![
-            Edge {
-                from: 1,
-                to: 5,
-                checkpoint: Checkpoint::MayDefer,
-                allocation_bound: synthetic_bound,
-                transform: strict_split,
-            },
-            Edge {
-                from: 5,
-                to: 10,
-                checkpoint: Checkpoint::Immediate,
-                allocation_bound: synthetic_bound,
-                transform: merge,
-            },
-        ],
-        synthetic_source,
-    )
-    .unwrap();
-    let s = Arc::new(Mutex::new(synthetic_state()));
-    let (result, events) = run(&s, &g);
-    assert_eq!(result.unwrap(), Outcome::Success);
-    let checkpoints = events
-        .iter()
-        .filter_map(|e| match &e.event {
-            Some(ipc::migration_event::Event::Checkpoint(v)) => Some(v.committed_format),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(checkpoints, [5, 10]);
-}
-
-fn excessive_bound(_: &Snapshot) -> migration::Result<usize> {
-    Ok(p::STORAGE_MIGRATION_MAX_MEMORY_BYTES)
-}
-fn must_not_allocate(_: &Snapshot) -> migration::Result<Transformation> {
-    panic!("allocation must be rejected before transform runs")
-}
-#[test]
-fn transform_working_memory_is_bounded_before_calling_the_converter() {
-    let g = Graph::new(
-        vec![
-            Format {
-                id: 1,
-                validate: validate_one,
-            },
-            Format {
-                id: 5,
-                validate: validate_five,
-            },
-        ],
-        vec![Edge {
-            from: 1,
-            to: 5,
-            checkpoint: Checkpoint::Immediate,
-            allocation_bound: excessive_bound,
-            transform: must_not_allocate,
-        }],
-        synthetic_source,
-    )
-    .unwrap();
-    let mut state = synthetic_state();
-    state.target = 5;
-    state.startup();
-    let s = Arc::new(Mutex::new(state));
-    let (result, _) = run(&s, &g);
-    assert!(result.unwrap_err().reason.contains("RAM"));
-    assert!(s.lock().unwrap().mutations.is_empty());
 }
 
 #[test]
@@ -1949,7 +1553,7 @@ fn unsupported_protocol_stops_migration_at_bootstrap_and_after_reconnect() {
                 finish_on_device: false,
             });
         }
-        let (state, result, events) = standard(state);
+        let (state, result, events) = run(state);
         assert!(result.unwrap_err().reason.contains("Update Cordial"));
         let state = state.lock().unwrap();
         assert_eq!(state.opened.len(), open);

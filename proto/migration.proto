@@ -20,8 +20,9 @@ message MigrationControl {
 
 // Exactly one start per child. The CLI checks exact target schema support before any adapter
 // interaction except bootstrap status/close. Once host assistance is required and the target is
-// supported, it downloads all files into RAM, determines the source from /format.pb and validates
-// mixed files, then chooses a supported forward graph path to the target before any writes.
+// supported, it downloads all files into RAM, reads /format.pb to identify the source, validates
+// mixed format-1 and format-2 files, and converts storage format 1 to 2 entirely in RAM before
+// writing. If /format.pb already declares format 2, it validates the dataset and skips file writes.
 // All source files and conversion output stay in RAM, with no host files or backups. Before
 // download/allocation, check at most 16,384 inventory files and a checked total <= 64 MiB of input,
 // independent of adapter capacity. Budget input + output + working allocations within 256 MiB.

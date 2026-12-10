@@ -1,11 +1,11 @@
 use super::{
-    Change, Error, Graph, Outcome, Result, Snapshot,
-    graph::{self, Contents, ROOT, SCRATCH},
+    Error, Outcome, Result, check_target,
+    plan::{ROOT, SCRATCH, Snapshot, limit, memory, plan, valid_path},
 };
 use crate::{Error as ClientError, protocol as p};
 use p::{migration as ipc, request::Command, response};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -34,7 +34,6 @@ pub trait Discovery {
 /// selects the source format; informational status formats do not control migration or success.
 pub fn migrate_with<D: Discovery>(
     discovery: &mut D,
-    graph: &Graph,
     adapter_id: &str,
     port_hint: Option<&str>,
     cancelled: &AtomicBool,
@@ -42,7 +41,6 @@ pub fn migrate_with<D: Discovery>(
 ) -> Result<Outcome> {
     let mut worker = Worker {
         discovery,
-        graph,
         adapter_id,
         port_hint,
         cancelled,
@@ -88,7 +86,6 @@ pub fn migrate_with<D: Discovery>(
 
 struct Worker<'a, D: Discovery, F: FnMut(ipc::MigrationEvent)> {
     discovery: &'a mut D,
-    graph: &'a Graph,
     adapter_id: &'a str,
     port_hint: Option<&'a str>,
     cancelled: &'a AtomicBool,
@@ -170,13 +167,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                         Ok(Some(response::Result::Status(status)))
                             if status.id.eq_ignore_ascii_case(self.adapter_id) =>
                         {
-                            let target = self.graph.check_target(&status)?;
-                            if self.target.is_some_and(|previous| previous != target) {
-                                return Err(Error::new(
-                                    "adapter storage target changed during migration",
-                                ));
-                            }
-                            self.target = Some(target);
+                            self.target = Some(check_target(&status)?);
                             // The marker allows nothing else. Normal startup may carry warnings.
                             let assisted = status.errors.iter().any(assisted_error);
                             if status.errors.iter().any(|e| {
@@ -264,39 +255,32 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
         }
         let snapshot = self.download()?;
         self.progress(ipc::MigrationPhase::Convert, "", 0, 0);
-        let (source, stages) = self.graph.plan(&snapshot, self.target.unwrap())?;
-        self.source = source;
-        let mut durable = snapshot.entries;
-        // Every transformation, recovery proof, allocation bound, and path is settled before here.
-        for stage in stages {
-            self.checkpoint = stage.target;
-            for change in stage.changes {
-                match change {
-                    Change::Replace { path, bytes } => {
-                        let old = file_value(&durable, &path);
-                        self.install(&path, &bytes, old)?;
-                        durable.insert(path, Contents::File(bytes));
-                    }
-                    Change::Delete { path } => {
-                        self.delete(&path, file_value(&durable, &path))?;
-                        durable.remove(&path);
-                    }
-                }
+        if let Some(conversion) = plan(&snapshot)? {
+            self.source = 1;
+            self.checkpoint = 2;
+            for (path, bytes) in conversion.replacements {
+                self.install(&path, &bytes, snapshot.file(&path))?;
             }
-            // Scratch is excluded from conversion but must be absent before root commit.
+            for path in conversion.deletions {
+                self.delete(&path, snapshot.file(&path))?;
+            }
             self.delete(SCRATCH, None)?;
-            self.progress(ipc::MigrationPhase::Checkpoint, ROOT, 0, stage.root.len());
-            self.install(ROOT, &stage.root, file_value(&durable, ROOT))?;
-            durable.insert(ROOT.into(), Contents::File(stage.root));
+            self.progress(
+                ipc::MigrationPhase::Checkpoint,
+                ROOT,
+                0,
+                conversion.root.len(),
+            );
+            self.install(ROOT, &conversion.root, snapshot.file(ROOT))?;
             self.emit(ipc::migration_event::Event::Checkpoint(
                 ipc::MigrationCheckpoint {
-                    committed_format: stage.target,
-                    target_format: self.target.unwrap(),
+                    committed_format: 2,
+                    target_format: 2,
                 },
             ));
-            self.source = stage.target;
         }
-        drop(durable);
+        self.source = 2;
+        drop(snapshot);
         self.restart()
     }
     fn restart(&mut self) -> Result<()> {
@@ -346,7 +330,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                     return Err(Error::new("directory entries are invalid or unordered"));
                 }
                 let path = format!("{}/{}", directory.trim_end_matches('/'), entry.name);
-                graph::valid_path(&path)?;
+                valid_path(&path)?;
                 previous = Some(entry.name);
                 if !seen.insert(path.clone()) || seen.len() > 2 * p::STORAGE_MIGRATION_MAX_FILES {
                     return Err(Error::new("too many or duplicate dataset entries"));
@@ -359,18 +343,18 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                     // is never downloaded, decoded, or included in the input-byte budget.
                     continue;
                 }
-                let size = usize::try_from(entry.size).map_err(|_| graph::limit())?;
+                let size = usize::try_from(entry.size).map_err(|_| limit())?;
                 if entry.directory {
                     directories.push(path.clone());
                 } else {
-                    files = files.checked_add(1).ok_or_else(graph::limit)?;
-                    total = total.checked_add(size).ok_or_else(graph::limit)?;
+                    files = files.checked_add(1).ok_or_else(limit)?;
+                    total = total.checked_add(size).ok_or_else(limit)?;
                     if files > p::STORAGE_MIGRATION_MAX_FILES
                         || total > p::STORAGE_MIGRATION_MAX_INPUT_BYTES
                     {
                         return Err(Error::new("migration input exceeds the file or byte limit"));
                     }
-                    graph::memory(total, 0)?;
+                    memory(total, 0)?;
                 }
                 entries.push((path, entry.directory, size));
             }
@@ -383,7 +367,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
             .iter()
             .filter(|(_, dir, _)| !dir)
             .try_fold(0usize, |n, (_, _, size)| n.checked_add(*size))
-            .ok_or_else(graph::limit)?;
+            .ok_or_else(limit)?;
         let mut snapshot = Snapshot::default();
         let mut completed = 0usize;
         for (path, directory, size) in inventory {
@@ -396,15 +380,9 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
             if path == SCRATCH {
                 continue;
             }
-            graph::memory(
-                snapshot
-                    .memory()?
-                    .checked_add(size)
-                    .ok_or_else(graph::limit)?,
-                0,
-            )?;
+            memory(snapshot.memory()?.checked_add(size).ok_or_else(limit)?, 0)?;
             let mut bytes = Vec::new();
-            bytes.try_reserve_exact(size).map_err(|_| graph::limit())?;
+            bytes.try_reserve_exact(size).map_err(|_| limit())?;
             loop {
                 let data = self
                     .read(&path, bytes.len(), Some(size))?
@@ -413,9 +391,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                     break;
                 }
                 bytes.extend_from_slice(&data.data);
-                completed = completed
-                    .checked_add(data.data.len())
-                    .ok_or_else(graph::limit)?;
+                completed = completed.checked_add(data.data.len()).ok_or_else(limit)?;
                 self.progress(ipc::MigrationPhase::Download, &path, completed, total);
             }
             snapshot.insert(path, bytes)?;
@@ -441,7 +417,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
         let Some(response::Result::File(data)) = result else {
             return Err(Error::new("invalid file read response"));
         };
-        let reported = usize::try_from(data.size).map_err(|_| graph::limit())?;
+        let reported = usize::try_from(data.size).map_err(|_| limit())?;
         if data.path != path
             || data.offset != offset as u64
             || size.is_some_and(|s| reported != s)
@@ -587,12 +563,6 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                 return Err(Error::new("file deletion readback mismatch"));
             }
         }
-    }
-}
-fn file_value<'a>(entries: &'a BTreeMap<String, Contents>, path: &str) -> Option<&'a [u8]> {
-    match entries.get(path) {
-        Some(Contents::File(bytes)) => Some(bytes),
-        _ => None,
     }
 }
 fn assisted_error(error: &p::Error) -> bool {
@@ -755,7 +725,6 @@ pub fn migrate_with_backend(
 ) -> Result<Outcome> {
     migrate_with(
         &mut SerialDiscovery { connect, ports },
-        &Graph::standard(),
         adapter_id,
         port_hint,
         cancelled,

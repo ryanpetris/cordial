@@ -1,11 +1,10 @@
 //! RAM-only assisted migration. Callers exclusively own all adapter connections until this
 //! worker returns success or acknowledges explicit cancellation; failure does not release that
 //! ownership. The engine never reads or writes the host filesystem.
-mod graph;
+mod plan;
 pub(crate) mod wire;
 mod worker;
 
-pub use graph::{Change, Checkpoint, Edge, Format, Graph, Snapshot, Transformation};
 pub use worker::{AdapterPort, Discovery, Transport, migrate_with};
 #[cfg(feature = "serialport")]
 pub use worker::{migrate, migrate_with_backend};
@@ -46,7 +45,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Run this on bootstrap status before issuing any other adapter commands. A supported target
 /// does not establish a known committed format, valid storage, or readiness.
 pub fn check_target(status: &p::Status) -> Result<u32> {
-    Graph::standard().check_target(status)
+    let target = status
+        .information
+        .as_ref()
+        .and_then(|s| s.target_storage_format)
+        .ok_or_else(|| Error::new("missing storage target requires an updated client"))?;
+    if target != 2 {
+        return Err(Error::new(format!(
+            "storage target {target} requires an updated client"
+        )));
+    }
+    Ok(target)
 }
 
 fn storage_error(error: cordial_core::storage::Error) -> Error {
