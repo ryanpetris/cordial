@@ -616,7 +616,7 @@ fn device_error(error: &p::Error) -> Error {
     let words = match (error.code(), error.reason()) {
         (C::NotFound, _) => "the adapter couldn't find a migration file",
         (C::StorageFailed, _) => "the adapter couldn't read or write its saved data",
-        (C::StorageFull, _) => "the adapter's storage is full",
+        (C::StorageFull, _) | (C::NoCapacity, R::Storage) => "the adapter's storage is full",
         (C::StorageMigrationRequired, _) => "the adapter's saved data must be migrated",
         (C::NotReady, R::Radio) => "the adapter's Bluetooth radio isn't ready",
         (C::NotReady, R::Storage) => "the adapter's storage isn't ready",

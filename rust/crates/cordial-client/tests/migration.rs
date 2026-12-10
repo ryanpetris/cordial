@@ -1507,6 +1507,7 @@ fn large_fixture() -> Files {
 #[test]
 fn failed_acknowledgements_stop_the_scratch_write_or_restart_and_report_the_outcome() {
     let invalid = "the adapter returned an invalid acknowledgement";
+    let full = cordial_core::files::failure(cordial_core::storage::Error::Full, true);
     let storage_error = p::Error {
         outcome: p::ErrorOutcome::Unknown.into(),
         related: vec![p::Error {
@@ -1531,6 +1532,13 @@ fn failed_acknowledgements_stop_the_scratch_write_or_restart_and_report_the_outc
                     result: Some(response::Result::Error(storage_failure())),
                 }),
                 STORAGE_FAILED,
+                false,
+            ),
+            (
+                Ok(p::Response {
+                    result: Some(response::Result::Error(full.clone())),
+                }),
+                "the adapter's storage is full",
                 false,
             ),
             (
