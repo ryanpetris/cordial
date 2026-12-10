@@ -799,54 +799,16 @@ class Smoke:
 
         choose("CONNECTIONS settings", "Connections", "Settings", "Settings",
                control="Connections", icon=True)
-        for title in ("Start at Login", "Always Show Tray Icon", "Low Battery"):
-            choose(title, title, "Settings", "Settings", control=title)
-        choose("battery level", "Low Battery Level", "Settings", "Settings",
-               control="Low Battery Level")
-        choose("platform smoke", "Platform", "Smoke Adapter", "Smoke Adapter",
-               control="Platform")
-        choose("bluetooth le adapter 2", "Bluetooth LE", "Example Adapter 2",
-               "Example Adapter 2", control="Bluetooth LE")
-        for title in ("VIA", "Vial"):
-            choose(title + " smoke", title, "Smoke Adapter", "Smoke Adapter",
-                   control=title + " Profile", subpage="Profiles")
-        for query, adapter in (("typing smoke", "Smoke Adapter"),
-                               ("typing adapter 2", "Example Adapter 2")):
-            choose(query, "Typing", adapter, adapter, control="Typing",
-                   subpage="Profiles", keyboard="entry")
-        choose("example profile 11 smoke", "Example Profile 11", "Smoke Adapter",
-               "Smoke Adapter", control="Example Profile 11", subpage="Profiles")
+        choose("overview", "Overview", "", "Overview", keyboard="row")
         choose("typing keys adapter 2", "Typing",
                "Example Keys Wireless \N{MIDDLE DOT} Example Adapter 2", "Example Keys Wireless",
-               control="Typing", subpage="Profiles", occurrence=0)
-        choose("reverse vertical mouse", "Reverse Vertical Scrolling", "Example Mouse",
-               "Example Mouse", control="Reverse Vertical Scrolling")
-        choose("block connections mouse", "Block Connections", "Example Mouse",
-               "Example Mouse", control="Block Connections")
-        choose("pointer sensitivity trackball", "Pointer Sensitivity", "Example Trackball",
-               "Example Trackball", control="Pointer Sensitivity")
-        choose("battery mouse", "Battery", "Example Mouse", "Example Mouse", control="Battery")
-        choose("ratchets per rotation mouse", "Ratchets per Rotation", "Example Mouse",
-               "Example Mouse", control="Ratchets per Rotation")
-        choose("firmware smoke", "Firmware", "Smoke Adapter", "Smoke Adapter", control="Firmware")
-        for transport in ("Bluetooth Classic", "Bluetooth LE"):
-            choose("active devices smoke", "Active Devices",
-                   f"Smoke Adapter \N{MIDDLE DOT} {transport}", "Smoke Adapter",
-                   control="Active Devices", group=transport)
-        choose("device id mouse", "Device ID", "Example Mouse", "Example Mouse",
-               control="Device ID", subpage="Diagnostics")
-        choose("identifiers mouse", "Identifiers", "Example Mouse", "Example Mouse",
-               control="Device ID", subpage="Diagnostics")
+               control="Typing", subpage="Profiles", occurrence=0, keyboard="entry")
+        choose("active devices smoke", "Active Devices", "Smoke Adapter \N{MIDDLE DOT} Bluetooth LE",
+               "Smoke Adapter", control="Active Devices", group="Bluetooth LE")
+        choose("identifiers smoke", "Identifiers", "Smoke Adapter", "Smoke Adapter",
+               control="Adapter ID", subpage="Diagnostics")
         self.ui.dump("search-information")
         self.ui.screenshot("search-information")
-        choose("overview", "Overview", "", "Overview", keyboard="row")
-        choose("settings", "Settings", "", "Settings", keyboard="entry")
-        choose("example adapter 2", "Example Adapter 2", "", "Example Adapter 2")
-        choose("trackball", "Example Trackball", "Example Adapter 2", "Example Trackball")
-        choose("profiles mouse", "Profiles", "Example Mouse", "Example Mouse",
-               subpage="Profiles")
-        choose("diagnostics smoke", "Diagnostics", "Smoke Adapter", "Smoke Adapter",
-               subpage="Diagnostics")
         open_search("cordial-no-matching-setting")
         self.ui.expect("No Results Found")
         self.ui.expect("Try a different search")
@@ -2184,7 +2146,8 @@ class Smoke:
     def delayed_settings(self):
         self.quit()
         self.ui.x11.close()
-        self.env["CORDIAL_SIM_WRITE_DELAY_MS"] = "800"
+        # Keep the write pending while AT-SPI checks the edited controls and their feedback.
+        self.env["CORDIAL_SIM_WRITE_DELAY_MS"] = "2000"
         self.ui = Desktop(self.launch(), self.output)
         self.ui.expect("Example Adapter 1")
         self.ui.expect("Example Trackball")
@@ -2305,8 +2268,9 @@ class Smoke:
             window = window.parent
         if window is None or window.name != "Cordial":
             raise AssertionError("Quit progress has no separate Cordial window")
+        pending = self.ui.nodes(window)
         for name in ("Continue Editing", "Quit Anyway"):
-            if self.ui.matches(name, BUTTONS):
+            if self.ui.matches(name, BUTTONS, nodes=pending):
                 raise AssertionError(f"Pending Quit exposes {name}")
         self.ui.dump(self.stage + "-pending")
         self.ui.screenshot(self.stage + "-pending")
@@ -2317,7 +2281,6 @@ class Smoke:
         self.env["CORDIAL_SIM_WRITE_DELAY_MS"] = "2000"
         self.env["CORDIAL_SIM_FAIL_SETTINGS_ONCE"] = "1"
         self.ui = Desktop(self.launch(), self.output)
-        self.env["CORDIAL_SIM_WRITE_DELAY_MS"] = "800"
         self.env["CORDIAL_SIM_FAIL_SETTINGS_ONCE"] = "0"
         self.ui.expect("Example Adapter 1")
         self.ui.expect("Example Trackball")

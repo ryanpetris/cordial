@@ -433,6 +433,13 @@ mod tests {
             .collect()
     }
 
+    fn target(index: &[Hit], title: &str, context: &str) -> Option<Target> {
+        find(index, &format!("{title} {context}"))
+            .into_iter()
+            .find(|h| h.title == title && h.context == context)
+            .map(|h| h.target)
+    }
+
     #[test]
     fn finds_every_word_in_the_title_or_context() {
         let index = [
@@ -500,19 +507,71 @@ mod tests {
     fn finds_an_adapters_configuration_interfaces() {
         when_ready(&crate::sim::Desktop::new(1), |app, id| {
             let name = &app.adapter(id).unwrap().name;
-            let hits = find(&index(app), &format!("vial {name}"));
-            assert_eq!(
-                hits.first().map(|h| (h.title.as_str(), &h.target)),
-                Some((
-                    "Vial",
-                    &Target {
-                        page: Some(Page::Adapter(id.to_owned())),
-                        tab: Tab::Profiles,
-                        row: Some(Row::Name(interface_row(ConfigurationInterface::Vial))),
-                    }
-                ))
-            );
-            assert!(find(&index(app), "via").iter().any(|h| h.title == "VIA"));
+            let index = index(app);
+            for (title, interface) in [
+                ("VIA", ConfigurationInterface::Via),
+                ("Vial", ConfigurationInterface::Vial),
+            ] {
+                assert_eq!(
+                    find(&index, &format!("{title} {name}"))
+                        .first()
+                        .map(|hit| (hit.title.as_str(), &hit.target)),
+                    Some((
+                        title,
+                        &Target {
+                            page: Some(Page::Adapter(id.to_owned())),
+                            tab: Tab::Profiles,
+                            row: Some(Row::Name(interface_row(interface))),
+                        }
+                    )),
+                    "{title}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn finds_navigation_targets() {
+        when_ready(&crate::sim::Desktop::new(1), |app, id| {
+            let name = app.adapter(id).unwrap().name.as_str();
+            let mouse = app.device(id, 1).unwrap();
+            let index = index(app);
+            let adapter = Some(Page::Adapter(id.to_owned()));
+            let device = Some(mouse.page());
+            for (title, context, page, tab) in [
+                ("Settings", "", None, Tab::Details),
+                (name, "", adapter.clone(), Tab::Details),
+                (&mouse.name, name, device.clone(), Tab::Details),
+                ("Profiles", &mouse.name, device, Tab::Profiles),
+                ("Diagnostics", name, adapter, Tab::Diagnostics),
+            ] {
+                assert_eq!(
+                    target(&index, title, context),
+                    Some(Target {
+                        page,
+                        tab,
+                        row: None,
+                    }),
+                    "{title} in {context}"
+                );
+            }
+            for title in [
+                "Start at Login",
+                "Always Show Tray Icon",
+                "Low Battery",
+                "Low Battery Level",
+                "Connections",
+            ] {
+                assert_eq!(
+                    target(&index, title, "Settings"),
+                    Some(Target {
+                        page: None,
+                        tab: Tab::Details,
+                        row: Some(Row::Title(title.to_owned())),
+                    }),
+                    "{title}"
+                );
+            }
         });
     }
 
@@ -609,12 +668,7 @@ mod tests {
         when_ready(&crate::sim::Desktop::new(1), |app, id| {
             let name = &app.adapter(id).unwrap().name;
             let mouse = app.device(id, 1).unwrap();
-            let target = |query: &str, title: &str, context: &str| {
-                find(&index(app), query)
-                    .into_iter()
-                    .find(|h| h.title == title && h.context == context)
-                    .map(|h| h.target)
-            };
+            let index = index(app);
             let at = |page: Page, tab, row: Row| {
                 Some(Target {
                     page: Some(page),
@@ -623,22 +677,28 @@ mod tests {
                 })
             };
             let adapter = Page::Adapter(id.to_owned());
+            for (title, context, page, tab) in [
+                ("Platform", name, adapter.clone(), Tab::Details),
+                ("Bluetooth LE", name, adapter.clone(), Tab::Details),
+                ("Firmware", name, adapter.clone(), Tab::Details),
+                ("Battery", &mouse.name, mouse.page(), Tab::Details),
+                ("Block Connections", &mouse.name, mouse.page(), Tab::Details),
+                ("Device ID", &mouse.name, mouse.page(), Tab::Diagnostics),
+            ] {
+                assert_eq!(
+                    target(&index, title, context),
+                    at(page, tab, Row::Title(title.into())),
+                    "{title} in {context}"
+                );
+            }
             assert_eq!(
-                target("battery", "Battery", &mouse.name),
-                at(mouse.page(), Tab::Details, Row::Title("Battery".into()))
-            );
-            assert_eq!(
-                target("firmware", "Firmware", name),
-                at(adapter.clone(), Tab::Details, Row::Title("Firmware".into()))
-            );
-            assert_eq!(
-                target("adapter id", "Adapter ID", name),
+                target(&index, "Adapter ID", name),
                 at(adapter, Tab::Diagnostics, Row::Title("Adapter ID".into())),
                 "a ready adapter is identified by its ID, as its handshake's serial number shows \
                  only while the adapter is refused"
             );
             assert_eq!(
-                target("identifiers", "Identifiers", &mouse.name),
+                target(&index, "Identifiers", &mouse.name),
                 at(
                     mouse.page(),
                     Tab::Diagnostics,
@@ -646,12 +706,10 @@ mod tests {
                 )
             );
             assert!(
-                !find(&index(app), "status")
-                    .iter()
-                    .any(|h| h.title == "Status"),
+                !find(&index, "status").iter().any(|h| h.title == "Status"),
                 "a fact named only by its group is found through the group"
             );
-            assert!(find(&index(app), "72").is_empty(), "values aren't searched");
+            assert!(find(&index, "72").is_empty(), "values aren't searched");
         });
     }
 
