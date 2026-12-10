@@ -213,7 +213,7 @@ struct State {
     requests: Vec<String>,
     mutations: Vec<Files>,
     faults: VecDeque<Fault>,
-    invalid_ack: Option<(&'static str, cordial_client::Result<p::Response>)>,
+    reply_override: Option<(usize, &'static str, cordial_client::Result<p::Response>)>,
     fault_min_mutations: usize,
     cancel_at: Option<usize>,
     cancel: Arc<AtomicBool>,
@@ -241,7 +241,7 @@ impl State {
             requests: vec![],
             mutations: vec![],
             faults: VecDeque::new(),
-            invalid_ack: None,
+            reply_override: None,
             fault_min_mutations: 0,
             cancel_at: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -493,7 +493,11 @@ impl Transport for Session {
             }
             return Err(ClientError::Closed);
         }
-        if let Some((_, reply)) = s.invalid_ack.take_if(|(command, _)| *command == key) {
+        let opened = s.opened.len();
+        if let Some((_, _, reply)) = s
+            .reply_override
+            .take_if(|(open, command, _)| *open == opened && *command == key)
+        {
             return reply;
         }
         Ok(p::Response { result })
@@ -1062,6 +1066,31 @@ fn status_failure_after_a_lost_write_or_restart_keeps_the_outcome_unknown() {
 }
 
 #[test]
+fn invalid_bootstrap_status_is_not_retried() {
+    for open in [1, 2] {
+        for reply in [ClientError::Protocol, ClientError::UnexpectedResponse] {
+            let mut state = State::new(fixture());
+            state.reply_override = Some((open, "status", Err(reply)));
+            if open == 2 {
+                state.faults.push_back(Fault {
+                    key: "write:/adapter.pb:0".into(),
+                    after: true,
+                    reboot: false,
+                    finish_on_device: false,
+                });
+            }
+            let (state, result, _) = run(state);
+            let error = result.unwrap_err();
+            assert_eq!(error.reason, "adapter returned an invalid bootstrap status");
+            assert_eq!(error.outcome_unknown, open == 2);
+            let state = state.lock().unwrap();
+            assert_eq!(state.opened.len(), open);
+            assert_eq!(state.requests.last().unwrap(), "status");
+        }
+    }
+}
+
+#[test]
 fn restart_waits_through_normal_startup_without_issuing_file_commands() {
     let mut state = State::new(fixture());
     state.bootstrap.extend([
@@ -1476,28 +1505,55 @@ fn large_fixture() -> Files {
 }
 
 #[test]
-fn invalid_acknowledgements_stop_the_scratch_write_or_restart_with_an_unknown_outcome() {
+fn failed_acknowledgements_stop_the_scratch_write_or_restart_and_report_the_outcome() {
+    let invalid = "the adapter returned an invalid acknowledgement";
+    let storage_error = p::Error {
+        outcome: p::ErrorOutcome::Unknown.into(),
+        related: vec![p::Error {
+            code: p::ErrorCode::StorageFull.into(),
+            ..storage_failure()
+        }],
+        ..storage_failure()
+    };
+    let storage_reason = format!("{STORAGE_FAILED}; also the adapter's storage is full");
     for command in ["write:/.file-upload:0", "restart"] {
-        for reply in [
-            Err(ClientError::Protocol),
-            Ok(p::Response {
-                result: Some(response::Result::Status(p::Status::default())),
-            }),
+        for (reply, reason, unknown) in [
+            (Err(ClientError::Protocol), invalid, true),
+            (
+                Ok(p::Response {
+                    result: Some(response::Result::Status(p::Status::default())),
+                }),
+                invalid,
+                true,
+            ),
+            (
+                Ok(p::Response {
+                    result: Some(response::Result::Error(storage_failure())),
+                }),
+                STORAGE_FAILED,
+                false,
+            ),
+            (
+                Ok(p::Response {
+                    result: Some(response::Result::Error(storage_error.clone())),
+                }),
+                storage_reason.as_str(),
+                true,
+            ),
         ] {
             let mut state = State::new(large_fixture());
-            state.invalid_ack = Some((command, reply));
+            state.reply_override = Some((1, command, reply));
             let (state, result, events) = run(state);
             let error = result.unwrap_err();
-            assert!(error.outcome_unknown);
-            assert_eq!(
-                error.reason,
-                "the adapter returned an invalid acknowledgement"
-            );
+            assert_eq!(error.outcome_unknown, unknown);
+            assert_eq!(error.reason, reason);
             assert!(matches!(
                 &events.last().unwrap().event,
-                Some(ipc::migration_event::Event::Failure(failure)) if failure.outcome_unknown
+                Some(ipc::migration_event::Event::Failure(failure))
+                    if failure.reason == reason && failure.outcome_unknown == unknown
             ));
             let state = state.lock().unwrap();
+            assert_eq!(state.opened.len(), 1);
             assert_eq!(state.requests.iter().filter(|r| *r == command).count(), 1);
             assert_eq!(state.requests.last().unwrap(), command);
         }

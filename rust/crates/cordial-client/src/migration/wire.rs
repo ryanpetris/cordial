@@ -91,23 +91,42 @@ pub(crate) fn check_file_lists(
     Ok(())
 }
 
-/// Migration skips events and bounds the results it decodes. A write acknowledgement
-/// requires an empty Response. Extension fields alone cannot confirm a write.
-pub(crate) fn migration_response(bytes: &[u8]) -> Result<bool, ()> {
+fn final_response(mut bytes: &[u8]) -> Result<Option<&[u8]>, ()> {
+    let mut response = None;
+    while !bytes.is_empty() {
+        let start = bytes;
+        let (tag, wire) = decode_key(&mut bytes).map_err(|_| ())?;
+        match tag {
+            1 | 2 => {
+                if wire != WireType::LengthDelimited || length_delimited(&mut bytes).is_none() {
+                    return Err(());
+                }
+                if tag == 1 {
+                    response.get_or_insert(start);
+                } else {
+                    response = None;
+                }
+            }
+            _ => skip_field(wire, tag, &mut bytes, DecodeContext::default()).map_err(|_| ())?,
+        }
+    }
+    Ok(response)
+}
+
+/// Returns the final run of matching response fields for Prost to merge without decoding
+/// events or superseded responses. An acknowledgement requires an empty Response.
+pub(crate) fn migration_response(bytes: &[u8]) -> Result<Option<&[u8]>, ()> {
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(());
     }
-    let mut response_seen = false;
-    let mut event_seen = false;
+    let Some(bytes) = final_response(bytes)? else {
+        return Ok(None);
+    };
     let mut response_has_fields = false;
     let mut result_seen = false;
     let mut nonlist_bytes = 0usize;
     fields(bytes, |tag, response| {
-        if tag == 2 {
-            event_seen = true;
-        }
         if tag == 1 {
-            response_seen = true;
             response_has_fields |= !response.is_empty();
             fields(response, |tag, value| {
                 match tag {
@@ -132,7 +151,7 @@ pub(crate) fn migration_response(bytes: &[u8]) -> Result<bool, ()> {
     if response_has_fields && !result_seen {
         return Err(());
     }
-    Ok(response_seen && !event_seen)
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]
@@ -199,7 +218,7 @@ mod tests {
     fn unsolicited_events_are_skipped_without_decoding_their_payloads() {
         let mut bytes = vec![];
         prost::encoding::bytes::encode(2, &vec![0xff; 100_000], &mut bytes);
-        assert_eq!(migration_response(&bytes), Ok(false));
-        assert_eq!(migration_response(&[0x0a, 0]), Ok(true));
+        assert_eq!(migration_response(&bytes), Ok(None));
+        assert_eq!(migration_response(&[0x0a, 0]), Ok(Some(&[0x0a, 0][..])));
     }
 }

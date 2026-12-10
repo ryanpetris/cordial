@@ -877,31 +877,31 @@ fn read_loop<R: Read>(shared: &Shared, mut reader: R, mut handler: impl FnMut(Re
                 decoder = Decoder::new(Some(MAX_RECEIVED_FRAME_BYTES));
                 continue;
             }
-            if shared.migration_limits.load(Ordering::Acquire)
-                && let Ok(bytes) = frame.as_ref()
-            {
-                match crate::migration::wire::migration_response(bytes) {
-                    Ok(false) => continue,
+            let Ok(mut bytes) = frame else {
+                failed = Some(Error::Protocol);
+                break;
+            };
+            if shared.migration_limits.load(Ordering::Acquire) {
+                bytes = match crate::migration::wire::migration_response(bytes) {
+                    Ok(Some(response)) => response,
+                    Ok(None) => continue,
                     Err(()) => {
                         failed = Some(Error::Protocol);
                         break;
                     }
-                    Ok(true) => {}
+                };
+                if crate::migration::wire::check_file_lists(bytes, || {
+                    let state = shared.state.lock().unwrap();
+                    matches!(
+                        state.pending.front().and_then(|(request, ..)| request.command.as_ref()),
+                        Some(Command::ListFiles(list)) if list.path == "/"
+                    )
+                }).is_err() {
+                    failed = Some(Error::Protocol);
+                    break;
                 }
             }
-            let message = frame.ok().and_then(|frame| {
-                if shared.migration_limits.load(Ordering::Acquire) {
-                    crate::migration::wire::check_file_lists(frame, || {
-                        let state = shared.state.lock().unwrap();
-                        matches!(
-                            state.pending.front().and_then(|(request, ..)| request.command.as_ref()),
-                            Some(Command::ListFiles(list)) if list.path == "/"
-                        )
-                    }).ok()?;
-                }
-                p::Message::decode(frame).ok()
-            });
-            let Some(message) = message else {
+            let Ok(message) = p::Message::decode(bytes) else {
                 failed = Some(Error::Protocol);
                 break;
             };
@@ -1266,23 +1266,77 @@ mod tests {
     }
 
     fn migration_reply(command: Command, envelopes: &[Vec<u8>]) -> Result<p::Response> {
+        let mut message = Vec::new();
+        for envelope in envelopes {
+            prost::encoding::bytes::encode(1, envelope, &mut message);
+        }
+        migration_reply_frames(command, &[&message])
+    }
+
+    fn migration_reply_frames(command: Command, messages: &[&[u8]]) -> Result<p::Response> {
         let (connection, responses, writes) = connection();
         connection.set_timeout(Some(DEADLINE));
         thread::scope(|scope| {
             let request =
                 scope.spawn(|| connection.migration_request(command, &AtomicBool::new(false)));
             writes.recv_timeout(DEADLINE).unwrap();
-            let mut message = Vec::new();
-            for envelope in envelopes {
-                prost::encoding::bytes::encode(1, envelope, &mut message);
-            }
             let mut bytes = Vec::new();
-            frame::encode_bytes(&message, &mut bytes);
+            for message in messages {
+                frame::encode_bytes(message, &mut bytes);
+            }
             for chunk in bytes.chunks(4096) {
                 responses.send(chunk.to_vec()).unwrap();
             }
             request.join().unwrap()
         })
+    }
+
+    #[test]
+    fn migration_skips_events_and_merges_the_final_response_run() {
+        // A device list followed by an opaque event must not answer the request.
+        let event = [0x0a, 2, 0x1a, 0, 0x12, 1, 0xff];
+        let mut reply = event.to_vec();
+        for payload in [
+            p::Status {
+                ready: true,
+                ..Default::default()
+            },
+            p::Status {
+                name: "adapter".into(),
+                ..Default::default()
+            },
+        ] {
+            let response = p::Response {
+                result: Some(response::Result::Status(payload)),
+            };
+            prost::encoding::bytes::encode(1, &response.encode_to_vec(), &mut reply);
+            prost::encoding::bytes::encode(100, &vec![0xff], &mut reply);
+        }
+        assert_eq!(
+            migration_reply_frames(
+                Command::GetStatus(p::GetStatus {}),
+                &[&[0x7a, 0], &event, &reply],
+            )
+            .unwrap(),
+            p::Response {
+                result: Some(response::Result::Status(p::Status {
+                    ready: true,
+                    name: "adapter".into(),
+                    ..Default::default()
+                })),
+            },
+        );
+    }
+
+    #[test]
+    fn migration_rejects_a_response_with_the_wrong_wire_type() {
+        assert!(matches!(
+            migration_reply_frames(
+                Command::WriteFile(p::WriteFile::default()),
+                &[&[0x08, 0, 0x12, 0]],
+            ),
+            Err(Error::Protocol),
+        ));
     }
 
     #[test]
@@ -1341,6 +1395,11 @@ mod tests {
         let write = Command::WriteFile(p::WriteFile::default());
         assert_eq!(
             migration_reply(write.clone(), &[vec![]]).unwrap(),
+            p::Response::default()
+        );
+        assert_eq!(
+            migration_reply_frames(write.clone(), &[&[0x0a, 2, 0x7a, 0, 0x12, 0, 0x0a, 0]])
+                .unwrap(),
             p::Response::default()
         );
         for metadata in [vec![0x78, 1], vec![0x7a, 0]] {

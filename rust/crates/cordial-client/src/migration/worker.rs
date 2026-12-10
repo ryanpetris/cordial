@@ -188,7 +188,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                             return Ok(status);
                         }
                         Ok(Some(response::Result::Status(_))) => {}
-                        Ok(_) => {
+                        Ok(_) | Err(ClientError::Protocol | ClientError::UnexpectedResponse) => {
                             return Err(Error::new("adapter returned an invalid bootstrap status"));
                         }
                         Err(ClientError::Dongle(error)) => return Err(device_error(&error)),
@@ -445,7 +445,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
         self.uncertain = true;
         match self.raw(command) {
             Ok(None) => Ok(true),
-            Err(ClientError::Dongle(error)) if error.outcome() == p::ErrorOutcome::NoEffect => {
+            Err(ClientError::Dongle(error)) => {
                 self.uncertain = false;
                 Err(device_error(&error))
             }
