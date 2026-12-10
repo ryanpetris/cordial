@@ -891,7 +891,13 @@ fn read_loop<R: Read>(shared: &Shared, mut reader: R, mut handler: impl FnMut(Re
             }
             let message = frame.ok().and_then(|frame| {
                 if shared.migration_limits.load(Ordering::Acquire) {
-                    crate::migration::wire::check_file_lists(frame).ok()?;
+                    crate::migration::wire::check_file_lists(frame, || {
+                        let state = shared.state.lock().unwrap();
+                        matches!(
+                            state.pending.front().and_then(|(request, ..)| request.command.as_ref()),
+                            Some(Command::ListFiles(list)) if list.path == "/"
+                        )
+                    }).ok()?;
                 }
                 p::Message::decode(frame).ok()
             });
@@ -1257,6 +1263,155 @@ mod tests {
         assert_eq!(done.recv_timeout(DEADLINE).unwrap().unwrap(), response);
         request.join().unwrap();
         assert!(connection.close_and_wait_release());
+    }
+
+    fn migration_reply(command: Command, envelopes: &[Vec<u8>]) -> Result<p::Response> {
+        let (connection, responses, writes) = connection();
+        connection.set_timeout(Some(DEADLINE));
+        thread::scope(|scope| {
+            let request =
+                scope.spawn(|| connection.migration_request(command, &AtomicBool::new(false)));
+            writes.recv_timeout(DEADLINE).unwrap();
+            let mut message = Vec::new();
+            for envelope in envelopes {
+                prost::encoding::bytes::encode(1, envelope, &mut message);
+            }
+            let mut bytes = Vec::new();
+            frame::encode_bytes(&message, &mut bytes);
+            for chunk in bytes.chunks(4096) {
+                responses.send(chunk.to_vec()).unwrap();
+            }
+            request.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn migration_accepts_response_metadata_beside_each_result() {
+        let mut metadata = Vec::new();
+        prost::encoding::bytes::encode(100, &vec![0xff; 5000], &mut metadata);
+        for (command, result) in [
+            (
+                Command::GetStatus(p::GetStatus {}),
+                response::Result::Status(p::Status {
+                    ready: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                Command::ListFiles(p::ListFiles::default()),
+                response::Result::Files(p::FileList {
+                    entries: vec![p::FileEntry {
+                        name: "format.pb".into(),
+                        ..Default::default()
+                    }],
+                }),
+            ),
+            (
+                Command::ReadFile(p::ReadFile::default()),
+                response::Result::File(p::FileData {
+                    path: "/format.pb".into(),
+                    data: vec![8, 1],
+                    size: 2,
+                    ..Default::default()
+                }),
+            ),
+            (
+                Command::WriteFile(p::WriteFile::default()),
+                response::Result::Error(p::Error {
+                    code: p::ErrorCode::StorageFailed.into(),
+                    ..Default::default()
+                }),
+            ),
+        ] {
+            let response = p::Response {
+                result: Some(result),
+            };
+            let mut envelope = response.encode_to_vec();
+            envelope.extend_from_slice(&metadata);
+            // Streamed lists can also split a Response across merged envelopes.
+            assert_eq!(
+                migration_reply(command, &[metadata.clone(), envelope]).unwrap(),
+                response
+            );
+        }
+    }
+
+    #[test]
+    fn migration_requires_an_empty_response_to_acknowledge_a_write() {
+        let write = Command::WriteFile(p::WriteFile::default());
+        assert_eq!(
+            migration_reply(write.clone(), &[vec![]]).unwrap(),
+            p::Response::default()
+        );
+        for metadata in [vec![0x78, 1], vec![0x7a, 0]] {
+            assert!(matches!(
+                migration_reply(write.clone(), &[vec![], metadata]),
+                Err(Error::Protocol)
+            ));
+        }
+    }
+
+    #[test]
+    fn migration_rejects_an_oversized_inventory_with_response_metadata() {
+        let entries = (0..p::STORAGE_MIGRATION_MAX_FILES)
+            .map(|i| p::FileEntry {
+                name: format!("file-{i:05}"),
+                ..Default::default()
+            })
+            .collect();
+        let mut envelope = p::Response {
+            result: Some(response::Result::Files(p::FileList { entries })),
+        }
+        .encode_to_vec();
+        prost::encoding::bytes::encode(100, &vec![1], &mut envelope);
+        let list = |directory: &str, name: &str| {
+            let extra = p::Response {
+                result: Some(response::Result::Files(p::FileList {
+                    entries: vec![p::FileEntry {
+                        name: name.into(),
+                        ..Default::default()
+                    }],
+                })),
+            }
+            .encode_to_vec();
+            migration_reply(
+                Command::ListFiles(p::ListFiles {
+                    path: directory.into(),
+                }),
+                &[extra, envelope.clone()],
+            )
+        };
+        assert!(matches!(list("/", "another"), Err(Error::Protocol)));
+        assert!(list("/", ".file-upload").is_ok());
+        assert!(matches!(
+            list("/devices", ".file-upload"),
+            Err(Error::Protocol)
+        ));
+    }
+
+    #[test]
+    fn migration_rejects_oversized_known_results_and_unexpected_list_results() {
+        let status = p::Response {
+            result: Some(response::Result::Status(p::Status {
+                name: "x".repeat(4096),
+                ..Default::default()
+            })),
+        };
+        let devices = p::Response {
+            result: Some(response::Result::Devices(p::DeviceList::default())),
+        };
+        for response in [status, devices] {
+            let mut envelope = p::Response {
+                result: Some(response::Result::Status(p::Status::default())),
+            }
+            .encode_to_vec();
+            response.encode(&mut envelope).unwrap();
+            prost::encoding::bytes::encode(100, &vec![1], &mut envelope);
+            assert!(matches!(
+                migration_reply(Command::GetStatus(p::GetStatus {}), &[envelope]),
+                Err(Error::Protocol)
+            ));
+        }
     }
 
     #[test]

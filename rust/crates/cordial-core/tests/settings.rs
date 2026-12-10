@@ -66,6 +66,81 @@ fn setting() -> Record {
     })
     .unwrap()
 }
+
+#[test]
+fn setting_values_round_trip_as_json_scalars() {
+    for (json, value) in [
+        ("null", SettingValue::Null),
+        ("false", SettingValue::Bool(false)),
+        ("-9223372036854775808", SettingValue::Integer(i64::MIN)),
+        ("9223372036854775807", SettingValue::Integer(i64::MAX)),
+        (r#""800""#, SettingValue::Text("800".into())),
+    ] {
+        assert_eq!(serde_json::from_str::<SettingValue>(json).unwrap(), value);
+        assert_eq!(serde_json::to_string(&value).unwrap(), json);
+    }
+    for json in ["9223372036854775808", "1.5", "[]", "{}"] {
+        assert!(
+            serde_json::from_str::<SettingValue>(json).is_err(),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn integer_writes_require_a_u16_and_a_matching_range_step_or_choice() {
+    use cordial_core::compact::{Metadata, Range};
+
+    embassy_futures::block_on(async {
+        let key = SettingKey::PointerDpi0;
+        for range in [
+            None,
+            Some(Range {
+                min: 400,
+                max: 1600,
+                step: 100,
+            }),
+        ] {
+            let mut catalog = Catalog::default();
+            let mut store = Store::default();
+            let metadata = Metadata {
+                key,
+                feature: FeatureId::ADJUSTABLE_DPI,
+                revision: FeatureRevision(3),
+                scope: SettingScope::Device,
+                choices: if range.is_some() {
+                    Box::new([])
+                } else {
+                    Box::new([400, 800, 1600])
+                },
+                range,
+            };
+            catalog.connection(true, true);
+            catalog
+                .replace_discovery(vec![Record::new(metadata, true)], vec![])
+                .unwrap();
+            for (n, accepted) in [
+                (-1, false),
+                (65936, false),
+                (801, false),
+                (500, range.is_some()),
+                (800, true),
+            ] {
+                let result = catalog.set(key, SettingValue::Integer(n), &mut store).await;
+                assert_eq!(
+                    result,
+                    if accepted {
+                        Ok(Saved::Apply)
+                    } else {
+                        Err(Error::InvalidValue)
+                    }
+                );
+            }
+            assert_eq!(store.writes, 1 + usize::from(range.is_some()));
+        }
+    });
+}
+
 #[test]
 fn snapshots_keep_values_through_observation_forget_and_unpair() {
     embassy_futures::block_on(async {

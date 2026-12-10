@@ -176,8 +176,8 @@ impl SettingKey {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(untagged)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, from = "Option<SettingScalar>")]
 pub enum SettingValue {
     #[default]
     Null,
@@ -185,42 +185,24 @@ pub enum SettingValue {
     Integer(i64),
     Text(String),
 }
-// Deserialize the scalar directly; an untagged enum buffers arrays and objects
-// before rejecting them, needlessly allocating for invalid setting values.
-impl<'de> Deserialize<'de> for SettingValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Scalar;
-        impl<'de> serde::de::Visitor<'de> for Scalar {
-            type Value = SettingValue;
-            fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-                f.write_str("a setting scalar")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(SettingValue::Null)
-            }
-            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(SettingValue::Bool(value))
-            }
-            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                if value.unsigned_abs() > crate::model::MAX_INTEGER {
-                    return Err(E::custom("invalid_setting_value"));
-                }
-                Ok(SettingValue::Integer(value))
-            }
-            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                if value > crate::model::MAX_INTEGER {
-                    return Err(E::custom("invalid_setting_value"));
-                }
-                Ok(SettingValue::Integer(value as i64))
-            }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(SettingValue::Text(value.into()))
-            }
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(SettingValue::Text(value))
-            }
+
+// Option handles null without treating an empty map as an untagged unit variant.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SettingScalar {
+    Bool(bool),
+    Integer(i64),
+    Text(String),
+}
+
+impl From<Option<SettingScalar>> for SettingValue {
+    fn from(value: Option<SettingScalar>) -> Self {
+        match value {
+            None => Self::Null,
+            Some(SettingScalar::Bool(value)) => Self::Bool(value),
+            Some(SettingScalar::Integer(value)) => Self::Integer(value),
+            Some(SettingScalar::Text(value)) => Self::Text(value),
         }
-        deserializer.deserialize_any(Scalar)
     }
 }
 
@@ -309,10 +291,6 @@ impl Setting {
         if !typed {
             return false;
         }
-        if matches!(value, SettingValue::Integer(n) if n.unsigned_abs() > crate::model::MAX_INTEGER)
-        {
-            return false;
-        }
         if !self.choices.is_empty() {
             return self.choices.contains(value);
         }
@@ -325,7 +303,6 @@ impl Setting {
                 step > 0
                     && min <= *n
                     && *n <= max
-                    && n.unsigned_abs() <= crate::model::MAX_INTEGER
                     && (i128::from(*n) - i128::from(min)) % i128::from(step) == 0
             }
             _ => false,

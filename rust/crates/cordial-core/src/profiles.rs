@@ -903,57 +903,6 @@ pub async fn rules<S: RecordStore>(store: &mut S, id: u64) -> Result<Rules, stor
         None => Ok(Rules::default()),
     }
 }
-/// Reads a varint at the front of `bytes`: its value and length, or `None` when `bytes` end inside
-/// it.
-fn varint(bytes: &[u8]) -> Result<Option<(u64, usize)>, storage::Error> {
-    let mut value = 0u64;
-    for (i, &byte) in bytes.iter().enumerate().take(10) {
-        value |= u64::from(byte & 0x7f) << (7 * i);
-        if byte & 0x80 == 0 {
-            return Ok(Some((value, i + 1)));
-        }
-    }
-    if bytes.len() >= 10 {
-        Err(storage::Error::Corrupt)
-    } else {
-        Ok(None)
-    }
-}
-/// The length of a whole field of a message and, when it is field 2, where its contents are.
-type Field = (usize, Option<core::ops::Range<usize>>);
-/// The field at the front of a message's `bytes`. `None` when `bytes` end inside it.
-fn next_field(bytes: &[u8]) -> Result<Option<Field>, storage::Error> {
-    let corrupt = storage::Error::Corrupt;
-    let Some((key, at)) = varint(bytes)? else {
-        return Ok(None);
-    };
-    let (tag, wire) = (key >> 3, key & 7);
-    let (len, contents) = match wire {
-        0 => match varint(&bytes[at..])? {
-            Some((_, n)) => (n, None),
-            None => return Ok(None),
-        },
-        1 => (8, None),
-        5 => (4, None),
-        2 => match varint(&bytes[at..])? {
-            Some((len, n)) => {
-                let len = usize::try_from(len).map_err(|_| corrupt)?;
-                let start = at + n;
-                (
-                    n.checked_add(len).ok_or(corrupt)?,
-                    Some(start..start.checked_add(len).ok_or(corrupt)?),
-                )
-            }
-            None => return Ok(None),
-        },
-        _ => return Err(corrupt),
-    };
-    if tag == 0 || (tag == 2 && contents.is_none()) {
-        return Err(corrupt);
-    }
-    let end = at.checked_add(len).ok_or(corrupt)?;
-    Ok((end <= bytes.len()).then(|| (end, contents.filter(|_| tag == 2))))
-}
 /// The input and collection of a saved rule, read without decoding its effect.
 fn saved_input(mut rule: &[u8]) -> Result<RuleRef, storage::Error> {
     use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
@@ -1032,81 +981,71 @@ struct Pager {
     last: RuleRef,
     /// The start of a rule that continues in the next part.
     pending: Vec<u8>,
-    error: Option<storage::Error>,
 }
 impl Pager {
-    /// Reads the whole rules at the front of `bytes`. Returns how many bytes they take and
-    /// whether the page is complete.
-    fn read(&mut self, bytes: &[u8]) -> Result<(usize, bool), storage::Error> {
-        let mut at = 0;
-        while self.rules.len() < self.count {
-            let Some((len, contents)) = next_field(&bytes[at..])? else {
-                break;
-            };
-            if let Some(contents) = contents {
-                let rule = &bytes[at..][contents];
-                let input = saved_input(rule)?;
-                if input.input == 0 || input.collection == 0 || input <= self.last {
-                    return Err(storage::Error::Corrupt);
-                }
-                self.last = input;
-                if self.after.is_none_or(|after| input > after) {
-                    self.rules
-                        .try_reserve(1)
-                        .map_err(|_| storage::Error::Unavailable)?;
-                    self.rules.push(loaded_rule(rule)?);
-                }
-            }
-            at += len;
-        }
-        Ok((at, self.rules.len() >= self.count))
-    }
-    /// Takes the next part of the file. Returns whether to read more.
-    fn feed(&mut self, part: &[u8]) -> bool {
-        let mut pending = core::mem::take(&mut self.pending);
-        let result = if pending.is_empty() {
-            self.read(part).and_then(|(used, done)| {
-                pending
-                    .try_reserve_exact(part.len() - used)
-                    .map_err(|_| storage::Error::Unavailable)?;
-                pending.extend_from_slice(&part[used..]);
-                Ok(done)
-            })
+    /// Reads one part of a rule. Returns whether the page still needs more rules.
+    fn read(&mut self, part: &[u8], end: bool) -> Result<bool, storage::Error> {
+        let rule = if end && self.pending.is_empty() {
+            part
         } else {
-            pending
+            self.pending
                 .try_reserve(part.len())
-                .map_err(|_| storage::Error::Unavailable)
-                .and_then(|()| {
-                    pending.extend_from_slice(part);
-                    let (used, done) = self.read(&pending)?;
-                    pending.drain(..used);
-                    Ok(done)
-                })
-        };
-        self.pending = pending;
-        match result {
-            Ok(done) => !done,
-            Err(error) => {
-                self.error = Some(error);
-                false
+                .map_err(|_| storage::Error::Unavailable)?;
+            self.pending.extend_from_slice(part);
+            if !end {
+                return Ok(true);
             }
+            &self.pending
+        };
+        let input = saved_input(rule)?;
+        if input.input == 0 || input.collection == 0 || input <= self.last {
+            return Err(storage::Error::Corrupt);
         }
+        self.last = input;
+        if self.after.is_none_or(|after| input > after) {
+            self.rules
+                .try_reserve(1)
+                .map_err(|_| storage::Error::Unavailable)?;
+            self.rules.push(loaded_rule(rule)?);
+        }
+        self.pending.clear();
+        Ok(self.rules.len() < self.count)
+    }
+
+    fn feed(
+        &mut self,
+        reader: &mut saved::FormatReader,
+        part: &[u8],
+    ) -> Result<bool, storage::Error> {
+        let mut result = Ok(());
+        let more = reader
+            .feed_fields(part, 2, |part, end| {
+                self.read(part, end).unwrap_or_else(|error| {
+                    result = Err(error);
+                    false
+                })
+            })
+            .map_err(|_| storage::Error::Corrupt)?;
+        result.map(|()| more)
     }
 }
 /// Up to `count` of profile `id`'s saved rules for inputs above `after`, in ascending input order.
-/// A bounded first pass validates the format across the whole file. A second pass reads until
-/// the page is found; preceding rules are checked for order without decoding their effects.
+/// A bounded first pass validates the format and rule framing across the whole file. A second
+/// pass reads until the page is found; preceding rules are checked for order without decoding
+/// their effects.
 pub async fn saved_page<S: RecordStore>(
     store: &mut S,
     id: u64,
     after: Option<RuleRef>,
     count: usize,
 ) -> Result<Vec<Rule>, storage::Error> {
+    let corrupt = storage::Error::Corrupt;
+    let key = record_key(RULES, id);
     let mut header = saved::FormatReader::default();
     let mut error = None;
     let found = store
-        .read_parts(record_key(RULES, id), &mut |part| {
-            error = header.feed(part).err();
+        .read_parts(key, &mut |part| {
+            error = header.feed_fields(part, 2, |_, _| true).err();
             error.is_none()
         })
         .await?;
@@ -1114,27 +1053,32 @@ pub async fn saved_page<S: RecordStore>(
         return Ok(Vec::new());
     }
     if error.is_some() {
-        return Err(storage::Error::Corrupt);
+        return Err(corrupt);
     }
-    saved::check_format(header.finish().map_err(|_| storage::Error::Corrupt)?)
-        .map_err(|_| storage::Error::Corrupt)?;
+    saved::check_format(header.finish().map_err(|_| corrupt)?).map_err(|_| corrupt)?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
     let mut pager = Pager {
         after,
         count,
         rules: Vec::new(),
         last: RuleRef::default(),
         pending: Vec::new(),
-        error: None,
     };
-    store
-        .read_parts(record_key(RULES, id), &mut |part| pager.feed(part))
+    let mut reader = saved::FormatReader::default();
+    let mut result = Ok(());
+    let found = store
+        .read_parts(key, &mut |part| {
+            pager.feed(&mut reader, part).unwrap_or_else(|error| {
+                result = Err(error);
+                false
+            })
+        })
         .await?;
-    if let Some(error) = pager.error {
-        return Err(error);
-    }
-    // The file ends inside a rule.
-    if pager.rules.len() < count && !pager.pending.is_empty() {
-        return Err(storage::Error::Corrupt);
+    result?;
+    if found && pager.rules.len() < count {
+        reader.finish().map_err(|_| corrupt)?;
     }
     Ok(pager.rules)
 }
@@ -2354,14 +2298,13 @@ mod tests {
             rules: Vec::new(),
             last: RuleRef::default(),
             pending: Vec::new(),
-            error: None,
         };
+        let mut reader = saved::FormatReader::default();
         for part in bytes.chunks(1) {
-            if !pager.feed(part) {
+            if !pager.feed(&mut reader, part).unwrap() {
                 break;
             }
         }
-        assert_eq!(pager.error, None);
         assert_eq!(
             pager.rules,
             table.after(Some(after)).take(1).collect::<Vec<_>>()
@@ -2376,10 +2319,11 @@ mod tests {
             rules: Vec::new(),
             last: RuleRef::default(),
             pending: Vec::new(),
-            error: None,
         };
-        pager.feed(&missing);
-        assert_eq!(pager.error, Some(storage::Error::Corrupt));
+        assert_eq!(
+            pager.feed(&mut saved::FormatReader::default(), &missing),
+            Err(storage::Error::Corrupt)
+        );
         let mut reversed = saved.clone();
         reversed.rules.reverse();
         assert!(Rules::decode(&reversed.encode_to_vec()).is_err());

@@ -1,14 +1,19 @@
 //! Allocation-free checks before Prost allocates inventory entries.
-use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+use cordial_protocol::{STORAGE_MIGRATION_MAX_FILES, STORAGE_MIGRATION_PATH_BYTES};
+use prost::encoding::{DecodeContext, WireType, decode_key, skip_field};
+
+fn length_delimited<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let length = prost::decode_length_delimiter(&mut *bytes).ok()?;
+    let (value, rest) = bytes.split_at_checked(length)?;
+    *bytes = rest;
+    Some(value)
+}
 
 fn fields(mut bytes: &[u8], mut visit: impl FnMut(u32, &[u8]) -> Option<()>) -> Option<()> {
     while !bytes.is_empty() {
         let (tag, wire) = decode_key(&mut bytes).ok()?;
         if wire == WireType::LengthDelimited {
-            let n = usize::try_from(decode_varint(&mut bytes).ok()?).ok()?;
-            let value = bytes.get(..n)?;
-            bytes = bytes.get(n..)?;
-            visit(tag, value)?;
+            visit(tag, length_delimited(&mut bytes)?)?;
         } else {
             skip_field(wire, tag, &mut bytes, DecodeContext::default()).ok()?;
         }
@@ -16,8 +21,45 @@ fn fields(mut bytes: &[u8], mut visit: impl FnMut(u32, &[u8]) -> Option<()>) -> 
     Some(())
 }
 
-pub(crate) fn check_file_lists(bytes: &[u8]) -> Result<(), ()> {
+fn counts_as_file(mut entry: &[u8], scratch_available: &mut bool) -> Option<bool> {
+    let mut directory = false;
+    let mut name = &[][..];
+    while !entry.is_empty() {
+        let (tag, wire) = decode_key(&mut entry).ok()?;
+        match (tag, wire) {
+            (1, WireType::LengthDelimited) => {
+                name = length_delimited(&mut entry)?;
+                if name.len() > STORAGE_MIGRATION_PATH_BYTES {
+                    return None;
+                }
+            }
+            (2, _) => {
+                prost::encoding::bool::merge(
+                    wire,
+                    &mut directory,
+                    &mut entry,
+                    DecodeContext::default(),
+                )
+                .ok()?;
+            }
+            _ => skip_field(wire, tag, &mut entry, DecodeContext::default()).ok()?,
+        }
+    }
+    // Only one entry can be the root upload scratch file.
+    if !directory && *scratch_available && name == &super::plan::SCRATCH.as_bytes()[1..] {
+        *scratch_available = false;
+        return Some(false);
+    }
+    Some(!directory)
+}
+
+pub(crate) fn check_file_lists(
+    bytes: &[u8],
+    is_root_listing: impl FnOnce() -> bool,
+) -> Result<(), ()> {
     let mut entries = 0usize;
+    let mut files = 0usize;
+    let mut scratch_available = true;
     fields(bytes, |tag, response| {
         if tag == 1 {
             fields(response, |tag, list| {
@@ -25,14 +67,13 @@ pub(crate) fn check_file_lists(bytes: &[u8]) -> Result<(), ()> {
                     fields(list, |tag, entry| {
                         if tag == 1 {
                             entries = entries.checked_add(1)?;
-                            if entries > 2 * cordial_protocol::STORAGE_MIGRATION_MAX_FILES {
+                            if entries > 2 * STORAGE_MIGRATION_MAX_FILES {
                                 return None;
                             }
-                            fields(entry, |tag, name| {
-                                (tag != 1
-                                    || name.len() <= cordial_protocol::STORAGE_MIGRATION_PATH_BYTES)
-                                    .then_some(())
-                            })?;
+                            files += usize::from(counts_as_file(entry, &mut scratch_available)?);
+                            if files > STORAGE_MIGRATION_MAX_FILES {
+                                return None;
+                            }
                         }
                         Some(())
                     })?;
@@ -42,17 +83,24 @@ pub(crate) fn check_file_lists(bytes: &[u8]) -> Result<(), ()> {
         }
         Some(())
     })
-    .ok_or(())
+    .ok_or(())?;
+    // At the file limit, the extra entry is exempt only if the request listed the root.
+    if files == STORAGE_MIGRATION_MAX_FILES && !scratch_available && !is_root_listing() {
+        return Err(());
+    }
+    Ok(())
 }
 
-/// Migration has no event consumer. Ignore events before decoding their unbounded repeated
-/// payloads, and bound all non-list response envelopes independently of the general client.
+/// Migration skips events and bounds the results it decodes. A write acknowledgement
+/// requires an empty Response. Extension fields alone cannot confirm a write.
 pub(crate) fn migration_response(bytes: &[u8]) -> Result<bool, ()> {
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(());
     }
     let mut response_seen = false;
     let mut event_seen = false;
+    let mut response_has_fields = false;
+    let mut result_seen = false;
     let mut nonlist_bytes = 0usize;
     fields(bytes, |tag, response| {
         if tag == 2 {
@@ -60,19 +108,30 @@ pub(crate) fn migration_response(bytes: &[u8]) -> Result<bool, ()> {
         }
         if tag == 1 {
             response_seen = true;
+            response_has_fields |= !response.is_empty();
             fields(response, |tag, value| {
-                if tag != 10 {
-                    nonlist_bytes = nonlist_bytes.checked_add(value.len())?;
-                    if nonlist_bytes > 4096 || !matches!(tag, 1 | 2 | 11) {
-                        return None;
+                match tag {
+                    1 | 2 | 11 => {
+                        nonlist_bytes = nonlist_bytes.checked_add(value.len())?;
+                        if nonlist_bytes > 4096 {
+                            return None;
+                        }
                     }
+                    10 => {}
+                    // Device, profile, and feature results can contain unbounded lists.
+                    3..=9 | 12 => return None,
+                    _ => return Some(()),
                 }
+                result_seen = true;
                 Some(())
             })?;
         }
         Some(())
     })
     .ok_or(())?;
+    if response_has_fields && !result_seen {
+        return Err(());
+    }
     Ok(response_seen && !event_seen)
 }
 
@@ -92,12 +151,32 @@ mod tests {
 
     #[test]
     fn inventory_cap_counts_entries_across_merged_envelopes_before_decoding() {
-        let limit = 2 * p::STORAGE_MIGRATION_MAX_FILES;
-        // Empty repeated messages amplify most when decoded into generated FileEntry values.
+        let limit = p::STORAGE_MIGRATION_MAX_FILES;
         let mut bytes = list(&[0x0a, 0].repeat(limit));
-        assert_eq!(check_file_lists(&bytes), Ok(()));
-        bytes.extend(list(&[0x0a, 0]));
-        assert_eq!(check_file_lists(&bytes), Err(()));
+        // The last directory value wins, including nonzero protobuf booleans.
+        let directory = [0x0a, 4, 0x10, 0, 0x10, 2];
+        bytes.extend(list(&directory.repeat(limit)));
+        assert_eq!(check_file_lists(&bytes, || false), Ok(()));
+        bytes.extend(list(&directory));
+        assert_eq!(check_file_lists(&bytes, || false), Err(()));
+    }
+
+    #[test]
+    fn a_full_file_inventory_can_include_one_scratch_file() {
+        let mut bytes = list(&[0x0a, 0].repeat(p::STORAGE_MIGRATION_MAX_FILES));
+        let scratch = list(
+            &p::FileList {
+                entries: vec![p::FileEntry {
+                    name: ".file-upload".into(),
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec(),
+        );
+        bytes.extend(&scratch);
+        assert_eq!(check_file_lists(&bytes, || true), Ok(()));
+        bytes.extend(&scratch);
+        assert_eq!(check_file_lists(&bytes, || true), Err(()));
     }
 
     #[test]
@@ -113,7 +192,7 @@ mod tests {
             })),
         }
         .encode_to_vec();
-        assert_eq!(check_file_lists(&message), Err(()));
+        assert_eq!(check_file_lists(&message, || false), Err(()));
     }
 
     #[test]

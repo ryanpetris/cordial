@@ -13,6 +13,31 @@ fn frames(decoder: &mut Decoder, bytes: &[u8]) -> Vec<Result<Vec<u8>, FrameError
 }
 
 #[test]
+fn matches_cordial_wire_bytes() {
+    let full_block: Vec<u8> = (1..=254).collect();
+    let wire_block = [&[0xff], full_block.as_slice()].concat();
+    let cases = [
+        (vec![], vec![1, 0]),
+        (vec![0, 17, 0, 0, 34, 0], vec![1, 2, 17, 1, 2, 34, 1, 0]),
+        (
+            full_block.clone(),
+            [wire_block.as_slice(), &[1, 0]].concat(),
+        ),
+        (
+            full_block.repeat(2),
+            [wire_block.as_slice(), wire_block.as_slice(), &[1, 0]].concat(),
+        ),
+    ];
+    let mut decoder = Decoder::new(None);
+    for (payload, wire) in cases {
+        let mut encoded = Vec::new();
+        frame::encode_bytes(&payload, &mut encoded);
+        assert_eq!(encoded, wire);
+        assert_eq!(frames(&mut decoder, &wire), [Ok(payload)]);
+    }
+}
+
+#[test]
 fn round_trips_every_block_boundary() {
     let mut decoder = Decoder::new(None);
     for length in [0, 1, 2, 253, 254, 255, 256, 508, 509, 510, 2000] {
@@ -67,8 +92,7 @@ fn enforces_decoded_and_encoded_limits_and_recovers_at_the_delimiter() {
     frame::encode_bytes(&vec![1; limit], &mut stream);
     frame::encode_bytes(&vec![0; limit + 1], &mut stream);
     stream.extend(vec![0xff; limit + limit / 254 + 2]);
-    stream.push(frame::DELIMITER);
-    frame::encode_bytes(&[4; 1], &mut stream);
+    stream.extend([0, 0, 2, 4, 0]);
     assert_eq!(
         frames(&mut decoder, &stream),
         vec![
@@ -205,8 +229,15 @@ fn incremental_encoder_matches_contiguous_encoding_at_every_split() {
                 let mut encoded = Vec::new();
                 encoder.push(&bytes[..split], &mut encoded);
                 assert!(!encoded.contains(&0));
-                encoder.push(&bytes[split..], &mut encoded);
-                encoder.finish(&mut encoded);
+                if !zeros {
+                    assert_eq!(encoded.len(), split / 254 * 255);
+                }
+                let mut tail = Vec::new();
+                encoder.push(&[], &mut tail);
+                assert!(tail.is_empty());
+                encoder.push(&bytes[split..], &mut tail);
+                encoder.finish(&mut tail);
+                encoded.extend(tail);
                 assert_eq!(encoded, expected, "length {length}, split {split}");
             }
         }

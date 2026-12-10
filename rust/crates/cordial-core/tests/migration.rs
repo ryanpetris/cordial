@@ -1081,6 +1081,7 @@ fn interrupted_relationship_updates_preserve_committed_bytes_and_list_cache_clea
         vec![0xff],
         vec![8, 2],
         vec![8, 2, 18, 1, 1, 26, 8, 16, 1, 32, 5, 40, 18, 48, 6],
+        vec![8, 2, 18, 1, 1, 26, 1, 0xff],
         saved::Layout {
             format: 2,
             maps: vec![vec![1]],
@@ -1349,17 +1350,29 @@ fn amplified_invalid_fields_are_rejected_without_allocations() {
 }
 
 #[test]
-fn large_valid_choice_lists_use_bounded_state_and_detect_distant_duplicates() {
+fn saved_brightness_range_and_dpi_choices_are_checked_without_allocations() {
+    use cordial_core::model::{hidpp::FeatureId, settings::SettingKey};
+
     let mut store = fixture();
-    edit::<saved::Settings>(&mut store, "/devices/1/settings.pb", |v| {
-        let m = v.preferences[0].metadata.as_mut().unwrap();
-        m.range = None;
-        m.choices = (1..=50_000).collect();
-    });
     let path = "/devices/1/settings.pb";
     allocation_free(path, &store.files[path], Ok(()));
     edit::<saved::Settings>(&mut store, path, |v| {
-        v.preferences[0].metadata.as_mut().unwrap().choices.push(1)
+        let preference = &mut v.preferences[0];
+        let metadata = preference.metadata.as_mut().unwrap();
+        metadata.key = SettingKey::PointerDpi0.name().into();
+        metadata.feature = FeatureId::ADJUSTABLE_DPI.0.into();
+        metadata.range = None;
+        metadata.choices = vec![400, 800, 3200];
+        preference.value = 800;
+    });
+    allocation_free(path, &store.files[path], Ok(()));
+    edit::<saved::Settings>(&mut store, path, |v| {
+        v.preferences[0]
+            .metadata
+            .as_mut()
+            .unwrap()
+            .choices
+            .push(3200)
     });
     allocation_free(path, &store.files[path], Err(Error::Corrupt));
 }

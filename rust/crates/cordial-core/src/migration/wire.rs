@@ -26,7 +26,7 @@ pub(super) enum Schema {
     Preference,
     Metadata,
     Range,
-    Report,
+    LegacyReport,
     Attribute,
     Rule,
     Remap,
@@ -85,7 +85,7 @@ fn specs(schema: Schema) -> &'static [Spec] {
         Device => specs![1=>U32; 2=>Message(Policy); 3=>Message(Bond)],
         Settings => specs![1=>U32; 2=>Message(Preference),many],
         Layout => {
-            specs![1=>U32; 2=>Bytes,many; 3=>Message(Report),many; 4=>Bytes; 5=>Message(Attribute),many]
+            specs![1=>U32; 2=>Bytes,many; 3=>Message(LegacyReport),many; 4=>Bytes; 5=>Message(Attribute),many]
         }
         Profile => specs![1=>U32; 2=>Text; 3=>Enum,many],
         Rules => specs![1=>U32; 2=>Message(Rule),many],
@@ -104,7 +104,7 @@ fn specs(schema: Schema) -> &'static [Spec] {
         Preference => specs![1=>Enum; 2=>Message(Metadata); 3=>U32],
         Metadata => specs![1=>Text; 2=>U32; 3=>U32; 4=>Enum; 5=>U32,many; 6=>Message(Range)],
         Range => specs![1=>U32; 2=>U32; 3=>U32],
-        Report => specs![1=>U32; 2=>Enum; 3=>U32; 4=>U32; 5=>U32; 6=>U32],
+        LegacyReport => specs![1=>U32; 2=>Enum; 3=>U32; 4=>U32; 5=>U32; 6=>U32],
         Attribute => specs![1=>U32; 2=>Bytes; 3=>Bytes; 4=>U32],
         Rule => {
             specs![1=>U32; 2=>U32; 3=>Message(Remap),oneof; 4=>Message(Scale),oneof; 5=>Message(Axis),oneof]
@@ -125,6 +125,9 @@ pub(super) struct Field<'a> {
 }
 pub(super) fn field<'a>(bytes: &mut &'a [u8]) -> Result<Field<'a>, Error> {
     let (tag, wire) = decode_key(bytes).map_err(|_| Error::Corrupt)?;
+    field_value(bytes, tag, wire)
+}
+fn field_value<'a>(bytes: &mut &'a [u8], tag: u32, wire: WireType) -> Result<Field<'a>, Error> {
     let value = *bytes;
     let contents = if wire == WireType::LengthDelimited {
         let len = usize::try_from(decode_varint(bytes).map_err(|_| Error::Corrupt)?)
@@ -161,15 +164,17 @@ pub(super) fn validate(schema: Schema, mut bytes: &[u8], legacy: bool) -> Result
     let mut seen = 0u32;
     let mut oneof = false;
     while !bytes.is_empty() {
-        let f = field(&mut bytes)?;
+        let (raw_tag, wire) = decode_key(&mut bytes).map_err(|_| Error::Corrupt)?;
         let tag = if legacy {
-            f.tag.checked_add(1).ok_or(Error::Corrupt)?
+            raw_tag.checked_add(1).ok_or(Error::Corrupt)?
         } else {
-            f.tag
+            raw_tag
         };
-        if legacy && matches!(schema, Schema::Layout) && tag == 5 {
+        // Only v1 has reports, and only v2 has attributes.
+        if matches!(schema, Schema::Layout) && matches!((legacy, tag), (true, 5) | (false, 3)) {
             return Err(Error::Corrupt);
         }
+        let f = field_value(&mut bytes, raw_tag, wire)?;
         let Some((index, spec)) = specs.iter().enumerate().find(|(_, s)| s.tag == tag) else {
             if legacy {
                 return Err(Error::Corrupt);

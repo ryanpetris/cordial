@@ -286,16 +286,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
     fn restart(&mut self) -> Result<()> {
         self.progress(ipc::MigrationPhase::Confirm, "", 0, 0);
         loop {
-            self.check_cancel()?;
-            self.uncertain = true;
-            match self.raw(Command::Restart(p::Restart {})) {
-                Ok(None) => {}
-                Err(ClientError::Dongle(error)) if error.outcome() == p::ErrorOutcome::NoEffect => {
-                    self.uncertain = false;
-                    return Err(device_error(&error));
-                }
-                Ok(_) | Err(_) => {}
-            }
+            self.acknowledged(Command::Restart(p::Restart {}))?;
             // Normal readiness without the marker confirms startup after the hardware reset.
             self.connect()?;
             if self.completed {
@@ -449,7 +440,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
             offset += data.data.len();
         }
     }
-    fn mutate(&mut self, command: Command) -> Result<bool> {
+    fn acknowledged(&mut self, command: Command) -> Result<bool> {
         self.check_cancel()?;
         self.uncertain = true;
         match self.raw(command) {
@@ -458,12 +449,22 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                 self.uncertain = false;
                 Err(device_error(&error))
             }
-            Ok(_) | Err(_) => {
-                self.uncertain = true;
-                self.reconnect()?;
-                Ok(false)
+            Ok(Some(_)) | Err(ClientError::Protocol | ClientError::UnexpectedResponse) => Err(
+                Error::new("the adapter returned an invalid acknowledgement"),
+            ),
+            Err(error @ (ClientError::Incompatible(_) | ClientError::TooLong)) => {
+                self.uncertain = false;
+                Err(Error::new(error.to_string()))
             }
+            Err(_) => Ok(false),
         }
+    }
+    fn mutate(&mut self, command: Command) -> Result<bool> {
+        let acknowledged = self.acknowledged(command)?;
+        if !acknowledged {
+            self.reconnect()?;
+        }
+        Ok(acknowledged)
     }
     fn install(&mut self, path: &str, expected: &[u8], old: Option<&[u8]>) -> Result<()> {
         loop {

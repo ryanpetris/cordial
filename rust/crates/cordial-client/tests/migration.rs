@@ -213,6 +213,7 @@ struct State {
     requests: Vec<String>,
     mutations: Vec<Files>,
     faults: VecDeque<Fault>,
+    invalid_ack: Option<(&'static str, cordial_client::Result<p::Response>)>,
     fault_min_mutations: usize,
     cancel_at: Option<usize>,
     cancel: Arc<AtomicBool>,
@@ -240,6 +241,7 @@ impl State {
             requests: vec![],
             mutations: vec![],
             faults: VecDeque::new(),
+            invalid_ack: None,
             fault_min_mutations: 0,
             cancel_at: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -490,6 +492,9 @@ impl Transport for Session {
                 s.startup();
             }
             return Err(ClientError::Closed);
+        }
+        if let Some((_, reply)) = s.invalid_ack.take_if(|(command, _)| *command == key) {
+            return reply;
         }
         Ok(p::Response { result })
     }
@@ -1468,6 +1473,35 @@ fn large_fixture() -> Files {
     prost::encoding::message::encode(2, &device.bond.unwrap(), &mut raw);
     files.insert("/devices/1/device.pb".into(), raw);
     files
+}
+
+#[test]
+fn invalid_acknowledgements_stop_the_scratch_write_or_restart_with_an_unknown_outcome() {
+    for command in ["write:/.file-upload:0", "restart"] {
+        for reply in [
+            Err(ClientError::Protocol),
+            Ok(p::Response {
+                result: Some(response::Result::Status(p::Status::default())),
+            }),
+        ] {
+            let mut state = State::new(large_fixture());
+            state.invalid_ack = Some((command, reply));
+            let (state, result, events) = run(state);
+            let error = result.unwrap_err();
+            assert!(error.outcome_unknown);
+            assert_eq!(
+                error.reason,
+                "the adapter returned an invalid acknowledgement"
+            );
+            assert!(matches!(
+                &events.last().unwrap().event,
+                Some(ipc::migration_event::Event::Failure(failure)) if failure.outcome_unknown
+            ));
+            let state = state.lock().unwrap();
+            assert_eq!(state.requests.iter().filter(|r| *r == command).count(), 1);
+            assert_eq!(state.requests.last().unwrap(), command);
+        }
+    }
 }
 
 #[test]

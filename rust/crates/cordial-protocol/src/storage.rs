@@ -48,19 +48,44 @@ pub struct FormatReader {
     pending: [u8; 10],
     used: usize,
     skip: u64,
+    selected: bool,
     groups: Vec<u32>,
     format: Option<u32>,
 }
 
 impl FormatReader {
     /// Scans the next bytes of a file. Parts may end anywhere within a field.
-    pub fn feed(&mut self, mut bytes: &[u8]) -> Result<(), FormatError> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), FormatError> {
+        self.scan(bytes, None, |_, _| true).map(|_| ())
+    }
+
+    /// Scans the file and passes pieces of top-level length-delimited fields with `tag` to `f`.
+    /// The last piece of each field is marked, including for empty fields. Stops if `f` returns false.
+    pub fn feed_fields(
+        &mut self,
+        bytes: &[u8],
+        tag: u32,
+        f: impl FnMut(&[u8], bool) -> bool,
+    ) -> Result<bool, FormatError> {
+        self.scan(bytes, Some(tag), f)
+    }
+
+    fn scan(
+        &mut self,
+        mut bytes: &[u8],
+        selected_tag: Option<u32>,
+        mut f: impl FnMut(&[u8], bool) -> bool,
+    ) -> Result<bool, FormatError> {
         use FormatError::Malformed;
         while !bytes.is_empty() {
             if self.skip != 0 {
                 let n = self.skip.min(bytes.len() as u64) as usize;
-                bytes = &bytes[n..];
+                let (part, rest) = bytes.split_at(n);
+                bytes = rest;
                 self.skip -= n as u64;
+                if self.selected && !f(part, self.skip == 0) {
+                    return Ok(false);
+                }
                 continue;
             }
             let byte = bytes[0];
@@ -79,7 +104,13 @@ impl FormatReader {
                 Field::Key => {
                     let (tag, wire) = decode_key(&mut value).map_err(|_| Malformed)?;
                     let header = tag == 1 && self.groups.is_empty();
-                    if header && wire != WireType::Varint {
+                    self.selected = self.groups.is_empty() && selected_tag == Some(tag);
+                    // Prost permits an end key at its recursion limit, but no further fields.
+                    let past_group_limit = self.groups.len() == 100 && wire != WireType::EndGroup;
+                    if (header && wire != WireType::Varint)
+                        || (self.selected && wire != WireType::LengthDelimited)
+                        || past_group_limit
+                    {
                         return Err(Malformed);
                     }
                     match wire {
@@ -87,12 +118,7 @@ impl FormatReader {
                         WireType::LengthDelimited => self.field = Field::Length,
                         WireType::SixtyFourBit => self.skip = 8,
                         WireType::ThirtyTwoBit => self.skip = 4,
-                        WireType::StartGroup => {
-                            if self.groups.len() == 100 {
-                                return Err(Malformed);
-                            }
-                            self.groups.push(tag);
-                        }
+                        WireType::StartGroup => self.groups.push(tag),
                         WireType::EndGroup => {
                             if self.groups.pop() != Some(tag) {
                                 return Err(Malformed);
@@ -113,10 +139,13 @@ impl FormatReader {
                 Field::Length => {
                     self.skip = decode_varint(&mut value).map_err(|_| Malformed)?;
                     self.field = Field::Key;
+                    if self.selected && self.skip == 0 && !f(&[], true) {
+                        return Ok(false);
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Returns the declared version after the entire file has been scanned.

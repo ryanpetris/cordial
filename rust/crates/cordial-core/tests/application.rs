@@ -7074,6 +7074,7 @@ fn streamed_rules_read_the_complete_saved_table() {
 #[test]
 fn saved_pages_match_the_decoded_file_and_find_damage() {
     use cordial_core::profiles;
+    use prost::encoding::{self, WireType};
     let mut t = Test::new(false);
     let id = create(&mut t, "Mixed");
     let mut changes: Vec<_> = (4..=60)
@@ -7126,6 +7127,40 @@ fn saved_pages_match_the_decoded_file_and_find_damage() {
     // Preflight reads the whole file; paging stops after the requested rules.
     assert!(t.store.part_bytes > trailing.len());
     assert!(t.store.part_bytes < 2 * trailing.len());
+
+    let mut grouped = header.clone();
+    // Both outer group keys cross the store's seven-byte read boundaries.
+    let group = 2048;
+    encoding::uint32::encode(3, &128, &mut grouped);
+    let group_start = grouped.len();
+    encoding::encode_key(group, WireType::StartGroup, &mut grouped);
+    encoding::encode_key(2, WireType::StartGroup, &mut grouped);
+    encoding::uint32::encode(1, &99, &mut grouped);
+    encoding::bytes::encode(2, &vec![0xff; 40], &mut grouped);
+    encoding::encode_key(2, WireType::EndGroup, &mut grouped);
+    let group_end = grouped.len();
+    encoding::encode_key(group, WireType::EndGroup, &mut grouped);
+    t.store
+        .records
+        .insert(key, [grouped.as_slice(), payload].concat());
+    let whole: Vec<_> = block_on(profiles::rules(&mut t.store, id))
+        .unwrap()
+        .iter()
+        .collect();
+    assert_eq!(whole, all);
+    assert_eq!(
+        block_on(profiles::saved_page(&mut t.store, id, None, 1000)),
+        Ok(whole)
+    );
+
+    let open_group = &grouped[group_start..group_end];
+    let mut wrong_end = Vec::new();
+    encoding::encode_key(group + 1, WireType::EndGroup, &mut wrong_end);
+    let mut rule_group = Vec::new();
+    encoding::encode_key(2, WireType::StartGroup, &mut rule_group);
+    encoding::encode_key(2, WireType::EndGroup, &mut rule_group);
+    let mut rule_varint = Vec::new();
+    encoding::uint32::encode(2, &1, &mut rule_varint);
     for invalid in [
         payload.to_vec(),
         [bytes.as_slice(), header.as_slice()].concat(),
@@ -7133,13 +7168,17 @@ fn saved_pages_match_the_decoded_file_and_find_damage() {
         [payload, &[8, 0]].concat(),
         [payload, &[10, 1, 2]].concat(),
         [payload, &[8, 0x80]].concat(),
+        [bytes.as_slice(), open_group].concat(),
+        [bytes.as_slice(), open_group, wrong_end.as_slice()].concat(),
+        [bytes.as_slice(), rule_group.as_slice()].concat(),
+        [bytes.as_slice(), rule_varint.as_slice()].concat(),
     ] {
         t.store.records.insert(key, invalid);
         assert_eq!(
             block_on(profiles::rules(&mut t.store, id)),
             Err(cordial_core::storage::Error::Corrupt)
         );
-        for count in [0, 3] {
+        for count in [3, 0] {
             assert_eq!(
                 block_on(profiles::saved_page(&mut t.store, id, None, count)),
                 Err(cordial_core::storage::Error::Corrupt)

@@ -7,9 +7,6 @@ pub mod link;
 pub mod settings;
 pub mod translation;
 
-/// The largest integer saved preferences keep exactly in their JSON documents.
-pub const MAX_INTEGER: u64 = 9_007_199_254_740_991;
-
 /// A canonical absolute UTF-8 file path of at most 192 bytes.
 pub fn storage_path(path: &str) -> bool {
     (path == "/" || (!path.ends_with('/') && !path.contains("//")))

@@ -337,7 +337,6 @@ fn layout_shape(bytes: &[u8]) -> Result<(usize, usize), Error> {
                         && f.contents.len() <= crate::hid::DESCRIPTOR_BYTES,
                 )?;
             }
-            3 => return Err(Error::Corrupt),
             4 => check(f.contents.is_empty() || f.contents.len() == 16)?,
             5 => {
                 attributes += 1;
