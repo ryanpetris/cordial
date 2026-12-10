@@ -2,12 +2,11 @@
 //! published only once complete, never replacing a local file unless asked to.
 use crate::error::{Error, Result};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    path::Path,
 };
+use tempfile::{NamedTempFile, PersistError};
 
 /// The error for an existing destination that was not to be replaced.
 pub const EXISTS: &str = "the local file already exists";
@@ -24,200 +23,106 @@ pub fn check_destination(local: &Path, overwrite: bool) -> Result<()> {
     }
 }
 
-/// A private temporary file beside the destination, removed unless published.
-struct Temp {
-    path: PathBuf,
-    file: Option<fs::File>,
-}
-impl Temp {
-    fn create(local: &Path) -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let parent = local
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let name = local.file_name().unwrap().to_string_lossy();
-        let path = parent.join(format!(
-            ".{name}.{}.{}.part",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
-        let file = options.open(&path)?;
-        Ok(Self {
-            path,
-            file: Some(file),
-        })
-    }
-    fn publish(mut self, local: &Path, overwrite: bool) -> Result<()> {
-        let file = self.file.take().unwrap();
-        file.sync_all()?;
-        drop(file);
-        if overwrite {
-            fs::rename(&self.path, local)?;
-        } else {
-            publish_new(&self.path, local)?;
-        }
-        self.path = PathBuf::new();
-        Ok(())
-    }
-}
-/// Publishes `from` without replacing an existing destination. A filesystem without
-/// no-replace rename uses a hard link. Other failures leave the destination untouched.
-fn publish_new(from: &Path, local: &Path) -> Result<()> {
-    let result = match rename_noreplace(from, local) {
-        Err(Native::Unsupported) => link_noreplace(from, local),
-        Err(Native::Failed(e)) => Err(e),
-        Ok(()) => Ok(()),
-    };
-    result.map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => Error::new(EXISTS),
-        _ => Error::new(format!(
-            "couldn't save without risking replacing a local file: {e}"
-        )),
-    })
-}
-
-enum Native {
-    /// The filesystem has no atomic no-replace rename.
-    Unsupported,
-    Failed(io::Error),
-}
-
-fn rename_noreplace(from: &Path, local: &Path) -> std::result::Result<(), Native> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, from, CWD, local, RenameFlags::NOREPLACE).map_err(|e| {
-        if unsupported(e) {
-            Native::Unsupported
-        } else {
-            Native::Failed(e.into())
-        }
-    })
-}
-
-/// renameat2 errors meaning the flag is unavailable.
-fn unsupported(e: rustix::io::Errno) -> bool {
-    use rustix::io::Errno;
-    [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e)
-}
-
-/// A hard link never replaces; the temporary name is removed afterwards.
-fn link_noreplace(from: &Path, local: &Path) -> io::Result<()> {
-    fs::hard_link(from, local)?;
-    let _ = fs::remove_file(from);
-    Ok(())
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        self.file.take();
-        if !self.path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// Writes a downloaded file to `local` and returns its length.
 pub fn save(local: &Path, overwrite: bool, data: &[u8]) -> Result<u64> {
     check_destination(local, overwrite)?;
-    let mut temp = Temp::create(local)?;
-    temp.file.as_mut().unwrap().write_all(data)?;
-    temp.publish(local, overwrite)?;
+    let parent = local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    if overwrite {
+        temp.persist(local).map_err(io::Error::from)?;
+    } else {
+        publish_new(temp, local)?;
+    }
     Ok(data.len() as u64)
+}
+
+fn publish_new(temp: NamedTempFile, local: &Path) -> Result<()> {
+    temp.persist_noclobber(local)
+        .map(drop)
+        .or_else(|error| retry_with_hard_link(error, local))
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => Error::new(EXISTS),
+            _ => Error::new(format!(
+                "couldn't save without risking replacing a local file: {e}"
+            )),
+        })
+}
+
+fn retry_with_hard_link(error: PersistError, local: &Path) -> io::Result<()> {
+    // tempfile 3.27.0 falls back to a hard link on EINVAL and ENOSYS, but not EOPNOTSUPP.
+    if error.error.raw_os_error() == Some(rustix::io::Errno::OPNOTSUPP.raw_os_error()) {
+        fs::hard_link(error.file.path(), local)
+    } else {
+        Err(error.error)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cordial-publish-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use rustix::io::Errno;
 
     #[test]
-    fn publishing_new_never_replaces_a_file_created_meanwhile() {
-        let d = dir("race");
-        let (from, local) = (d.join("part"), d.join("out"));
-        fs::write(&from, b"new").unwrap();
+    fn a_competing_destination_is_kept_and_the_temporary_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out");
+        check_destination(&local, false).unwrap();
+        let mut temp = NamedTempFile::new_in(dir.path()).unwrap();
+        temp.write_all(b"new").unwrap();
+        let temp_path = temp.path().to_owned();
+
         fs::write(&local, b"appeared").unwrap();
-        assert_eq!(publish_new(&from, &local).unwrap_err().message, EXISTS);
+        assert_eq!(publish_new(temp, &local).unwrap_err().message, EXISTS);
         assert_eq!(fs::read(&local).unwrap(), b"appeared");
-        fs::remove_file(&local).unwrap();
-        publish_new(&from, &local).unwrap();
+        assert!(!temp_path.exists());
+
+        assert_eq!(save(&local, true, b"new").unwrap(), 3);
         assert_eq!(fs::read(&local).unwrap(), b"new");
-        fs::remove_dir_all(&d).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
-    fn failed_publication_never_replaces_and_reports_it() {
-        // A move that cannot be made (here, a missing source) fails and leaves
-        // no destination; nothing falls back to a replacing rename.
-        let d = dir("nolink");
-        let local = d.join("out");
-        let error = publish_new(&d.join("missing"), &local).unwrap_err();
-        assert!(
-            error.message.starts_with("couldn't save without risking"),
-            "{}",
-            error.message
-        );
+    fn failed_publication_leaves_no_destination_or_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("missing/out");
+        let temp = NamedTempFile::new_in(dir.path()).unwrap();
+        let temp_path = temp.path().to_owned();
+
+        let error = publish_new(temp, &local).unwrap_err();
+        assert!(error.message.starts_with("couldn't save without risking"));
         assert!(!local.exists());
-        fs::remove_dir_all(&d).unwrap();
+        assert!(!temp_path.exists());
     }
 
     #[test]
-    fn a_refused_download_keeps_the_destination_and_removes_its_temporary() {
-        let d = dir("temp");
-        let local = d.join("out");
-        let mut temp = Temp::create(&local).unwrap();
-        temp.file.as_mut().unwrap().write_all(b"new").unwrap();
+    fn hard_link_fallback_is_non_replacing_and_requires_unsupported_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out");
+        let failure = |error: Errno| {
+            let mut file = NamedTempFile::new_in(dir.path()).unwrap();
+            file.write_all(b"new").unwrap();
+            PersistError {
+                error: error.into(),
+                file,
+            }
+        };
+        let error = retry_with_hard_link(failure(Errno::ACCESS), &local).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!local.exists());
+
         fs::write(&local, b"appeared").unwrap();
-        assert_eq!(temp.publish(&local, false).unwrap_err().message, EXISTS);
+        let error = retry_with_hard_link(failure(Errno::OPNOTSUPP), &local).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&local).unwrap(), b"appeared");
-        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "temporary removed");
-        let mut temp = Temp::create(&local).unwrap();
-        temp.file.as_mut().unwrap().write_all(b"new").unwrap();
-        temp.publish(&local, true).unwrap();
-        assert_eq!(fs::read(&local).unwrap(), b"new");
-        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
-        fs::remove_dir_all(&d).unwrap();
-    }
 
-    #[test]
-    fn only_missing_flag_support_falls_back_to_a_link() {
-        use rustix::io::Errno;
-        for e in [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP] {
-            assert!(unsupported(e), "{e:?}");
-        }
-        for e in [Errno::EXIST, Errno::NOENT, Errno::ACCESS, Errno::XDEV] {
-            assert!(!unsupported(e), "{e:?}");
-        }
-    }
-
-    #[test]
-    fn native_rename_publishes_without_leaving_the_temporary() {
-        let d = dir("native");
-        let (from, local) = (d.join("part"), d.join("out"));
-        fs::write(&from, b"new").unwrap();
-        assert!(rename_noreplace(&from, &local).is_ok());
-        assert!(!from.exists());
-        fs::write(&from, b"newer").unwrap();
-        assert!(matches!(
-            rename_noreplace(&from, &local),
-            Err(Native::Failed(e)) if e.kind() == io::ErrorKind::AlreadyExists
-        ));
-        assert_eq!(fs::read(&local).unwrap(), b"new");
-        // The link fallback is equally non-replacing.
-        assert_eq!(
-            link_noreplace(&from, &local).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
         fs::remove_file(&local).unwrap();
-        link_noreplace(&from, &local).unwrap();
-        assert!(!from.exists() && fs::read(&local).unwrap() == b"newer");
-        fs::remove_dir_all(&d).unwrap();
+        retry_with_hard_link(failure(Errno::OPNOTSUPP), &local).unwrap();
+        assert_eq!(fs::read(&local).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

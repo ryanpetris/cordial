@@ -106,6 +106,12 @@ impl Handle {
     }
 }
 
+/// Running writes with their trace labels, and the result a message reports for one of them.
+type TracedWrites = (
+    Vec<((Slot, Ticket), String)>,
+    Option<((Slot, Ticket), &'static str)>,
+);
+
 struct Shell {
     app: App<Live>,
     gtk: adw::Application,
@@ -257,13 +263,43 @@ fn app_actions(gtk: &adw::Application, ctx: &Rc<Ctx>) -> gio::SimpleAction {
 impl Shell {
     /// Applies a backend message, reporting a tracked action's failure.
     fn message(&mut self, m: Msg) {
-        let writes: Vec<_> = self
+        let traced = self.write_trace.is_some().then(|| self.trace_writes(&m));
+        let finished = match &m {
+            Msg::Fleet(slot, e) => match e.as_ref() {
+                Event::Done { ticket, .. } => self.tracked.remove(&(*slot, *ticket)),
+                Event::Closed => {
+                    self.tracked.retain(|(s, _), _| s != slot);
+                    None
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        self.app.update(m);
+        if let (Some(trace), Some((writes, outcome))) = (&mut self.write_trace, traced) {
+            for (key, target) in writes {
+                if !self.app.jobs.contains_key(&key) {
+                    let result = outcome
+                        .filter(|(done, _)| *done == key)
+                        .map_or("unknown", |(_, result)| result);
+                    let _ = writeln!(trace, "{target} {result}");
+                }
+            }
+        }
+        if let Some(spot) = finished {
+            self.report(&spot);
+        }
+    }
+
+    /// The traced writes running before a message, and the outcome it reports for one of them.
+    fn trace_writes(&self, m: &Msg) -> TracedWrites {
+        let writes = self
             .app
             .jobs
             .iter()
             .filter_map(|(key, job)| trace_target(job).map(|target| (*key, target)))
             .collect();
-        let outcome = match &m {
+        let outcome = match m {
             Msg::Fleet(slot, event) => match event.as_ref() {
                 Event::Done { ticket, result, .. } => Some((
                     (*slot, *ticket),
@@ -277,31 +313,7 @@ impl Shell {
             },
             _ => None,
         };
-        let finished = match &m {
-            Msg::Fleet(slot, e) => match e.as_ref() {
-                Event::Done { ticket, .. } => self.tracked.remove(&(*slot, *ticket)),
-                Event::Closed => {
-                    self.tracked.retain(|(s, _), _| s != slot);
-                    None
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        self.app.update(m);
-        if let Some(trace) = &mut self.write_trace {
-            for (key, target) in writes {
-                if !self.app.jobs.contains_key(&key) {
-                    let result = outcome
-                        .filter(|(done, _)| *done == key)
-                        .map_or("unknown", |(_, result)| result);
-                    let _ = writeln!(trace, "{target} {result}");
-                }
-            }
-        }
-        if let Some(spot) = finished {
-            self.report(&spot);
-        }
+        (writes, outcome)
     }
 
     /// Notifies why a background action failed unless its feedback is already on screen.

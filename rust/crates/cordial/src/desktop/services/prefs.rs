@@ -80,22 +80,16 @@ fn values(p: Preferences) -> [(&'static str, glib::Variant); 5] {
     ]
 }
 
-/// One Exec argument, quoted for a desktop entry: `"`, `` ` ``, `$`, and `\` take a backslash
-/// inside double quotes, the value's own escaping then doubles each backslash, and `%` is
-/// written `%%`.
+/// Quotes one `Exec` argument and doubles literal `%` characters. `KeyFile` escapes the value.
 fn quote(arg: &str) -> String {
     let mut out = String::from("\"");
     for c in arg.chars() {
         match c {
-            '"' | '`' | '$' => {
-                out.push_str(r"\\");
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
                 out.push(c);
             }
-            '\\' => out.push_str(r"\\\\"),
             '%' => out.push_str("%%"),
-            '\n' => out.push_str(r"\n"),
-            '\t' => out.push_str(r"\t"),
-            '\r' => out.push_str(r"\r"),
             _ => out.push(c),
         }
     }
@@ -108,11 +102,16 @@ fn entry(exe: &Path) -> io::Result<String> {
     let exe = exe
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the path isn't UTF-8"))?;
-    Ok(format!(
-        "[Desktop Entry]\nType=Application\nName=Cordial\nComment=Manage Cordial Bluetooth adapters\nExec={} desktop --hidden\nIcon={}\nX-GNOME-Autostart-enabled=true\nTerminal=false\n",
-        quote(exe),
-        crate::desktop::APP_ID,
-    ))
+    let file = glib::KeyFile::new();
+    let group = glib::KEY_FILE_DESKTOP_GROUP;
+    file.set_string(group, "Type", "Application");
+    file.set_string(group, "Name", "Cordial");
+    file.set_string(group, "Comment", "Manage Cordial Bluetooth adapters");
+    file.set_string(group, "Exec", &format!("{} desktop --hidden", quote(exe)));
+    file.set_string(group, "Icon", crate::desktop::APP_ID);
+    file.set_boolean(group, "X-GNOME-Autostart-enabled", true);
+    file.set_boolean(group, "Terminal", false);
+    Ok(file.to_data().into())
 }
 
 /// Replaces `path` with `text` in one step, so a failed write leaves the old file.
@@ -723,14 +722,32 @@ mod tests {
     }
 
     #[test]
-    fn quotes_exec_arguments() {
-        assert_eq!(quote("/usr/bin/cordial"), r#""/usr/bin/cordial""#);
-        assert_eq!(quote("/a b/c"), r#""/a b/c""#);
-        assert_eq!(quote(r#"/a"b"#), r#""/a\\"b""#);
-        assert_eq!(quote("/$HOME/`x`"), r#""/\\$HOME/\\`x\\`""#);
-        assert_eq!(quote(r"/a\b"), r#""/a\\\\b""#);
-        assert_eq!(quote("/100%"), r#""/100%%""#);
-        assert_eq!(quote("/a\nb"), r#""/a\nb""#);
+    fn autostart_exec_preserves_the_launcher_argument() {
+        for exe in [
+            "/usr/bin/cordial",
+            "/a b/c",
+            r#"/a"b"#,
+            "/$HOME/`x`",
+            r"/a\b",
+            "/100%f",
+            "/a\nb\tc\rd",
+        ] {
+            let file = glib::KeyFile::new();
+            file.load_from_data(&entry(Path::new(exe)).unwrap(), glib::KeyFileFlags::NONE)
+                .unwrap();
+            let exec = file.string(glib::KEY_FILE_DESKTOP_GROUP, "Exec").unwrap();
+            let args = glib::shell_parse_argv(exec.as_str()).unwrap();
+            // The launcher expands each `%%` to one literal `%` after parsing the argument.
+            assert_eq!(
+                args,
+                [
+                    std::ffi::OsString::from(exe.replace('%', "%%")),
+                    "desktop".into(),
+                    "--hidden".into(),
+                ],
+                "{exe:?}"
+            );
+        }
     }
 
     #[test]

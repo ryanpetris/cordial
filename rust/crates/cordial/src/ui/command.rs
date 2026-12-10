@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use cordial_protocol::{OutputMode, Platform, Transport, profile_rule};
-use std::path::PathBuf;
+use std::{ops::Range, path::PathBuf};
 
 /// A shell command: its words, argument syntax, and description, in help order.
 struct Spec {
@@ -546,18 +546,28 @@ fn heads(st: Option<&State>) -> Vec<&'static str> {
 /// Splits a command line into words, accepting quoted names and escaped
 /// characters without invoking a shell.
 pub fn split(line: &str) -> Result<Vec<String>, String> {
+    let (words, open) = tokens(line);
+    if open {
+        return Err("unfinished quote or escape".into());
+    }
+    Ok(words.into_iter().map(|(_, word)| word).collect())
+}
+
+/// The words of a line, each with the span of line text it comes from, and whether the line
+/// ends inside a quote or escape. An unfinished quote or escape still ends the last word.
+fn tokens(line: &str) -> (Vec<(Range<usize>, String)>, bool) {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
-    let (mut escaped, mut started) = (false, false);
-    for c in line.chars() {
+    let mut escaped = false;
+    let mut start = None;
+    for (i, c) in line.char_indices() {
         if escaped {
             word.push(c);
             escaped = false;
-            started = true;
         } else if c == '\\' && quote != Some('\'') {
             escaped = true;
-            started = true;
+            start.get_or_insert(i);
         } else if let Some(q) = quote {
             if c == q {
                 quote = None;
@@ -566,24 +576,20 @@ pub fn split(line: &str) -> Result<Vec<String>, String> {
             }
         } else if c == '\'' || c == '"' {
             quote = Some(c);
-            started = true;
+            start.get_or_insert(i);
         } else if c.is_whitespace() {
-            if started {
-                out.push(std::mem::take(&mut word));
-                started = false;
+            if let Some(start) = start.take() {
+                out.push((start..i, std::mem::take(&mut word)));
             }
         } else {
-            started = true;
+            start.get_or_insert(i);
             word.push(c);
         }
     }
-    if quote.is_some() || escaped {
-        return Err("unfinished quote or escape".into());
+    if let Some(start) = start {
+        out.push((start..line.len(), word));
     }
-    if started {
-        out.push(word);
-    }
-    Ok(out)
+    (out, quote.is_some() || escaped)
 }
 
 /// A parsed command line: local commands, or an adapter command.
@@ -933,29 +939,6 @@ pub fn resolve_candidate(word: &str, st: &State) -> Option<u32> {
     }
 }
 
-/// Splits a command line before the word being typed, which may be empty or
-/// an unfinished quoted name.
-fn last_word(line: &str) -> (&str, &str) {
-    let (mut start, mut escaped) = (0, false);
-    let mut quote: Option<char> = None;
-    for (i, c) in line.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if c == '\\' && quote != Some('\'') {
-            escaped = true;
-        } else if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-        } else if c == '\'' || c == '"' {
-            quote = Some(c);
-        } else if c.is_whitespace() {
-            start = i + c.len_utf8();
-        }
-    }
-    line.split_at(start)
-}
-
 /// A setting's fine and coarse integer increments; coarse is zero when the
 /// range is small enough for fine steps alone.
 pub fn steps(s: &Setting) -> (i64, i64) {
@@ -966,15 +949,18 @@ pub fn steps(s: &Setting) -> (i64, i64) {
     }
 }
 
-/// A word as the shell line takes it back, quoted when needed. A word with characters the
-/// terminal can't show safely is never offered: shown escaped, it wouldn't name the same thing.
-fn shell_word(word: String) -> Option<String> {
-    if safe(&word) != word {
-        None
-    } else if word.contains(char::is_whitespace) || word.contains(['"', '\'', '\\']) {
-        Some(quote(&word))
+/// Whether completion can offer a word. A word with characters the terminal can't show safely
+/// is never offered: shown escaped, it wouldn't name the same thing.
+fn showable(word: &str) -> bool {
+    safe(word) == word
+}
+
+/// A word as the shell line takes it back, quoted when needed.
+fn shell_word(word: &str) -> String {
+    if word.is_empty() || word.contains(char::is_whitespace) || word.contains(['"', '\'', '\\']) {
+        quote(word)
     } else {
-        Some(word)
+        word.to_owned()
     }
 }
 
@@ -988,7 +974,8 @@ fn value_words(s: &Setting) -> Vec<String> {
     if !choices.is_empty() {
         return choices
             .iter()
-            .filter_map(|c| shell_word(value_string(s.field.leaf, c)))
+            .map(|c| value_string(s.field.leaf, c))
+            .filter(|c| showable(c))
             .collect();
     }
     if let Some((min, max, fine)) = settings::range(s)
@@ -1003,7 +990,7 @@ fn value_words(s: &Setting) -> Vec<String> {
     Vec::new()
 }
 
-/// IDs, and quoted names that identify exactly one, of the candidates `pair start` takes or the
+/// IDs, and names that identify exactly one, of the candidates `pair start` takes or the
 /// saved devices other commands take, for those `accepts`. A name that is a number is reached
 /// by its ID.
 fn device_words(st: &State, cmd: &str, accepts: impl Fn(u32) -> bool) -> Vec<String> {
@@ -1026,12 +1013,16 @@ fn device_words(st: &State, cmd: &str, accepts: impl Fn(u32) -> bool) -> Vec<Str
         } else {
             resolve(name, st) == Some(id)
         };
-        if !name.is_empty() && names_id && matches!(Target::parse(name), Ok(Target::Name(_))) {
-            words.extend(shell_word(name.to_owned()));
+        if !name.is_empty()
+            && names_id
+            && showable(name)
+            && matches!(Target::parse(name), Ok(Target::Name(_)))
+        {
+            words.push(name.to_owned());
         }
         words.push(id.to_string());
     }
-    words.sort();
+    words.sort_by_cached_key(|w| shell_word(w));
     words.dedup();
     words
 }
@@ -1115,12 +1106,12 @@ fn profile_words(st: &State) -> Vec<String> {
         let named = !profile.name.is_empty()
             && profile.name != "none"
             && matches!(Target::parse(&profile.name), Ok(Target::Name(_)));
-        if unique && named {
-            words.extend(shell_word(profile.name.clone()));
+        if unique && named && showable(&profile.name) {
+            words.push(profile.name.clone());
         }
         words.push(profile.id.to_string());
     }
-    words.sort();
+    words.sort_by_cached_key(|w| shell_word(w));
     words.dedup();
     words
 }
@@ -1243,21 +1234,25 @@ fn completions(words: &[String], st: Option<&State>) -> Vec<String> {
     next
 }
 
-/// Complete command lines for Tab to cycle through from `base`.
+/// Complete command lines for Tab to cycle through from `base`. Candidates match the word being
+/// typed by its unquoted text, which may still be inside a quote, and replace it quoted as
+/// needed.
 pub fn complete(base: &str, st: Option<&State>) -> Vec<String> {
-    if !base.contains(char::is_whitespace) {
+    let (mut words, _) = tokens(base);
+    let (head, partial) = match words.pop() {
+        Some((span, word)) if span.end == base.len() => (&base[..span.start], word),
+        last => {
+            words.extend(last);
+            (base, String::new())
+        }
+    };
+    let words: Vec<String> = words.into_iter().map(|(_, word)| word).collect();
+    if words.is_empty() {
         return heads(st)
             .into_iter()
-            .filter(|c| c.starts_with(base))
-            .map(|c| format!("{c} "))
+            .filter(|c| c.starts_with(&partial))
+            .map(|c| format!("{head}{c} "))
             .collect();
-    }
-    let (head, partial) = last_word(base);
-    let Ok(words) = split(head) else {
-        return Vec::new();
-    };
-    if words.is_empty() {
-        return Vec::new();
     }
     let command_word = |v: &str| {
         SPECS.iter().any(|s| {
@@ -1269,11 +1264,11 @@ pub fn complete(base: &str, st: Option<&State>) -> Vec<String> {
     };
     completions(&words, st)
         .into_iter()
-        .filter(|v| v.starts_with(partial))
+        .filter(|v| v.starts_with(&partial))
         .map(|v| {
             // Command words take a space so the next word can follow.
             let space = if command_word(&v) { " " } else { "" };
-            format!("{head}{v}{space}")
+            format!("{head}{}{space}", shell_word(&v))
         })
         .collect()
 }
@@ -1615,6 +1610,28 @@ pub(crate) mod tests {
         );
         let line = &pair[0];
         assert_eq!(split(line).unwrap(), ["pair", "start", "Two Words"]);
+    }
+
+    #[test]
+    fn completion_matches_the_unquoted_word_being_typed() {
+        let mut st = state();
+        let new = ["pair start \"New Keyboard\""];
+        for line in [
+            "pair start New",
+            "pair start \"New",
+            "pair start 'New K",
+            "pair start New\\ K",
+            "pair start \"New Keyboard\"",
+        ] {
+            assert_eq!(complete(line, Some(&st)), new, "{line}");
+        }
+        assert!(complete("pair start 'Old", Some(&st)).is_empty());
+        assert_eq!(complete("\"dev", Some(&st)), ["device "]);
+        st.candidates[0].name = "Caf\u{e9} Pad".into();
+        assert_eq!(
+            complete("pair start \"Caf\u{e9}", Some(&st)),
+            ["pair start \"Caf\u{e9} Pad\""]
+        );
     }
 
     #[test]

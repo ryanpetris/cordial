@@ -466,6 +466,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "unicode-properties",
  "unicode-segmentation",
  "unicode-width 0.2.2",
