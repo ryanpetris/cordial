@@ -100,6 +100,7 @@ pub struct MappingUpdate {
 /// Queues source transitions and retains actions for held mapped inputs.
 pub struct Forwarder {
     mappings: [Option<alloc::boxed::Box<crate::profiles::Mapper>>; SOURCES],
+    mapping_activity: bool,
     received: [Held; SOURCES],
     applied: [Held; SOURCES],
     sent: Held,
@@ -123,6 +124,7 @@ impl Default for Forwarder {
     fn default() -> Self {
         Self {
             mappings: core::array::from_fn(|_| None),
+            mapping_activity: false,
             received: [Held::default(); SOURCES],
             applied: [Held::default(); SOURCES],
             sent: Held::default(),
@@ -234,11 +236,17 @@ impl Forwarder {
     ) -> Result<(), Error> {
         self.map_input(source, input, Some(gamepad))
     }
-    pub(crate) fn produces_gamepad(&self, source: usize) -> bool {
+    pub(crate) fn layers_produce_gamepad(&self, source: usize) -> bool {
         self.mappings
             .get(source)
             .and_then(Option::as_ref)
-            .is_some_and(|m| m.produces_gamepad())
+            .is_some_and(|m| m.layers_produce_gamepad())
+    }
+    pub(crate) fn holds_gamepad(&self, source: usize) -> bool {
+        self.mappings
+            .get(source)
+            .and_then(Option::as_ref)
+            .is_some_and(|m| m.holds_gamepad())
     }
     /// Latest mapped state, independent of USB slot ownership.
     pub fn gamepad(&self, source: usize) -> crate::hid::Gamepad {
@@ -246,6 +254,11 @@ impl Forwarder {
             .get(source)
             .and_then(Option::as_ref)
             .map_or_else(crate::hid::Gamepad::default, |mapper| mapper.gamepad_output)
+    }
+
+    /// Whether input ran through a mapper since the last check.
+    pub(crate) fn take_mapping_activity(&mut self) -> bool {
+        core::mem::take(&mut self.mapping_activity)
     }
     fn map_input(
         &mut self,
@@ -260,6 +273,7 @@ impl Forwarder {
             self.mappings[source] = Some(alloc::boxed::Box::new(crate::profiles::Mapper::new()));
         }
         if let Some(mapper) = &mut self.mappings[source] {
+            self.mapping_activity = true;
             input.held = mapper
                 .held_with_gamepad(input.held, gamepad.unwrap_or_default())?
                 .0;

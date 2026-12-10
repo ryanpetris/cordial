@@ -168,6 +168,7 @@ impl<'a> Priority<'a> {
                     self.io.wake.request(input_status);
                 }
             }
+            // Give USB each digital transition before the next event can replace it.
             #[cfg(feature = "gamepad")]
             self.io
                 .outputs
@@ -193,8 +194,6 @@ impl<'a> Priority<'a> {
                 }
             }
         }
-        #[cfg(feature = "gamepad")]
-        app.set_output_enumeration(Some(self.io.outputs.enumeration(status.input_ready())));
         app.operate(store, radio, status.leds, now).await;
         #[cfg(feature = "gamepad")]
         self.io

@@ -135,32 +135,6 @@ struct RawQueue {
     interface_number: AtomicU8,
 }
 
-/// The configuration interfaces USB starts with: the saved enabled set, without interfaces whose
-/// profile no longer exists. A board without profiles, or unreadable preferences, start with none.
-pub async fn saved_interfaces<S: RecordStore>(store: &mut S, profiles_supported: bool) -> u8 {
-    if !profiles_supported {
-        return 0;
-    }
-    let Ok(preference) = Policies { store: &mut *store }.load_adapter().await else {
-        return 0;
-    };
-    let mut set = 0;
-    for entry in preference
-        .configuration_interfaces
-        .iter()
-        .filter(|p| p.enabled)
-    {
-        if let Some(id) = entry.profile
-            && !matches!(
-                profiles::metadata(store, id).await,
-                Err(records::Error::Missing)
-            )
-        {
-            set |= entry.interface.bit();
-        }
-    }
-    set
-}
 /// Scan validated saved policies before the first enumeration, using the runtime allocator.
 pub async fn saved_topology<S: RecordStore>(
     store: &mut S,
@@ -174,14 +148,24 @@ pub async fn saved_topology<S: RecordStore>(
     {
         manager.output_support = outputs::SUPPORT;
     }
-    if let Ok(preference) = (Policies { store: &mut *store }).load_adapter().await {
-        manager.preference = preference;
+    manager.preference = (Policies { store: &mut *store })
+        .load_adapter()
+        .await
+        .unwrap_or_default();
+    if profiles_supported
+        && let Some(entry) = manager
+            .preference
+            .configuration_interfaces
+            .iter_mut()
+            .find(|p| p.enabled)
+        && let Some(id) = entry.profile
+        && matches!(
+            profiles::metadata(store, id).await,
+            Err(records::Error::Missing)
+        )
+    {
+        entry.enabled = false;
     }
-    let interfaces = saved_interfaces(store, profiles_supported).await;
-    manager
-        .preference
-        .configuration_interfaces
-        .retain(|p| interfaces & p.interface.bit() != 0);
     let mut peers = alloc::vec::Vec::new();
     let mut after = 0;
     loop {

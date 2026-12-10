@@ -8436,22 +8436,43 @@ fn gamepad_enumeration_reports_capacity_and_device_state_changes() {
             p::OutputMode::Xinput,
         ],
     }];
+    let profile = create(&mut t, "Controls");
+    let route = |axis, invert| {
+        rule(
+            usage(1, 5),
+            usage(1, 0x30),
+            p::profile_rule::Effect::Axis(p::profile_rule::Axis {
+                destination: Some(usage(1, axis)),
+                invert,
+            }),
+        )
+    };
+    assert_eq!(
+        t.ok(Command::SetProfileRules(p::SetProfileRules {
+            profile,
+            changes: vec![route(0x31, false)],
+        })),
+        None
+    );
     t.set_device(p::SetDevice {
         device: SAVED,
         output_preferences: vec![output(p::OutputMode::Hid)],
+        profiles: Some(p::ProfileLayers {
+            profiles: vec![profile],
+        }),
         ..Default::default()
     });
     let descriptor = Descriptor::from_slice(
         ServiceId(8),
         &[
             5, 1, 9, 5, 0xa1, 1, 5, 9, 0x19, 1, 0x29, 8, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8, 0x81,
-            2, 0xc0,
+            2, 5, 1, 9, 0x30, 0x26, 0xff, 0, 0x75, 8, 0x95, 1, 0x81, 2, 0xc0,
         ],
     )
     .unwrap();
     let link = connect_saved(&mut t, vec![descriptor]);
     t.event(Event::Input(
-        InputReport::new(link, ServiceId(8), 0, &[0]).unwrap(),
+        InputReport::new(link, ServiceId(8), 0, &[0, 0x40]).unwrap(),
     ));
     t.events();
     let before = t.device(SAVED);
@@ -8498,7 +8519,22 @@ fn gamepad_enumeration_reports_capacity_and_device_state_changes() {
     );
     status.output_support = status_before.output_support.clone();
     assert_eq!(status, status_before);
+    let initial = t.app.gamepad_outputs().hid[0];
+    assert_eq!(initial.occupant, Some(link));
+    assert_eq!(initial.gamepad.axes_valid, 1 << 1);
+    assert_eq!(initial.gamepad.axes[1], 0x4040);
+    assert_eq!(
+        t.ok(Command::SetProfileRules(p::SetProfileRules {
+            profile,
+            changes: vec![route(0x33, true)],
+        })),
+        None
+    );
     let held = t.app.gamepad_outputs();
+    assert_eq!(held.hid[0].occupant, Some(link));
+    assert_eq!(held.hid[0].generation, initial.generation);
+    assert_eq!(held.hid[0].gamepad.axes_valid, 1 << 3);
+    assert_eq!(held.hid[0].gamepad.axes[3], 0xbfbf);
     enumeration.ready = false;
     t.app.set_output_enumeration(Some(enumeration));
     assert_eq!(t.app.gamepad_outputs(), held);
@@ -8520,7 +8556,7 @@ fn gamepad_enumeration_reports_capacity_and_device_state_changes() {
     TRACK.set(true);
     for buttons in 0..200 {
         t.event(Event::Input(
-            InputReport::new(link, ServiceId(8), 0, &[buttons]).unwrap(),
+            InputReport::new(link, ServiceId(8), 0, &[buttons, 0x40]).unwrap(),
         ));
         assert_eq!(
             t.app.gamepad_outputs().hid[0].gamepad.buttons,

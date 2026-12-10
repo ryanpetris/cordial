@@ -1468,6 +1468,7 @@ fn gamepad_assignments_release_for_layout_storage_policy_and_backend_failures() 
     let a = connect_pad(&mut manager, &mut radio, 77);
     let original = manager.gamepad_outputs().hid[0];
     manager.relayout(a, descriptor()).unwrap();
+    manager.reconcile_outputs();
     assert_eq!(manager.gamepad_outputs().hid[0].occupant, None);
     assert_eq!(
         record(&manager, &mut store, 77).outputs[0].status,
@@ -1479,6 +1480,7 @@ fn gamepad_assignments_release_for_layout_storage_policy_and_backend_failures() 
         }))
     );
     manager.relayout(a, pad_descriptor()).unwrap();
+    manager.reconcile_outputs();
     assert!(manager.gamepad_outputs().hid[0].generation > original.generation);
     manager.fail_storage();
     assert_eq!(manager.gamepad_outputs().hid[0].occupant, None);
@@ -1489,8 +1491,10 @@ fn gamepad_assignments_release_for_layout_storage_policy_and_backend_failures() 
         ))
     );
     manager.storage_ready = true;
+    manager.reconcile_outputs();
     let resumed = manager.gamepad_outputs().hid[0];
     manager.output_support = &[];
+    manager.reconcile_outputs();
     assert_eq!(manager.gamepad_outputs().hid[0].occupant, None);
     assert_eq!(
         record(&manager, &mut store, 77).outputs[0].status,
@@ -1505,6 +1509,7 @@ fn gamepad_assignments_release_for_layout_storage_policy_and_backend_failures() 
         role: p::Role::Gamepad,
         modes: &[Hid],
     }];
+    manager.reconcile_outputs();
     assert!(manager.gamepad_outputs().hid[0].generation > resumed.generation);
     change(&mut manager, &mut store, &mut radio, 77, |p| {
         p.blocked = true
@@ -1535,9 +1540,10 @@ fn failed_relayout_releases_gamepad_controls_before_the_caller_closes() {
             1,
         )
         .unwrap();
-    assert!(manager.relayout(a, Vec::new()).is_err());
-    assert_eq!(manager.gamepad_outputs().hid[0].occupant, None);
+    let error = manager.relayout(a, Vec::new()).unwrap_err();
     assert_eq!(manager.gamepad_outputs().hid[0].gamepad, Gamepad::default());
+    manager.close(a, Some(error), &mut radio);
+    assert_eq!(manager.gamepad_outputs().hid[0].occupant, None);
 }
 
 #[test]
@@ -1585,6 +1591,7 @@ fn rediscovery_keeps_a_gamepad_slot_neutral_until_the_layout_or_link_ends() {
         match outcome {
             Outcome::Gamepad => {
                 manager.connected(owner, pad_descriptor(), 255, 2).unwrap();
+                manager.reconcile_outputs();
                 let restored = manager.gamepad_outputs().hid;
                 assert_eq!(restored[0].occupant, Some(owner));
                 assert_eq!(restored[0].generation, original[0].generation);
@@ -1594,6 +1601,7 @@ fn rediscovery_keeps_a_gamepad_slot_neutral_until_the_layout_or_link_ends() {
             }
             Outcome::Keyboard => {
                 manager.connected(owner, descriptor(), 255, 2).unwrap();
+                manager.reconcile_outputs();
             }
             Outcome::SetupError => {
                 let error = manager.connected(owner, Vec::new(), 255, 2).unwrap_err();

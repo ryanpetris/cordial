@@ -290,14 +290,17 @@ impl Manager {
         enumeration: Option<crate::outputs::Enumeration>,
     ) -> bool {
         let old = self.output_runtime.enumeration;
+        if old == enumeration {
+            return false;
+        }
         if old.map(|e| (e.generation, e.plan)) != enumeration.map(|e| (e.generation, e.plan)) {
             for c in self.connections.iter().flatten() {
                 self.output_runtime.release(c.id);
             }
         }
         self.output_runtime.enumeration = enumeration;
-        self.reconcile_outputs();
-        old != enumeration
+        self.reconcile_output_slots();
+        true
     }
 
     /// Actual enumerated capacity, independent of saved choices and USB readiness.
@@ -305,18 +308,17 @@ impl Manager {
         self.output_runtime.slots(mode)
     }
 
-    /// Reconciles connections and current profile rules before returning mapped controls.
-    /// The USB worker owns neutral-before-replacement ordering and checks snapshot identity
-    /// immediately before transmission. The application never queues USB gamepad reports.
-    pub fn gamepad_outputs(&mut self) -> crate::outputs::Snapshots {
-        self.reconcile_outputs();
+    /// Reads the current per-slot gamepad controls without updating assignments or mappings.
+    pub fn gamepad_outputs(&self) -> crate::outputs::Snapshots {
         self.output_runtime.snapshots
     }
 
     fn gamepad_source(&self, c: &Connection) -> bool {
+        let source = c.id.slot as usize;
         c.runtime.as_ref().is_some_and(|r| {
             r.roles & crate::outputs::GAMEPAD != 0
-                || self.forward.produces_gamepad(c.id.slot as usize)
+                || self.forward.holds_gamepad(source)
+                || self.forward.layers_produce_gamepad(source)
         })
     }
     fn output_candidate(&self, c: &Connection) -> bool {
@@ -427,9 +429,8 @@ impl Manager {
         (state, None)
     }
 
-    /// Keeps surviving assignments and fills each mode's lowest available slot.
+    /// Reapplies the current profile rules to held input and updates USB assignments.
     pub fn reconcile_outputs(&mut self) {
-        use cordial_protocol::{OutputMode, Role};
         for c in self.connections.iter_mut().flatten().filter(|c| !c.closing) {
             let assigned = c
                 .device
@@ -445,6 +446,31 @@ impl Manager {
                     .update(c.id, self.forward.gamepad(c.id.slot as usize));
             }
         }
+        self.reconcile_output_slots();
+    }
+
+    /// Publishes input already mapped by HID++ timers or write completion.
+    pub(crate) fn refresh_mapped_outputs(&mut self) {
+        if !self.forward.take_mapping_activity() {
+            return;
+        }
+        for slot in self
+            .output_runtime
+            .snapshots
+            .hid
+            .iter_mut()
+            .chain(&mut self.output_runtime.snapshots.xinput)
+        {
+            if let Some(link) = slot.occupant {
+                slot.gamepad = self.forward.gamepad(link.slot as usize);
+            }
+        }
+        self.reconcile_output_slots();
+    }
+
+    /// Keeps surviving assignments and fills each mode's lowest available slot.
+    pub(crate) fn reconcile_output_slots(&mut self) {
+        use cordial_protocol::{OutputMode, Role};
         let candidates: [_; ACTIVE_CONNECTIONS] = core::array::from_fn(|index| {
             let c = self.connections[index].as_ref()?;
             let d = self.devices[c.device?].as_ref()?;
@@ -1269,6 +1295,7 @@ impl Manager {
         self.connection_mut(id).unwrap().maps = layout.map(crate::layouts::maps);
         let slot = device.unwrap();
         self.devices[slot].as_mut().unwrap().state = State::Connecting;
+        self.reconcile_output_slots();
         Ok(Some(slot))
     }
     pub fn close<B: Bluetooth>(&mut self, id: LinkId, error: Option<Error>, radio: &mut B) {
@@ -1293,7 +1320,7 @@ impl Manager {
                 live.catalog.connection(false, hidpp);
             }
         }
-        self.reconcile_outputs();
+        self.reconcile_output_slots();
     }
     pub fn disconnect<B: Bluetooth>(&mut self, slot: usize, radio: &mut B) -> Result<(), Error> {
         let d = self
@@ -1555,7 +1582,7 @@ impl Manager {
             && let Ok(sequence) = self.release_layout(id, slot)
         {
             self.connection_mut(id).unwrap().layout_sequence = Some(sequence);
-            self.reconcile_outputs();
+            self.reconcile_output_slots();
         }
         Some(slot)
     }
@@ -1635,7 +1662,7 @@ impl Manager {
             }
         }
         self.forward.remove(id.slot as usize);
-        self.reconcile_outputs();
+        self.reconcile_output_slots();
         Some(c.device)
     }
     /// Uses only the current connection's PnP observation for built-in selection.
@@ -1680,6 +1707,10 @@ impl Manager {
             return Ok(false);
         };
         let link = c.runtime.as_mut().unwrap();
+        let source = report.link.slot as usize;
+        let mapped_only =
+            !self.output_support.is_empty() && link.roles & crate::outputs::GAMEPAD == 0;
+        let held_gamepad = mapped_only && self.forward.holds_gamepad(source);
         let result = link.input(
             report.service,
             report.report_id,
@@ -1697,13 +1728,20 @@ impl Manager {
             .any(|s| s.occupant == Some(report.link))
         {
             self.output_runtime
-                .update(report.link, self.forward.gamepad(report.link.slot as usize));
+                .update(report.link, self.forward.gamepad(source));
         }
         let changed = result?;
         // The first-input wait ends with input that reached the forwarder.
         if link.take_input_forwarded() {
             c.starting = None;
             self.last_input = Some(now);
+            // A held remap can keep a gamepad role after its rule is removed.
+            if mapped_only
+                && held_gamepad != self.forward.holds_gamepad(source)
+                && !self.forward.layers_produce_gamepad(source)
+            {
+                self.reconcile_output_slots();
+            }
         }
         Ok(changed)
     }
@@ -1801,8 +1839,10 @@ impl Manager {
         let Some(live) = self.devices[slot].as_mut().and_then(|d| d.live.as_mut()) else {
             return Ok(None);
         };
+        self.forward.take_mapping_activity();
         let changed =
             link.output_complete(id, result, &mut live.catalog, &mut self.forward, now)?;
+        self.refresh_mapped_outputs();
         Ok(changed.then_some(slot))
     }
     /// Reads a connected device's saved policy and preferences once its connection has forwarded

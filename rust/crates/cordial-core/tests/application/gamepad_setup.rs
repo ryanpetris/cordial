@@ -257,6 +257,85 @@ fn gamepad_setup_keeps_hidpp_detection_pending() {
 }
 
 #[test]
+fn hidpp_reset_timeout_releases_the_mapped_usb_gamepad_button() {
+    let mut t = Test::new(true);
+    t.app.manager.output_support = &[Support {
+        role: p::Role::Gamepad,
+        modes: &[p::OutputMode::Hid],
+    }];
+    let profile = create(&mut t, "Brightness");
+    set_rules(
+        &mut t,
+        profile,
+        vec![remap(
+            CONSUMER_COLLECTION,
+            usage(0x0c, 0x70),
+            &[usage(9, 17)],
+        )],
+    );
+    t.set_device(p::SetDevice {
+        device: SAVED,
+        profiles: Some(p::ProfileLayers {
+            profiles: vec![profile],
+        }),
+        output_preferences: vec![output(p::OutputMode::Hid)],
+        ..Default::default()
+    });
+    let link = connect_saved(&mut t, hidpp_descriptor());
+    t.app.set_output_enumeration(Some(Enumeration {
+        plan: t.app.manager.outputs.plan(),
+        generation: 1,
+        ready: true,
+    }));
+    t.settle();
+    answer_protocol(&mut t, link, 4);
+    let answer = |t: &mut Test, feature, function, parameters: &[u8]| {
+        t.poll();
+        let (id, mut payload) = t.radio.writes.last().cloned().unwrap();
+        assert_eq!((payload[1], payload[2] >> 4), (feature, function));
+        t.event(Event::Written { id, result: Ok(()) });
+        payload[3..].fill(0);
+        payload[3..3 + parameters.len()].copy_from_slice(parameters);
+        t.event(Event::Input(
+            InputReport::new(link, ServiceId(7), 0x11, &payload).unwrap(),
+        ));
+    };
+    let features = |t: &mut Test| {
+        answer(t, 0, 0, &[5]); // Reset feature.
+        answer(t, 0, 0, &[8, 0, 4]); // Reprogrammable controls V4.
+    };
+    features(&mut t);
+    answer(&mut t, 5, 1, &[]);
+    answer(&mut t, 8, 0, &[1]);
+    answer(&mut t, 8, 1, &[0, 0xc7, 0, 0, 0x7a]);
+    answer(&mut t, 8, 2, &[0, 0xc7, 1]); // Brightness Down is diverted.
+    let mut held = [0; 19];
+    held[..5].copy_from_slice(&[0xff, 8, 0, 0, 0xc7]);
+    t.event(Event::Input(
+        InputReport::new(link, ServiceId(7), 0x11, &held).unwrap(),
+    ));
+    t.set_adapter(p::SetAdapter {
+        platform: Some(p::Platform::Mac as i32),
+        ..Default::default()
+    });
+    features(&mut t);
+    t.poll();
+    let (id, reset) = t.radio.writes.last().cloned().unwrap();
+    assert_eq!((reset[1], reset[2] >> 4), (5, 1));
+    t.event(Event::Written { id, result: Ok(()) });
+    let before = t.app.gamepad_outputs().hid[0];
+    assert_eq!(before.occupant, Some(link));
+    assert_eq!(before.gamepad.buttons, 1 << 16);
+
+    t.now += cordial_core::hidpp::TIMEOUT_MS;
+    block_on(t.app.operate(&mut t.store, &mut t.radio, 0, t.now));
+    let after = t.app.gamepad_outputs().hid[0];
+    assert_eq!(after.occupant, before.occupant);
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.gamepad.buttons, 0);
+}
+
+#[test]
 fn a_settled_disabled_choice_survives_pending_hidpp_and_reboot() {
     let mut t = pending();
     reserve_nonresident(&mut t, 4);

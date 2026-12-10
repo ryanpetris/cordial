@@ -1,9 +1,6 @@
 //! Independent, bounded workers for the enumerated gamepad slots.
 use crate::{Io, gamepad, xinput};
-use cordial_core::{
-    outputs::{Enumeration, Plan, SlotSnapshot, Snapshots, Support},
-    storage::{self, RecordStore},
-};
+use cordial_core::outputs::{Enumeration, Plan, SlotSnapshot, Snapshots, Support};
 use cordial_protocol::{OutputMode, Role};
 use core::{
     cell::{Cell, RefCell},
@@ -25,43 +22,6 @@ pub const SUPPORT: &[Support] = &[Support {
     role: Role::Gamepad,
     modes: &[OutputMode::Disabled, OutputMode::Hid, OutputMode::Xinput],
 }];
-
-/// Scan all saved pairs using the core's bond validation and first-peer-wins rule.
-/// A failed scan exposes no gamepad endpoints until the core can load storage.
-pub async fn saved_plan<S: RecordStore>(store: &mut S) -> Plan {
-    scan(store).await.unwrap_or_default()
-}
-
-async fn scan<S: RecordStore>(store: &mut S) -> Result<Plan, storage::Error> {
-    let mut peers = alloc::vec::Vec::new();
-    let mut plan = Plan::default();
-    let mut after = 0;
-    loop {
-        let ids = store.record_ids(2, after, 8).await?;
-        for &id in &ids {
-            after = id;
-            let Some(bytes) = store.load_owned(storage::record_key(2, id)).await? else {
-                continue;
-            };
-            let Some((policy, _)) = cordial_core::bonds::decode(id, &bytes) else {
-                continue;
-            };
-            if peers.contains(&policy.peer) {
-                continue;
-            }
-            peers.try_reserve(1).map_err(|_| storage::Error::Full)?;
-            peers.push(policy.peer);
-            match cordial_core::outputs::gamepad(&policy.output_preferences) {
-                OutputMode::Hid => plan.hid_gamepads = (plan.hid_gamepads + 1).min(4),
-                OutputMode::Xinput => plan.xinput_gamepads = (plan.xinput_gamepads + 1).min(4),
-                OutputMode::Disabled => {}
-            }
-        }
-        if ids.len() < 8 {
-            return Ok(plan);
-        }
-    }
-}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Frame {

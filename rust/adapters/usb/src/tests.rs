@@ -733,7 +733,10 @@ fn usb_reconnects_only_when_the_exposed_interfaces_must_change() {
 fn usb_starts_with_saved_interfaces_whose_profiles_exist() {
     use cordial_core::devices::{AdapterPreference, Policies};
     let (_, mut store, _) = profile_application();
-    assert_eq!(block_on(saved_interfaces(&mut store, true)), 0);
+    let startup = |store: &mut support::Store, supported| {
+        block_on(saved_topology(store, supported, Budget::PICO)).interfaces
+    };
+    assert_eq!(startup(&mut store, true), 0);
     let save = |store: &mut support::Store, saved| {
         let preference = AdapterPreference {
             configuration_interfaces: saved,
@@ -742,18 +745,22 @@ fn usb_starts_with_saved_interfaces_whose_profiles_exist() {
         block_on(Policies { store }.save_adapter(&preference)).unwrap();
     };
     save(&mut store, std::vec![enabled(Interface::Vial, 1)]);
-    assert_eq!(
-        block_on(saved_interfaces(&mut store, true)),
-        Interface::Vial.bit()
-    );
-    assert_eq!(block_on(saved_interfaces(&mut store, false)), 0);
+    let adapter_reads = reads(&store, 1);
+    assert_eq!(startup(&mut store, true), Interface::Vial.bit());
+    assert_eq!(reads(&store, 1) - adapter_reads, 1);
+    assert_eq!(startup(&mut store, false), 0);
+    store.fail_load = Some(records::record_key(profiles::METADATA, 1));
+    assert_eq!(startup(&mut store, true), Interface::Vial.bit());
+    store.fail_load = Some(records::record_key(1, 0));
+    assert_eq!(startup(&mut store, true), 0);
+    store.fail_load = None;
     save(&mut store, std::vec![enabled(Interface::Via, 3)]);
-    assert_eq!(block_on(saved_interfaces(&mut store, true)), 0);
+    assert_eq!(startup(&mut store, true), 0);
     store.records.insert(
         cordial_core::storage::record_key(1, 0),
         b"not a preference".to_vec(),
     );
-    assert_eq!(block_on(saved_interfaces(&mut store, true)), 0);
+    assert_eq!(startup(&mut store, true), 0);
 }
 
 #[test]
@@ -1329,11 +1336,24 @@ fn a_step_that_writes_is_followed_by_a_rest_as_long_as_it_took() {
 #[test]
 fn startup_pools_match_core_validation_including_nonresident_pairs() {
     use cordial_core::{
-        devices::Policy,
+        devices::{AdapterPreference, Policy},
         outputs::{Plan, Preference},
     };
     use cordial_protocol::{OutputMode, Role};
-    let (mut manager, mut store, mut radio) = support::setup();
+    let (app, mut store, mut radio) = profile_application();
+    let mut manager = app.manager;
+    let budget = Budget {
+        config_bytes: 230,
+        ..Budget::PICO
+    };
+    // Counting the duplicate as a second XInput slot displaces the editor.
+    manager.usb_budget = compiled_budget(budget);
+    manager.output_support = outputs::SUPPORT;
+    let preference = AdapterPreference {
+        configuration_interfaces: std::vec![enabled(Interface::Vial, 1)],
+        ..manager.preference.clone()
+    };
+    block_on(Policies { store: &mut store }.save_adapter(&preference)).unwrap();
     for (id, address, mode) in [
         (1, 10, OutputMode::Hid),
         (2, 11, OutputMode::Hid),
@@ -1358,19 +1378,37 @@ fn startup_pools_match_core_validation_including_nonresident_pairs() {
         cordial_core::storage::record_key(2, 6),
         b"invalid pair".to_vec(),
     );
-    let startup = block_on(outputs::saved_plan(&mut store));
-    assert_eq!(
-        startup,
-        Plan {
+    let expected = Topology {
+        desktop: false,
+        interfaces: Interface::Vial.bit(),
+        gamepads: Plan {
             hid_gamepads: 2,
-            xinput_gamepads: 1
+            xinput_gamepads: 1,
+        },
+    };
+    assert_eq!(block_on(saved_topology(&mut store, true, budget)), expected);
+    store.fail_load = Some(records::record_key(1, 0));
+    let without_editor = block_on(saved_topology(&mut store, true, budget));
+    assert_eq!(without_editor.interfaces, 0);
+    assert_eq!(without_editor.gamepads.xinput_gamepads, 1);
+    store.fail_load = Some(records::record_key(2, 3));
+    assert_eq!(
+        block_on(saved_topology(&mut store, true, budget)),
+        Topology {
+            gamepads: Plan {
+                hid_gamepads: 3,
+                xinput_gamepads: 0,
+            },
+            ..expected
         }
     );
+    assert!(block_on(manager.load(&mut store, &mut radio)).is_err());
+    assert!(!manager.storage_ready);
+    store.fail_load = None;
     block_on(manager.load(&mut store, &mut radio)).unwrap();
-    assert_eq!(manager.outputs.plan(), startup);
+    assert_eq!(manager.usb_allocation().topology, expected);
+    assert_eq!(manager.outputs.plan(), expected.gamepads);
     assert!(manager.find(1).is_none());
-    store.fail_load = Some(cordial_core::storage::record_key(2, 3));
-    assert_eq!(block_on(outputs::saved_plan(&mut store)), Plan::default());
 }
 
 #[cfg(feature = "gamepad")]
@@ -1414,8 +1452,8 @@ fn saved_pool_change_waits_for_successful_persistence_and_physical_response_comp
             shared.app.manager.outputs.plan().xinput_gamepads,
             u8::from(!fail)
         );
-        let saved = block_on(outputs::saved_plan(&mut shared.store));
-        assert_eq!(saved, shared.app.manager.outputs.plan());
+        let saved = block_on(saved_topology(&mut shared.store, true, io.budget));
+        assert_eq!(saved, shared.app.manager.usb_allocation().topology);
         assert!(!io.serial_tx.is_empty(), "the response is waiting for USB");
         for at in 8..40 {
             host.serve(&io);
@@ -1440,7 +1478,7 @@ fn saved_pool_change_waits_for_successful_persistence_and_physical_response_comp
                     cordial_protocol::SessionEndingReason::ConfigurationChange
                 ))
             );
-            assert_eq!(io.reconnect.try_take().unwrap().gamepads, saved);
+            assert_eq!(io.reconnect.try_take().unwrap(), saved);
         }
     }
 }
@@ -1669,7 +1707,9 @@ fn stalled_response_detaches_at_a_fixed_deadline_despite_new_host_traffic() {
     assert_ne!(io.status().session, session);
     assert_eq!(shared.store.writes.len(), writes);
     assert_eq!(
-        block_on(outputs::saved_plan(&mut shared.store)).xinput_gamepads,
+        block_on(saved_topology(&mut shared.store, true, io.budget))
+            .gamepads
+            .xinput_gamepads,
         1
     );
 }

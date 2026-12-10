@@ -1468,6 +1468,36 @@ fn remapped_and_disabled_hat_directions_reach_usb_without_raw_hat_passthrough() 
 }
 
 #[test]
+fn idle_priority_pass_does_not_reapply_gamepad_profiles() {
+    let io = crate::Io::new();
+    let (mut shared, link) = paired_pad(cordial_protocol::OutputMode::Hid);
+    let manager = &mut shared.app.manager;
+    let device = manager.connection(link).unwrap().device.unwrap();
+    manager.devices[device].as_mut().unwrap().layers = vec![1];
+    let rules = Rc::new(RefCell::new(cordial_core::profiles::Rules::default()));
+    let maps = manager
+        .forward
+        .prepare_maps(link.slot as usize, vec![rules.clone()])
+        .unwrap();
+    manager.forward.apply_maps(maps);
+    io.set_topology(crate::Topology {
+        gamepads: manager.outputs.plan(),
+        ..Default::default()
+    });
+    crate::BusHandler(&io).configured(true);
+    let mut priority = crate::owner::Priority::new(&io);
+    queue_pad(&mut shared, link, 1, true, 12345);
+    block_on(priority.pass(&mut shared, 0));
+    let held = shared.app.gamepad_outputs();
+    assert_eq!(held.hid[0].gamepad.buttons, 1);
+
+    // Replaying the held input would borrow the rules to map its axes.
+    let _rules = rules.borrow_mut();
+    block_on(priority.pass(&mut shared, 1));
+    assert_eq!(shared.app.gamepad_outputs(), held);
+}
+
+#[test]
 fn priority_batches_and_busy_workers_preserve_digital_transitions_for_both_modes() {
     use cordial_protocol::OutputMode;
     for mode in [OutputMode::Hid, OutputMode::Xinput] {

@@ -1472,15 +1472,17 @@ impl Mapper {
             .try_reserve_exact(controls.saturating_sub(self.held.len()))
             .map_err(|_| Error::Capacity)
     }
-    pub(crate) fn produces_gamepad(&self) -> bool {
+    pub(crate) fn layers_produce_gamepad(&self) -> bool {
         self.layers.iter().any(|layer| {
             layer
                 .borrow()
                 .outputs
                 .iter()
                 .any(|o| o.collection == GAMEPAD)
-        }) || self
-            .held
+        })
+    }
+    pub(crate) fn holds_gamepad(&self) -> bool {
+        self.held
             .iter()
             .any(|(_, outputs)| outputs.iter().any(|o| o.collection == GAMEPAD))
     }

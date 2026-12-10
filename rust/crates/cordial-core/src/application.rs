@@ -812,13 +812,15 @@ impl Application {
 
     /// Supplies actual USB capacity and readiness, then marks changed status records.
     pub fn set_output_enumeration(&mut self, enumeration: Option<crate::outputs::Enumeration>) {
-        self.adapter_dirty |= self.manager.set_output_enumeration(enumeration);
-        self.collect_changes();
+        if self.manager.set_output_enumeration(enumeration) {
+            self.adapter_dirty = true;
+            self.collect_changes();
+        }
     }
 
     /// Current per-slot gamepad controls for USB class workers. Snapshots remain readable on
     /// reset and resume. Workers discard stale identities and neutralize replaced occupants.
-    pub fn gamepad_outputs(&mut self) -> crate::outputs::Snapshots {
+    pub fn gamepad_outputs(&self) -> crate::outputs::Snapshots {
         self.manager.gamepad_outputs()
     }
 
@@ -1844,6 +1846,7 @@ impl Application {
         // The saved rules are the edit; the roles summary follows them.
         if let Some(map) = loaded {
             *map.borrow_mut() = rules;
+            self.manager.reconcile_outputs();
         }
         self.unsaved.rules_saved(id);
         self.writes_recovered();
@@ -1894,6 +1897,7 @@ impl Application {
             .outputs
             .profile_changed(id, rules.output_roles());
         *map.borrow_mut() = rules;
+        self.manager.reconcile_outputs();
         self.retry_users(id);
         if let Some(editor) = self.editor.as_mut().filter(|e| e.profile == id) {
             let first = editor.edited.map_or(now, |(first, _)| first);
@@ -2062,6 +2066,7 @@ impl Application {
                     self.writes_recovered();
                     if let Some(map) = map {
                         *map.borrow_mut() = empty;
+                        self.manager.reconcile_outputs();
                     }
                     self.retry_users(id);
                     self.save_roles(id, &mut meta, devices::Roles(0), store, now)
@@ -3628,6 +3633,7 @@ impl Application {
                 // Loaded records whose cleanup fails stay queued for background retry.
             }
         }
+        self.manager.reconcile_output_slots();
         self.adapter_dirty = true;
     }
 
@@ -4038,6 +4044,7 @@ impl Application {
             // cleared `unsaved_unready`.
             self.manager.storage_ready = true;
             self.manager.storage_error = None;
+            self.manager.reconcile_outputs();
             self.adapter_dirty = true;
         }
     }
@@ -4945,7 +4952,6 @@ impl Application {
             self.reported_counts = counts;
             self.adapter_dirty = true;
         }
-        self.manager.reconcile_outputs();
         for slot in 0..self.manager.devices.len() {
             let Some(d) = self.manager.devices[slot].as_mut() else {
                 continue;
@@ -5337,6 +5343,8 @@ impl Application {
         if self.scan.as_ref().is_some_and(|s| now >= s.deadline) {
             self.stop_scan(radio);
         }
+        // Radio events have already published their input. Track only changes made by polling.
+        self.manager.forward.take_mapping_activity();
         for index in 0..devices::ACTIVE_CONNECTIONS {
             let id = self.manager.connections[index].as_ref().map(|c| c.id);
             match self.manager.poll_link(index, leds, now, radio) {
@@ -5349,6 +5357,7 @@ impl Application {
                 _ => {}
             }
         }
+        self.manager.refresh_mapped_outputs();
         if self.pair.is_none() && self.manager.storage_ready && self.manager.radio_ready {
             for slot in 0..self.manager.devices.len() {
                 if !self.manager.connection_room(Transport::Classic) || !self.links_settled() {

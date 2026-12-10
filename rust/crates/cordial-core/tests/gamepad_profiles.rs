@@ -243,6 +243,7 @@ fn builtin_works_without_saved_profile_budget_and_late_slot_uses_mapped_state() 
     assert_eq!(snapshot.occupant, Some(link));
     assert_eq!(snapshot.gamepad, mapped(&manager, link));
     manager.outputs.set(77, OutputMode::Xinput);
+    manager.reconcile_outputs();
     let snapshots = manager.gamepad_outputs();
     assert_eq!(snapshots.hid[0].occupant, None);
     assert_eq!(snapshots.xinput[0].gamepad, snapshot.gamepad);
@@ -906,6 +907,7 @@ fn mouse_and_gamepad_buttons_with_the_same_usage_forward_once_to_separate_collec
     input(&mut manager, link, 0, &[0, 0]);
     assert_eq!(mapped(&manager, link).buttons, 0);
     manager.output_support = &[];
+    manager.reconcile_outputs();
     assert_eq!(manager.gamepad_outputs().hid[0].occupant, None);
 }
 
@@ -931,7 +933,7 @@ fn gamepad_input_and_reconciliation_do_not_allocate_or_queue_after_connection() 
             report[15] = (i & 3) as u8;
             input(&mut manager, link, 1, &report);
             input(&mut manager, link, 2, &[(i & 1) as u8]);
-            manager.gamepad_outputs();
+            manager.reconcile_outputs();
         }
         TRACK_ALLOCATIONS.set(false);
         assert_eq!(ALLOCATIONS.get(), 0);
@@ -979,7 +981,7 @@ fn excess_consumers_and_repeated_spans_map_and_release_without_allocating() {
                     &[[255, 255], [0, 255], [0, 128], [0, 0]][i % 4],
                 );
             }
-            manager.gamepad_outputs();
+            manager.reconcile_outputs();
             while let Some(packet) = manager.forward.packet() {
                 if packet.id == REPORT_KEYBOARD {
                     if packet.bytes()[0] & 0x10 != 0 {
