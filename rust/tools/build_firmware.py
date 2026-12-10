@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+import esp_config
 import firmware_artifact as artifact
 import firmware_config
 import firmware_dependencies
@@ -226,9 +227,7 @@ def build(config_path, profile, output, clippy=False):
     name = f"{config['name']}-{config['bluetooth_backend']}-{config['radio_backend']}"
     directory = ROOT.parent / "target/firmware" / f"{name}-{digest}"
     generated = directory / "config"
-    # esp-idf-sys regenerates its SDK configuration from these tracked defaults
-    # whenever they change. It keeps the result under its own Cargo OUT_DIR.
-    firmware_config.generate(config, generated)
+    generated.mkdir(parents=True, exist_ok=True)
     artifact.write_text_if_changed(generated / "board.json", json.dumps(raw, sort_keys=True))
     env = dict(os.environ, CORDIAL_PYTHON=sys.executable,
                EMBASSY_USB_MAX_INTERFACE_COUNT="12", EMBASSY_USB_MAX_HANDLER_COUNT="10")
@@ -246,6 +245,8 @@ def build(config_path, profile, output, clippy=False):
             raise ValueError("Activate the espup and ESP-IDF environments described in docs/building.md")
         gcc = tool("xtensa-esp32s3-elf-gcc")
         linker = tool("ldproxy")
+        # esp-idf-sys reads these inputs before the platform build script runs.
+        esp_config.generate_sdk(config, generated)
         env.update(MCU="esp32s3",
                    CARGO_WORKSPACE_DIR=str(ROOT / "platforms/esp32s3"),
                    ESP_IDF_SDKCONFIG=str(generated / "sdkconfig"),

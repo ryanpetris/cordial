@@ -122,10 +122,20 @@ class GeneratedConfigTests(unittest.TestCase):
                     patch.dict(os.environ, CORDIAL_VERSION="1.2.3", IDF_PATH=temp,
                                IDF_PYTHON_ENV_PATH=temp, LIBCLANG_PATH=temp):
                 build.build(board, "production", temp, clippy=True)
-                path = Path(command.call_args.args[1]["CORDIAL_CONFIG"])
+                env = command.call_args.args[1]
+                path = Path(env["CORDIAL_CONFIG"])
                 expected = json.dumps(json.loads(board.read_text()), sort_keys=True).encode()
                 self.assertEqual(path.read_bytes(), expected)
                 before = self.snapshot(path.parent)
+                outputs = {"board.json"}
+                if name == "esp32s3":
+                    outputs |= {"sdkconfig.defaults", "partitions.csv"}
+                    defaults = Path(env["ESP_IDF_SDKCONFIG_DEFAULTS"])
+                    self.assertEqual(defaults, path.with_name("sdkconfig.defaults"))
+                    partitions = path.with_name("partitions.csv")
+                    self.assertIn(f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partitions}"\n',
+                                  defaults.read_text())
+                self.assertEqual(set(before), outputs)
                 build.build(board, "production", temp, clippy=True)
                 self.assert_outputs(path.parent, before)
                 path.write_text("{}")

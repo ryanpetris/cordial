@@ -38,8 +38,7 @@ def normalize(config, profile):
                      "storage_identity": marker}
 
 
-def generate(config, out):
-    from firmware_config import profile_memory_budget
+def generate_sdk(config, out):
     from bluetooth_config import limits
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -91,7 +90,12 @@ factory,app,factory,0x10000,{config['storage_offset'] - 0x10000:#x}
     defaults = f"# Project native sources: {digest.hexdigest()}\n"
     defaults += "".join(f"CONFIG_{key}={encode(value)}\n" for key, value in values.items())
     write_text_if_changed(out / "sdkconfig.defaults", defaults)
-    write_text_if_changed(out / "board.rs", f"""pub const DEFAULT_ADAPTER_NAME: &str = {json.dumps(config["default_adapter_name"], ensure_ascii=False)};
+
+
+def generate(config, out):
+    from firmware_config import profile_memory_budget
+    generate_sdk(config, out)
+    write_text_if_changed(Path(out) / "board.rs", f"""pub const DEFAULT_ADAPTER_NAME: &str = {json.dumps(config["default_adapter_name"], ensure_ascii=False)};
 pub const HARDWARE: &str = {json.dumps(config['name'])};
 pub const PROFILE_MEMORY_BUDGET: Option<u32> = {profile_memory_budget(config)};
 pub const STORAGE_START: u32 = {config['storage_offset']};
