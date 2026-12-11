@@ -34,7 +34,7 @@ Only a received `SessionEnding` event authorizes reconnect waiting in ordinary c
 After a compatible handshake, clients read bootstrap `GetStatus` and verify exact `target_storage_format` support before sending other commands.
 
 - Host-assisted migration runs automatically **only** when `Status.errors` contains solely `STORAGE_MIGRATION_REQUIRED` (`STORAGE`, `NO_EFFECT`, no related errors). Any other error blocks migration, leaving only `GetStatus` and `Restart`.
-- Desktop, TUI, and CLI run the Rust migration coordinator in-process after suspending discovery/reconnects and closing all adapter sessions. The worker reconnects indefinitely by stable `Status.id` (port paths are hints only) until verified success or explicit cancellation.
+- Desktop, TUI, and CLI run the Rust migration coordinator in-process after suspending discovery/reconnects and closing all adapter sessions. The worker waits indefinitely by stable `Status.id` (port paths are hints only) during initial discovery and restart confirmation until verified success or explicit cancellation, while a connection loss during file transfer stops the attempt immediately.
 - **Subprocess IPC (`cordial migrate --ipc`)**: Uses [`proto/migration.proto`](../../proto/migration.proto) with 4-byte unsigned little-endian length prefixes (`1..65,536` protobuf bytes) on stdin (`MigrationControl`) and stdout (`MigrationEvent`), diagnostics on stderr. Exits `0` only on verified success, `1` on cancellation or failure.
 
 See [Preserving migration](../storage-format.md#preserving-migration) for download, validation, readback, and restart rules.

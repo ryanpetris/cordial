@@ -246,7 +246,6 @@ pub(super) fn plan(source: &Snapshot) -> Result<Option<Conversion>> {
         resident.checked_add(target.memory()?).ok_or_else(limit)?,
         target.max_record(),
     )?;
-    ready(core::validate_target_dataset(&mut target.dataset())).map_err(storage_error)?;
     Ok(Some(Conversion {
         replacements,
         deletions,

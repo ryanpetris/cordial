@@ -202,8 +202,6 @@ fn status(target: u32, current: Option<u32>, ready: bool) -> p::Status {
 struct Fault {
     key: String,
     after: bool,
-    reboot: bool,
-    finish_on_device: bool,
 }
 struct State {
     files: Files,
@@ -228,7 +226,6 @@ struct State {
     corrupt_read_min_mutations: usize,
     waits: usize,
     cancel_after_waits: Option<usize>,
-    cleanup_scratch_on_reopen: bool,
     not_found: Option<p::Error>,
 }
 impl State {
@@ -259,7 +256,6 @@ impl State {
             corrupt_read_min_mutations: 0,
             waits: 0,
             cancel_after_waits: None,
-            cleanup_scratch_on_reopen: false,
             not_found: None,
         };
         state.startup();
@@ -307,9 +303,6 @@ impl Discovery for Fake {
             "port opened before old handles were released"
         );
         state.handles += 1;
-        if state.cleanup_scratch_on_reopen && !state.opened.is_empty() {
-            state.files.remove("/.file-upload");
-        }
         state.opened.push(port.into());
         Ok(Session {
             state: self.0.clone(),
@@ -388,9 +381,6 @@ impl Transport for Session {
                     let prefix = format!("{}/", v.path.trim_end_matches('/'));
                     let mut entries = BTreeMap::new();
                     for (path, bytes) in &s.files {
-                        if path == "/.file-upload" {
-                            continue;
-                        }
                         if let Some(rest) = path.strip_prefix(&prefix) {
                             let (name, directory, size) = match rest.split_once('/') {
                                 Some((n, _)) => (n, true, 0),
@@ -477,20 +467,16 @@ impl Transport for Session {
             }
             _ => unreachable!(),
         };
-        if key.starts_with("write:") || key.starts_with("move:") || key.starts_with("delete:") {
+        if result.is_none()
+            && (key.starts_with("write:") || key.starts_with("move:") || key.starts_with("delete:"))
+        {
             let files = s.files.clone();
             s.mutations.push(files);
             if s.cancel_at == Some(s.mutations.len()) {
                 s.cancel.store(true, Ordering::Release);
             }
         }
-        if let Some(fault) = fault {
-            if fault.finish_on_device {
-                s.files = current(s.files.clone());
-            }
-            if fault.reboot || fault.finish_on_device {
-                s.startup();
-            }
+        if fault.is_some() {
             return Err(ClientError::Closed);
         }
         let opened = s.opened.len();
@@ -516,6 +502,11 @@ fn run(
     Vec<ipc::MigrationEvent>,
 ) {
     let state = Arc::new(Mutex::new(state));
+    let (result, events) = attempt(&state);
+    (state, result, events)
+}
+
+fn attempt(state: &Arc<Mutex<State>>) -> (migration::Result<Outcome>, Vec<ipc::MigrationEvent>) {
     let cancelled = state.lock().unwrap().cancel.clone();
     let mut events = vec![];
     let result = migration::migrate_with(
@@ -526,7 +517,7 @@ fn run(
         |e| events.push(e),
     );
     assert_eq!(state.lock().unwrap().handles, 0);
-    (state, result, events)
+    (result, events)
 }
 
 #[test]
@@ -620,19 +611,15 @@ fn unsupported_targets_and_changed_targets_are_bootstrap_only() {
         ));
     }
     let mut state = State::new(fixture());
-    state.faults.push_back(Fault {
-        key: "read:/adapter.pb:0".into(),
-        after: false,
-        reboot: false,
-        finish_on_device: false,
-    });
     state
         .bootstrap
-        .extend([status(2, Some(1), false), status(7, Some(1), false)]);
+        .extend([status(2, Some(1), false), status(7, Some(7), true)]);
     let (state, result, _) = run(state);
-    assert!(result.is_err());
-    assert!(state.lock().unwrap().mutations.is_empty());
-    assert_eq!(state.lock().unwrap().requests.last().unwrap(), "status");
+    let error = result.unwrap_err();
+    assert!(error.reason.contains("updated client"));
+    assert!(error.outcome_unknown);
+    let s = state.lock().unwrap();
+    assert_eq!(&s.requests[s.requests.len() - 2..], ["restart", "status"]);
 }
 
 #[test]
@@ -1009,60 +996,85 @@ fn usb_metadata_filters_candidates_and_bootstrap_confirms_the_identity() {
 }
 
 #[test]
-fn lost_write_readback_and_restart_acknowledgements_resume_by_content() {
-    for (key, after) in [
-        ("write:/adapter.pb:0", true),
-        ("write:/adapter.pb:0", false),
-        ("read:/adapter.pb:0", true),
-        ("write:/format.pb:0", true),
-        ("write:/format.pb:0", false),
-        ("delete:/devices/2/settings.pb", true),
-        ("delete:/devices/2/settings.pb", false),
-        ("restart", true),
-        ("restart", false),
+fn transport_loss_stops_the_transfer_and_a_fresh_attempt_recovers() {
+    let original = large_fixture();
+    let converted = current(original.clone());
+    for (key, min_mutations, unknown) in [
+        ("list:/", 0, false),
+        ("read:/adapter.pb:0", 0, false),
+        ("write:/adapter.pb:0", 0, true),
+        ("read:/adapter.pb:0", 1, true),
+        ("write:/.file-upload:0", 0, true),
+        ("write:/.file-upload:512", 0, true),
+        ("read:/.file-upload:512", 0, true),
+        ("move:/devices/1/device.pb", 0, true),
+        ("delete:/devices/2/settings.pb", 0, true),
+        ("write:/format.pb:0", 0, true),
     ] {
-        let mut state = State::new(fixture());
-        if key == "read:/adapter.pb:0" {
-            state.fault_min_mutations = 1;
+        for after in [false, true] {
+            let mut state = State::new(original.clone());
+            state.fault_min_mutations = min_mutations;
+            state.faults.push_back(Fault {
+                key: key.into(),
+                after,
+            });
+            let (state, result, events) = run(state);
+            let error = result.unwrap_err();
+            assert_eq!(error.outcome_unknown, unknown, "{key}, after={after}");
+            assert!(matches!(
+                &events.last().unwrap().event,
+                Some(ipc::migration_event::Event::Failure(failure))
+                    if failure.outcome_unknown == unknown
+            ));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e.event, Some(ipc::migration_event::Event::Checkpoint(_))))
+            );
+            let (requests, mutations, committed) = {
+                let s = state.lock().unwrap();
+                assert!(s.faults.is_empty());
+                assert_eq!(s.opened.len(), 1);
+                assert_eq!(s.waits, 0);
+                assert_eq!(s.requests.last().unwrap(), key);
+                assert!(s.assisted);
+                let committed = key == "write:/format.pb:0" && after;
+                assert_eq!(s.current(), Some(if committed { 2 } else { 1 }));
+                (s.requests.len(), s.mutations.len(), committed)
+            };
+            let (result, _) = attempt(&state);
+            assert_eq!(result.unwrap(), Outcome::Success, "{key}, after={after}");
+            let s = state.lock().unwrap();
+            assert_eq!(s.files, converted);
+            assert_eq!(&s.requests[requests..requests + 2], ["status", "list:/"]);
+            if committed {
+                assert_eq!(s.mutations.len(), mutations);
+            }
         }
-        state.faults.push_back(Fault {
-            key: key.into(),
-            after,
-            reboot: false,
-            finish_on_device: false,
-        });
-        let (state, result, _) = run(state);
-        assert_eq!(result.unwrap(), Outcome::Success, "{key}");
-        assert!(state.lock().unwrap().faults.is_empty());
-        assert_eq!(state.lock().unwrap().files, current(fixture()));
     }
 }
 
 #[test]
-fn status_failure_after_a_lost_write_or_restart_keeps_the_outcome_unknown() {
-    for key in ["write:/adapter.pb:0", "write:/format.pb:0", "restart"] {
-        let mut state = State::new(fixture());
-        state.faults.push_back(Fault {
-            key: key.into(),
-            after: true,
-            reboot: false,
-            finish_on_device: false,
-        });
-        let mut blocked = status(2, Some(2), false);
-        blocked.errors = vec![storage_failure()];
-        state.bootstrap.extend([status(2, Some(1), false), blocked]);
-        let (state, result, events) = run(state);
-        let error = result.unwrap_err();
-        assert_eq!(error.reason, STORAGE_FAILED);
-        assert!(error.outcome_unknown, "{key}");
-        let s = state.lock().unwrap();
-        let lost = s.requests.iter().position(|r| r == key).unwrap();
-        assert_eq!(&s.requests[lost + 1..], ["status"]);
-        assert!(matches!(
-            &events.last().unwrap().event,
-            Some(ipc::migration_event::Event::Failure(f)) if f.outcome_unknown
-        ));
-    }
+fn status_failure_after_a_lost_restart_reply_keeps_the_outcome_unknown() {
+    let mut state = State::new(fixture());
+    state.faults.push_back(Fault {
+        key: "restart".into(),
+        after: true,
+    });
+    let mut blocked = status(2, Some(2), false);
+    blocked.errors = vec![storage_failure()];
+    state.bootstrap.extend([status(2, Some(1), false), blocked]);
+    let (state, result, events) = run(state);
+    let error = result.unwrap_err();
+    assert_eq!(error.reason, STORAGE_FAILED);
+    assert!(error.outcome_unknown);
+    let s = state.lock().unwrap();
+    let lost = s.requests.iter().position(|r| r == "restart").unwrap();
+    assert_eq!(&s.requests[lost + 1..], ["status"]);
+    assert!(matches!(
+        &events.last().unwrap().event,
+        Some(ipc::migration_event::Event::Failure(f)) if f.outcome_unknown
+    ));
 }
 
 #[test]
@@ -1071,14 +1083,6 @@ fn invalid_bootstrap_status_is_not_retried() {
         for reply in [ClientError::Protocol, ClientError::UnexpectedResponse] {
             let mut state = State::new(fixture());
             state.reply_override = Some((open, "status", Err(reply)));
-            if open == 2 {
-                state.faults.push_back(Fault {
-                    key: "write:/adapter.pb:0".into(),
-                    after: true,
-                    reboot: false,
-                    finish_on_device: false,
-                });
-            }
             let (state, result, _) = run(state);
             let error = result.unwrap_err();
             assert_eq!(error.reason, "adapter returned an invalid bootstrap status");
@@ -1091,124 +1095,44 @@ fn invalid_bootstrap_status_is_not_retried() {
 }
 
 #[test]
-fn restart_waits_through_normal_startup_without_issuing_file_commands() {
-    let mut state = State::new(fixture());
-    state.bootstrap.extend([
-        status(2, Some(1), false),
-        status(2, Some(2), false),
-        status(2, Some(2), false),
-        status(2, Some(2), true),
-    ]);
-    let (state, result, _) = run(state);
-    assert_eq!(result.unwrap(), Outcome::Success);
-    let s = state.lock().unwrap();
-    let complete = s.requests.iter().position(|s| s == "restart").unwrap();
-    assert_eq!(&s.requests[complete + 1..], ["status"; 3]);
-}
-
-#[test]
-fn final_root_ack_loss_reads_back_latched_root_without_rewriting_files() {
-    for reported in [None, Some(1), Some(2), Some(99)] {
+fn restart_waits_through_normal_startup_with_or_without_a_reply() {
+    for lost_reply in [false, true] {
         let mut state = State::new(fixture());
         state.bootstrap.extend([
             status(2, Some(1), false),
-            p::Status {
-                errors: vec![assisted_error()],
-                ..status(2, reported, false)
-            },
-            p::Status {
-                errors: vec![],
-                ..status(2, reported, true)
-            },
+            status(2, Some(2), false),
+            status(2, Some(2), false),
+            status(2, Some(2), true),
         ]);
-        state.faults.push_back(Fault {
-            key: "write:/format.pb:0".into(),
-            after: true,
-            reboot: false,
-            finish_on_device: false,
-        });
-        let (state, result, _) = run(state);
+        if lost_reply {
+            state.faults.push_back(Fault {
+                key: "restart".into(),
+                after: true,
+            });
+        }
+        let (state, result, events) = run(state);
         assert_eq!(result.unwrap(), Outcome::Success);
         let s = state.lock().unwrap();
-        let root = s
-            .requests
-            .iter()
-            .position(|r| r == "write:/format.pb:0")
-            .unwrap();
-        assert_eq!(
-            &s.requests[root + 1..],
-            [
-                "status",
-                "read:/format.pb:0",
-                "read:/format.pb:4",
-                "restart",
-                "status"
-            ]
+        let restart = s.requests.iter().position(|r| r == "restart").unwrap();
+        assert_eq!(&s.requests[restart + 1..], ["status"; 3]);
+        assert_eq!(s.waits, 2);
+        assert!(
+            events
+                .iter()
+                .filter_map(|event| match &event.event {
+                    Some(ipc::migration_event::Event::Waiting(wait)) => Some(wait),
+                    _ => None,
+                })
+                .all(|wait| wait.adapter_id == ID && wait.verifying_uncertain_write)
         );
-        assert_eq!(s.files, current(fixture()));
-    }
-}
-
-#[test]
-fn active_download_waits_through_unready_status_without_marker_or_file_access() {
-    for reported in [None, Some(1), Some(2), Some(99)] {
-        let mut state = State::new(fixture());
-        state.bootstrap.extend([
-            status(2, Some(1), false),
-            p::Status {
-                errors: vec![],
-                ..status(2, reported, false)
-            },
-            p::Status {
-                errors: vec![assisted_error()],
-                ..status(2, reported, false)
-            },
-        ]);
-        state.faults.push_back(Fault {
-            key: "read:/adapter.pb:0".into(),
-            after: false,
-            reboot: false,
-            finish_on_device: false,
-        });
-        let (state, result, _) = run(state);
-        assert_eq!(result.unwrap(), Outcome::Success);
-        let s = state.lock().unwrap();
-        let read = s
-            .requests
-            .iter()
-            .position(|r| r == "read:/adapter.pb:0")
-            .unwrap();
         assert_eq!(
-            &s.requests[read + 1..read + 4],
-            ["status", "status", "read:/adapter.pb:0"]
+            events
+                .iter()
+                .filter(|e| matches!(e.event, Some(ipc::migration_event::Event::Waiting(_))))
+                .count(),
+            s.waits
         );
-        assert_eq!(s.waits, 1);
     }
-}
-
-#[test]
-fn final_root_ack_loss_waits_for_bootstrap_after_a_real_reset() {
-    let mut state = State::new(fixture());
-    let mut booting = status(2, None, false);
-    booting.errors.clear();
-    state
-        .bootstrap
-        .extend([status(2, Some(1), false), booting, status(2, Some(2), true)]);
-    state.faults.push_back(Fault {
-        key: "write:/format.pb:0".into(),
-        after: true,
-        reboot: true,
-        finish_on_device: false,
-    });
-    let (state, result, _) = run(state);
-    assert_eq!(result.unwrap(), Outcome::Success);
-    let s = state.lock().unwrap();
-    let root = s
-        .requests
-        .iter()
-        .position(|r| r == "write:/format.pb:0")
-        .unwrap();
-    assert_eq!(&s.requests[root + 1..], ["status"; 2]);
 }
 
 #[test]
@@ -1339,27 +1263,6 @@ fn active_restart_remains_cancellable_while_normal_startup_is_not_ready() {
 }
 
 #[test]
-fn a_changed_target_after_final_root_loss_cannot_be_mistaken_for_success() {
-    let mut state = State::new(fixture());
-    state.faults.push_back(Fault {
-        key: "write:/format.pb:0".into(),
-        after: true,
-        reboot: true,
-        finish_on_device: false,
-    });
-    state
-        .bootstrap
-        .extend([status(2, Some(1), false), status(3, Some(3), true)]);
-    let (state, result, events) = run(state);
-    assert!(result.unwrap_err().outcome_unknown);
-    assert_eq!(state.lock().unwrap().requests.last().unwrap(), "status");
-    assert!(matches!(
-        events.last().unwrap().event,
-        Some(ipc::migration_event::Event::Failure(_))
-    ));
-}
-
-#[test]
 fn invalid_readback_is_failure_with_unknown_outcome_and_never_commits_the_root() {
     let mut state = State::new(fixture());
     state.corrupt_read = Some("size");
@@ -1432,23 +1335,6 @@ fn arbitrary_mixed_v1_v2_files_keep_their_committed_nested_payloads() {
     let (state, result, _) = run(State::new(files));
     result.unwrap();
     assert_eq!(state.lock().unwrap().files["/sequence.pb"], sequence);
-}
-
-#[test]
-fn final_root_loss_or_on_device_completion_never_reads_disabled_files() {
-    for (key, on_device) in [("write:/format.pb:0", false), ("read:/adapter.pb:0", true)] {
-        let mut state = State::new(fixture());
-        state.faults.push_back(Fault {
-            key: key.into(),
-            after: true,
-            reboot: !on_device,
-            finish_on_device: on_device,
-        });
-        let (state, result, _) = run(state);
-        assert_eq!(result.unwrap(), Outcome::Success);
-        assert_eq!(state.lock().unwrap().requests.last().unwrap(), "status");
-        assert_eq!(state.lock().unwrap().files, current(fixture()));
-    }
 }
 
 #[test]
@@ -1569,44 +1455,28 @@ fn failed_acknowledgements_stop_the_scratch_write_or_restart_and_report_the_outc
 }
 
 #[test]
-fn chunked_replacements_verify_scratch_move_and_destination_despite_lost_replies() {
-    for key in [
-        "write:/.file-upload:0",
-        "write:/.file-upload:512",
-        "move:/devices/1/device.pb",
-        "read:/.file-upload:512",
-    ] {
-        for after in [false, true] {
-            let original = large_fixture();
-            let mut state = State::new(original.clone());
-            state.faults.push_back(Fault {
-                key: key.into(),
-                after,
-                reboot: false,
-                finish_on_device: false,
-            });
-            let (state, result, _) = run(state);
-            assert_eq!(result.unwrap(), Outcome::Success, "{key}, after={after}");
-            let s = state.lock().unwrap();
-            assert!(s.faults.is_empty());
-            assert_eq!(s.files, current(original));
-            let moved = s
-                .requests
-                .iter()
-                .position(|s| s == "move:/devices/1/device.pb")
-                .unwrap();
-            assert!(
-                s.requests[..moved]
-                    .iter()
-                    .any(|s| s == "read:/.file-upload:0")
-            );
-            assert!(
-                s.requests[moved + 1..]
-                    .iter()
-                    .any(|s| s == "read:/devices/1/device.pb:0")
-            );
-        }
-    }
+fn chunked_replacements_verify_scratch_before_move_and_then_destination() {
+    let original = large_fixture();
+    let (state, result, _) = run(State::new(original.clone()));
+    assert_eq!(result.unwrap(), Outcome::Success);
+    let s = state.lock().unwrap();
+    assert_eq!(s.files, current(original));
+    let staged = s
+        .requests
+        .iter()
+        .position(|r| r == "write:/.file-upload:0")
+        .unwrap();
+    let moved = s
+        .requests
+        .iter()
+        .position(|r| r == "move:/devices/1/device.pb")
+        .unwrap();
+    assert!(
+        s.requests[staged..moved]
+            .iter()
+            .any(|r| r == "read:/.file-upload:512")
+    );
+    assert_eq!(s.requests[moved + 1], "read:/devices/1/device.pb:0");
 }
 
 #[test]
@@ -1623,40 +1493,19 @@ fn partial_large_scratch_files_are_not_source_records_on_fresh_resume() {
 }
 
 #[test]
-fn scratch_readback_reconnect_rebuilds_temporary_data_cleaned_by_startup() {
-    let mut state = State::new(large_fixture());
-    state.cleanup_scratch_on_reopen = true;
-    state.faults.push_back(Fault {
-        key: "read:/.file-upload:512".into(),
-        after: true,
-        reboot: false,
-        finish_on_device: false,
-    });
-    let (state, result, _) = run(state);
-    assert_eq!(result.unwrap(), Outcome::Success);
-    assert_eq!(state.lock().unwrap().files, current(large_fixture()));
-}
-
-#[test]
 fn unsupported_protocol_stops_migration_at_bootstrap_and_after_reconnect() {
     for open in [1, 2] {
         let mut state = State::new(fixture());
         state.incompatible_on_open = Some(open);
         state.cancel_after_waits = Some(1);
-        if open == 2 {
-            state.faults.push_back(Fault {
-                key: "read:/format.pb:0".into(),
-                after: false,
-                reboot: false,
-                finish_on_device: false,
-            });
-        }
         let (state, result, events) = run(state);
-        assert!(result.unwrap_err().reason.contains("Update Cordial"));
+        let error = result.unwrap_err();
+        assert!(error.reason.contains("Update Cordial"));
+        assert_eq!(error.outcome_unknown, open == 2);
         let state = state.lock().unwrap();
         assert_eq!(state.opened.len(), open);
         assert_eq!(state.waits, 0);
-        assert!(state.mutations.is_empty());
+        assert_eq!(state.mutations.is_empty(), open == 1);
         assert!(matches!(
             events.last().unwrap().event,
             Some(ipc::migration_event::Event::Failure(_))

@@ -19,7 +19,7 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// A permanent migration failure. Transport interruptions are retried until cancellation.
+/// A terminal failure for this migration attempt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Error {
     pub reason: String,

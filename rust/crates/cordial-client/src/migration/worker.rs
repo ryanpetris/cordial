@@ -29,7 +29,7 @@ pub trait Discovery {
 }
 
 /// Runs an exclusive synchronous worker over a testable transport. Events use the subprocess
-/// IPC schema. Reconnection has no deadline; cancellation stops new commands and closes handles.
+/// IPC schema. Discovery and restart confirmation wait until cancellation if needed.
 /// Only the exact migration-required status error authorizes file access. The downloaded root
 /// selects the source format; informational status formats do not control migration or success.
 pub fn migrate_with<D: Discovery>(
@@ -49,17 +49,8 @@ pub fn migrate_with<D: Discovery>(
         target: None,
         source: 0,
         checkpoint: 0,
-        uncertain: false,
-        completed: false,
-        generation: 0,
     };
-    let mut result = worker.run();
-    if worker.completed {
-        result = Ok(());
-    }
-    if let Err(error) = &mut result {
-        error.outcome_unknown |= worker.uncertain;
-    }
+    let result = worker.run();
     worker.close();
     if cancelled.load(Ordering::Acquire) {
         worker.emit(ipc::migration_event::Event::Cancelled(
@@ -77,7 +68,7 @@ pub fn migrate_with<D: Discovery>(
         Err(error) => worker.emit(ipc::migration_event::Event::Failure(
             ipc::MigrationFailure {
                 reason: error.reason.clone(),
-                outcome_unknown: error.outcome_unknown || worker.uncertain,
+                outcome_unknown: error.outcome_unknown,
             },
         )),
     }
@@ -94,9 +85,6 @@ struct Worker<'a, D: Discovery, F: FnMut(ipc::MigrationEvent)> {
     target: Option<u32>,
     source: u32,
     checkpoint: u32,
-    uncertain: bool,
-    completed: bool,
-    generation: u64,
 }
 impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
     fn emit(&mut self, event: ipc::migration_event::Event) {
@@ -127,21 +115,20 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
             connection.close();
         }
     }
-    fn waiting(&mut self) -> Result<()> {
+    fn waiting(&mut self, verifying_restart: bool) -> Result<()> {
         self.check_cancel()?;
         self.emit(ipc::migration_event::Event::Waiting(
             ipc::MigrationWaiting {
                 adapter_id: self.adapter_id.into(),
                 port_hint: self.port_hint.unwrap_or_default().into(),
-                verifying_uncertain_write: self.uncertain,
+                verifying_uncertain_write: verifying_restart,
             },
         ));
         self.discovery.wait(self.cancelled);
         self.check_cancel()
     }
-    fn connect(&mut self) -> Result<p::Status> {
+    fn connect(&mut self, verifying_restart: bool) -> Result<p::Status> {
         self.close();
-        let active = self.target.is_some();
         loop {
             self.check_cancel()?;
             if let Ok(mut ports) = self.discovery.discover() {
@@ -179,12 +166,10 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                             }) {
                                 return Err(status_error(&status));
                             }
-                            if active && !assisted && !status.ready {
+                            if verifying_restart && !assisted && !status.ready {
                                 self.close();
                                 break;
                             }
-                            self.generation = self.generation.wrapping_add(1);
-                            self.completed = !assisted && status.ready;
                             return Ok(status);
                         }
                         Ok(Some(response::Result::Status(_))) => {}
@@ -200,7 +185,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                     self.close();
                 }
             }
-            self.waiting()?;
+            self.waiting(verifying_restart)?;
         }
     }
     fn raw(&mut self, command: Command) -> crate::Result<Option<response::Result>> {
@@ -215,63 +200,50 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
         }
     }
     fn call(&mut self, command: Command) -> Result<Option<response::Result>> {
-        loop {
-            self.check_cancel()?;
-            if self.completed {
-                return Err(Error::new("adapter completed migration after reconnect"));
+        self.check_cancel()?;
+        match self.raw(command) {
+            Ok(result) => Ok(result),
+            Err(ClientError::Dongle(error)) => Err(device_error(&error)),
+            Err(ClientError::Protocol | ClientError::TooLong | ClientError::UnexpectedResponse) => {
+                Err(Error::new("invalid file protocol response"))
             }
-            match self.raw(command.clone()) {
-                Ok(result) => return Ok(result),
-                Err(ClientError::Dongle(error)) => return Err(device_error(&error)),
-                Err(error @ ClientError::Incompatible(_)) => {
-                    return Err(Error::new(error.to_string()));
-                }
-                Err(
-                    ClientError::Protocol | ClientError::TooLong | ClientError::UnexpectedResponse,
-                ) => {
-                    return Err(Error::new("invalid file protocol response"));
-                }
-                Err(_) => {
-                    self.reconnect()?;
-                }
-            }
+            Err(error) => Err(Error::new(error.to_string())),
         }
-    }
-    fn reconnect(&mut self) -> Result<()> {
-        self.connect()?;
-        Ok(())
     }
     fn run(&mut self) -> Result<()> {
         if self.adapter_id.is_empty() {
             return Err(Error::new("a stable adapter ID is required"));
         }
         self.progress(ipc::MigrationPhase::Preflight, "", 0, 0);
-        let status = self.connect()?;
-        if self.completed {
-            return Ok(());
-        }
+        let status = self.connect(false)?;
         if !status.errors.iter().any(assisted_error) {
-            return Err(Error::new("the adapter isn't ready"));
+            return if status.ready {
+                Ok(())
+            } else {
+                Err(Error::new("the adapter isn't ready"))
+            };
         }
         let snapshot = self.download()?;
         self.progress(ipc::MigrationPhase::Convert, "", 0, 0);
-        if let Some(conversion) = plan(&snapshot)? {
+        let conversion = plan(&snapshot)?;
+        drop(snapshot);
+        if let Some(conversion) = conversion {
             self.source = 1;
             self.checkpoint = 2;
             for (path, bytes) in conversion.replacements {
-                self.install(&path, &bytes, snapshot.file(&path))?;
+                self.install(&path, &bytes)?;
             }
             for path in conversion.deletions {
-                self.delete(&path, snapshot.file(&path))?;
+                self.delete(&path)?;
             }
-            self.delete(SCRATCH, None)?;
+            self.delete(SCRATCH)?;
             self.progress(
                 ipc::MigrationPhase::Checkpoint,
                 ROOT,
                 0,
                 conversion.root.len(),
             );
-            self.install(ROOT, &conversion.root, snapshot.file(ROOT))?;
+            self.install(ROOT, &conversion.root)?;
             self.emit(ipc::migration_event::Event::Checkpoint(
                 ipc::MigrationCheckpoint {
                     committed_format: 2,
@@ -280,20 +252,21 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
             ));
         }
         self.source = 2;
-        drop(snapshot);
         self.restart()
     }
     fn restart(&mut self) -> Result<()> {
         self.progress(ipc::MigrationPhase::Confirm, "", 0, 0);
         loop {
-            self.acknowledged(Command::Restart(p::Restart {}))?;
+            self.mutate(Command::Restart(p::Restart {}))?;
             // Normal readiness without the marker confirms startup after the hardware reset.
-            self.connect()?;
-            if self.completed {
-                self.uncertain = false;
+            let status = self.connect(true).map_err(|error| Error {
+                outcome_unknown: true,
+                ..error
+            })?;
+            if !status.errors.iter().any(assisted_error) {
                 return Ok(());
             }
-            self.waiting()?;
+            self.waiting(true)?;
         }
     }
     fn inventory(&mut self) -> Result<Vec<(String, bool, usize)>> {
@@ -368,9 +341,6 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
                 continue;
             }
             self.progress(ipc::MigrationPhase::Download, &path, completed, total);
-            if path == SCRATCH {
-                continue;
-            }
             memory(snapshot.memory()?.checked_add(size).ok_or_else(limit)?, 0)?;
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(size).map_err(|_| limit())?;
@@ -389,12 +359,7 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
         }
         Ok(snapshot)
     }
-    fn read(
-        &mut self,
-        path: &str,
-        offset: usize,
-        size: Option<usize>,
-    ) -> Result<Option<p::FileData>> {
+    fn read(&mut self, path: &str, offset: usize, size: Option<usize>) -> Result<Option<p::FileData>> {
         let command = Command::ReadFile(p::ReadFile {
             path: path.into(),
             offset: offset as u64,
@@ -423,7 +388,11 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
     fn matches(&mut self, path: &str, expected: Option<&[u8]>) -> Result<bool> {
         let mut offset = 0;
         loop {
-            let Some(data) = self.read(path, offset, None)? else {
+            let Some(data) = self.read(path, offset, None).map_err(|error| Error {
+                outcome_unknown: true,
+                ..error
+            })?
+            else {
                 return Ok(expected.is_none());
             };
             let Some(expected) = expected else {
@@ -440,130 +409,89 @@ impl<D: Discovery, F: FnMut(ipc::MigrationEvent)> Worker<'_, D, F> {
             offset += data.data.len();
         }
     }
-    fn acknowledged(&mut self, command: Command) -> Result<bool> {
+    fn mutate(&mut self, command: Command) -> Result<()> {
         self.check_cancel()?;
-        self.uncertain = true;
-        match self.raw(command) {
-            Ok(None) => Ok(true),
-            Err(ClientError::Dongle(error)) => {
-                self.uncertain = false;
-                Err(device_error(&error))
+        let restarting = matches!(command, Command::Restart(_));
+        let reason = match self.raw(command) {
+            Ok(None) => return Ok(()),
+            Err(ClientError::Dongle(error)) => return Err(device_error(&error)),
+            Ok(Some(_)) | Err(ClientError::Protocol | ClientError::UnexpectedResponse) => {
+                "the adapter returned an invalid acknowledgement".into()
             }
-            Ok(Some(_)) | Err(ClientError::Protocol | ClientError::UnexpectedResponse) => Err(
-                Error::new("the adapter returned an invalid acknowledgement"),
-            ),
-            Err(error @ (ClientError::Incompatible(_) | ClientError::TooLong)) => {
-                self.uncertain = false;
-                Err(Error::new(error.to_string()))
-            }
-            Err(_) => Ok(false),
-        }
-    }
-    fn mutate(&mut self, command: Command) -> Result<bool> {
-        let acknowledged = self.acknowledged(command)?;
-        if !acknowledged {
-            self.reconnect()?;
-        }
-        Ok(acknowledged)
-    }
-    fn install(&mut self, path: &str, expected: &[u8], old: Option<&[u8]>) -> Result<()> {
-        loop {
-            self.check_cancel()?;
-            if self.matches(path, Some(expected))? {
-                self.uncertain = false;
+            Err(ClientError::Closed | ClientError::Io(_) | ClientError::Timeout) if restarting => {
                 return Ok(());
             }
-            if !self.matches(path, old)? {
-                return Err(Error::new(
-                    "file contains neither the previous nor proposed contents",
-                ));
+            Err(
+                error @ (ClientError::Incompatible(_)
+                | ClientError::TooLong
+                | ClientError::Handshake(_)
+                | ClientError::NotSent(_)),
+            ) => {
+                return Err(Error::new(error.to_string()));
             }
-            self.uncertain = false;
-            self.progress(ipc::MigrationPhase::Upload, path, 0, expected.len());
-            let acknowledged = if expected.len() <= p::STORAGE_MIGRATION_CHUNK_BYTES {
+            Err(error) => error.to_string(),
+        };
+        Err(Error {
+            reason,
+            outcome_unknown: true,
+        })
+    }
+    fn install(&mut self, path: &str, expected: &[u8]) -> Result<()> {
+        self.progress(ipc::MigrationPhase::Upload, path, 0, expected.len());
+        if expected.len() <= p::STORAGE_MIGRATION_CHUNK_BYTES {
+            self.mutate(Command::WriteFile(p::WriteFile {
+                path: path.into(),
+                offset: 0,
+                data: expected.into(),
+            }))?;
+        } else {
+            for (index, chunk) in expected
+                .chunks(p::STORAGE_MIGRATION_CHUNK_BYTES)
+                .enumerate()
+            {
+                let offset = index * p::STORAGE_MIGRATION_CHUNK_BYTES;
                 self.mutate(Command::WriteFile(p::WriteFile {
-                    path: path.into(),
-                    offset: 0,
-                    data: expected.into(),
-                }))?
-            } else {
-                // Scratch is disposable. Rebuild it after any uncertain chunk rather than
-                // appending to bytes whose durable offset has not been established.
-                let mut restart = false;
-                for (index, chunk) in expected
-                    .chunks(p::STORAGE_MIGRATION_CHUNK_BYTES)
-                    .enumerate()
-                {
-                    let offset = index * p::STORAGE_MIGRATION_CHUNK_BYTES;
-                    if !self.mutate(Command::WriteFile(p::WriteFile {
-                        path: SCRATCH.into(),
-                        offset: offset as u64,
-                        data: chunk.into(),
-                    }))? {
-                        restart = true;
-                        break;
-                    }
-                    self.progress(
-                        ipc::MigrationPhase::Upload,
-                        path,
-                        offset + chunk.len(),
-                        expected.len(),
-                    );
-                }
-                if restart {
-                    continue;
-                }
-                let generation = self.generation;
-                if !self.matches(SCRATCH, Some(expected))? {
-                    if self.generation != generation {
-                        // Startup may discard abandoned scratch while reconnecting. The
-                        // destination is checked again before rebuilding the temporary file.
-                        continue;
-                    }
-                    return Err(Error::new("temporary file readback mismatch"));
-                }
-                self.mutate(Command::MoveFile(p::MoveFile {
-                    source: SCRATCH.into(),
-                    destination: path.into(),
-                }))?
-            };
-            self.progress(ipc::MigrationPhase::Verify, path, 0, expected.len());
-            if self.matches(path, Some(expected))? {
-                self.uncertain = false;
-                return Ok(());
+                    path: SCRATCH.into(),
+                    offset: offset as u64,
+                    data: chunk.into(),
+                }))?;
+                self.progress(
+                    ipc::MigrationPhase::Upload,
+                    path,
+                    offset + chunk.len(),
+                    expected.len(),
+                );
             }
-            if acknowledged {
-                if self.matches(path, old)? {
-                    self.uncertain = false;
-                }
-                return Err(Error::new("file readback mismatch"));
+            if !self.matches(SCRATCH, Some(expected))? {
+                return Err(Error {
+                    reason: "temporary file readback mismatch".into(),
+                    outcome_unknown: true,
+                });
             }
+            self.mutate(Command::MoveFile(p::MoveFile {
+                source: SCRATCH.into(),
+                destination: path.into(),
+            }))?;
         }
+        self.progress(ipc::MigrationPhase::Verify, path, 0, expected.len());
+        if !self.matches(path, Some(expected))? {
+            return Err(Error {
+                reason: "file readback mismatch".into(),
+                outcome_unknown: true,
+            });
+        }
+        Ok(())
     }
-    fn delete(&mut self, path: &str, old: Option<&[u8]>) -> Result<()> {
-        loop {
-            if self.matches(path, None)? {
-                self.uncertain = false;
-                return Ok(());
-            }
-            if path != SCRATCH && !self.matches(path, old)? {
-                return Err(Error::new("obsolete file changed before deletion"));
-            }
-            self.uncertain = false;
-            self.progress(ipc::MigrationPhase::Delete, path, 0, 0);
-            let acknowledged =
-                self.mutate(Command::DeleteFile(p::DeleteFile { path: path.into() }))?;
-            if self.matches(path, None)? {
-                self.uncertain = false;
-                return Ok(());
-            }
-            if acknowledged {
-                if path == SCRATCH || self.matches(path, old)? {
-                    self.uncertain = false;
-                }
-                return Err(Error::new("file deletion readback mismatch"));
-            }
+    fn delete(&mut self, path: &str) -> Result<()> {
+        self.progress(ipc::MigrationPhase::Delete, path, 0, 0);
+        self.mutate(Command::DeleteFile(p::DeleteFile { path: path.into() }))?;
+        if !self.matches(path, None)? {
+            return Err(Error {
+                reason: "file deletion readback mismatch".into(),
+                outcome_unknown: true,
+            });
         }
+        Ok(())
     }
 }
 fn assisted_error(error: &p::Error) -> bool {
