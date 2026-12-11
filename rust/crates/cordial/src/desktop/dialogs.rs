@@ -351,56 +351,6 @@ const CLOSE: &str = "close";
 /// less.
 const DELETION_WIDTH: f64 = 420.0;
 
-/// What a confirmation's destructive response sends, with the changes it lists. A new answer
-/// waits until a frame has painted its changes: input that reaches the dialog before then answers
-/// what was on screen.
-#[derive(Default)]
-struct Answer {
-    /// The changes on screen, or about to be.
-    shown: RefCell<Vec<String>>,
-    now: RefCell<Option<Action>>,
-    next: RefCell<Option<Action>>,
-    /// Frames begun since the changes last changed.
-    frames: Cell<u32>,
-}
-
-impl Answer {
-    /// Answers with `action` once `steps` are painted. True when they differ from the changes
-    /// shown, which the caller then shows.
-    fn show(
-        self: &Rc<Self>,
-        widget: &impl IsA<gtk::Widget>,
-        steps: &[String],
-        action: Action,
-    ) -> bool {
-        if *self.shown.borrow() == steps {
-            match &mut *self.next.borrow_mut() {
-                Some(next) => *next = action,
-                None => *self.now.borrow_mut() = Some(action),
-            }
-            return false;
-        }
-        *self.shown.borrow_mut() = steps.to_vec();
-        self.frames.set(0);
-        if self.next.replace(Some(action)).is_some() {
-            return true;
-        }
-        let answer = self.clone();
-        // A tick comes before its frame's paint, so the frame that paints the changes has begun
-        // once a second tick runs.
-        widget.add_tick_callback(move |_, _| {
-            let frames = answer.frames.get() + 1;
-            answer.frames.set(frames);
-            if frames < 2 {
-                return glib::ControlFlow::Continue;
-            }
-            *answer.now.borrow_mut() = answer.next.take();
-            glib::ControlFlow::Break
-        });
-        true
-    }
-}
-
 /// A confirmation: Cancel, the default, or the destructive response. It stays open while its
 /// request runs and shows the request's failure; the model closes it.
 struct Confirm {
@@ -411,7 +361,10 @@ struct Confirm {
     rows: RefCell<Vec<(gtk::Box, gtk::Stack)>>,
     error: gtk::Label,
     asks: Asks,
-    answer: Rc<Answer>,
+    /// The changes listed.
+    shown: RefCell<Vec<String>>,
+    /// What the destructive response sends.
+    answer: Rc<RefCell<Action>>,
 }
 
 impl Confirm {
@@ -459,7 +412,7 @@ impl Confirm {
         // and cancels unless the attempt came from a response, which follows it at once.
         dialog.set_can_close(false);
         let answered = Rc::new(Cell::new(false));
-        let answer = Rc::new(Answer::default());
+        let answer = Rc::new(RefCell::new(Action::Confirm));
         dialog.connect_response(
             None,
             glib::clone!(
@@ -472,7 +425,7 @@ impl Confirm {
                 move |_, response| {
                     answered.set(true);
                     act(if response == CONFIRM {
-                        answer.now.borrow().clone().unwrap_or(Action::Confirm)
+                        answer.borrow().clone()
                     } else {
                         Action::Cancel
                     });
@@ -503,16 +456,19 @@ impl Confirm {
             rows: RefCell::default(),
             error,
             asks,
+            shown: RefCell::default(),
             answer,
         }
     }
 
     /// Lists a deletion's changes under its introduction, each wrapping beside its number, and
-    /// answers with `action` once they are painted.
+    /// answers with `action`.
     fn show_steps(&self, steps: &[String], action: Action) {
-        if !self.answer.show(&self.dialog, steps, action) {
+        *self.answer.borrow_mut() = action;
+        if *self.shown.borrow() == steps {
             return;
         }
+        *self.shown.borrow_mut() = steps.to_vec();
         self.dialog.set_body(if steps.is_empty() {
             ""
         } else {
@@ -579,11 +535,6 @@ impl Confirm {
             Stage::Running => format!("Deleting “{name}”"),
             Stage::Deleted => format!("Deleted “{name}”"),
         }));
-        // Only an asking dialog can answer, so a change found while one runs waits to be painted.
-        let action = match view.stage {
-            Stage::Ask => action,
-            _ => Action::Confirm,
-        };
         self.show_steps(&view.steps, action);
         self.show_marks(&view.marks);
         if !view.steps.is_empty() {
@@ -819,7 +770,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a display"]
-    fn a_changed_deletion_is_answered_once_its_changes_are_painted() {
+    fn a_deletion_answers_the_changes_it_lists() {
         adw::init().expect("GTK needs a display");
         let sent = Rc::new(RefCell::new(Vec::new()));
         let c = Confirm::with(
@@ -842,21 +793,8 @@ mod tests {
                 .pop()
                 .expect("the response sends an answer")
         };
-        let pump = |done: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done() {
-                assert!(Instant::now() < deadline, "no frame was painted");
-                glib::MainContext::default().iteration(false);
-            }
-        };
-        let remove = |n| {
-            format!(
-                "Remove it from Device {n} With A Name Long Enough To Wrap Across Lines, keeping \
-                 the other profiles in order"
-            )
-        };
+        let remove = |n| format!("Remove it from Device {n}");
 
-        // Unchanged changes are already shown.
         c.show_steps(&[], deletion(&[]));
         assert_eq!(confirm(), deletion(&[]));
 
@@ -864,55 +802,18 @@ mod tests {
         c.show_steps(&first, deletion(&[2]));
         assert_eq!(c.dialog.body(), app_profiles::DELETION_INTRO);
         assert_eq!(listed(&c), first);
-        pump(&|| *c.answer.now.borrow() == Some(deletion(&[2])));
         assert_eq!(confirm(), deletion(&[2]));
 
-        // A step added under the same introduction: the answer when the first frame showing it
-        // finished painting.
-        let painted = Rc::new(RefCell::new(None));
         let second = [remove(2), remove(3), "Delete “P01”".to_owned()];
-        c.dialog.add_tick_callback(glib::clone!(
-            #[strong]
-            painted,
-            #[strong(rename_to = steps)]
-            c.steps,
-            #[strong(rename_to = answer)]
-            c.answer,
-            move |_, clock| {
-                if steps.observe_children().n_items() != 3 {
-                    return glib::ControlFlow::Continue;
-                }
-                // This frame paints the changes after its ticks.
-                let (painted, answer) = (painted.clone(), answer.clone());
-                clock.connect_after_paint(move |_| {
-                    if painted.borrow().is_none() {
-                        *painted.borrow_mut() = Some(answer.now.borrow().clone());
-                    }
-                });
-                glib::ControlFlow::Break
-            }
-        ));
         c.show_steps(&second, deletion(&[2, 3]));
         assert_eq!(c.dialog.body(), app_profiles::DELETION_INTRO);
         assert_eq!(listed(&c), second);
-        assert_eq!(
-            confirm(),
-            deletion(&[2]),
-            "a click before the new changes are painted answers the old ones"
-        );
-        c.show_steps(&second, deletion(&[2, 3]));
-        assert_eq!(
-            confirm(),
-            deletion(&[2]),
-            "a repeated update changes nothing"
-        );
-        pump(&|| *c.answer.now.borrow() == Some(deletion(&[2, 3])));
-        assert_eq!(
-            *painted.borrow(),
-            Some(Some(deletion(&[2]))),
-            "the frame that paints the new changes is answered with the old ones"
-        );
         assert_eq!(confirm(), deletion(&[2, 3]));
+
+        let rows = c.rows.borrow().clone();
+        c.show_steps(&second, deletion(&[3]));
+        assert_eq!(*c.rows.borrow(), rows, "unchanged changes keep their rows");
+        assert_eq!(confirm(), deletion(&[3]));
     }
 
     /// Runs the main loop until `widget` has begun `n` more frames.
@@ -1019,7 +920,6 @@ mod tests {
                     .chain([Mark::Active, Mark::Active, Mark::Pending])
                     .collect(),
             );
-            // A change found while the deletion runs isn't answered.
             c.show_deletion(&running, deletion(&[3]));
             frames(&c.dialog, 3);
             assert_eq!(
@@ -1053,8 +953,6 @@ mod tests {
                 r,
                 gtk::AccessibleProperty::Description
             )));
-            c.dialog.emit_by_name::<()>("response", &[&CONFIRM]);
-            assert_eq!(sent.borrow_mut().pop(), Some(Action::Confirm));
 
             for mark in [Mark::Failed, Mark::Unconfirmed] {
                 let mut marks = vec![Mark::Done; 4];
@@ -1085,7 +983,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a display"]
-    fn a_change_found_while_a_deletion_ran_is_answered_once_painted() {
+    fn a_change_found_while_a_deletion_ran_is_answered() {
         use app_profiles::{DeletionView, Mark, Stage};
         adw::init().expect("GTK needs a display");
         let sent = Rc::new(RefCell::new(Vec::new()));
@@ -1120,7 +1018,6 @@ mod tests {
             &view(Stage::Ask, &shown, &[Mark::Pending; 2]),
             deletion(&[2]),
         );
-        frames(&c.dialog, 3);
         assert_eq!(confirm(), deletion(&[2]));
         // Device 3 starts using the profile while the deletion runs, and it fails.
         c.show_deletion(
@@ -1140,12 +1037,7 @@ mod tests {
             ),
             deletion(&[3]),
         );
-        assert_eq!(
-            confirm(),
-            Action::Confirm,
-            "Device 3 isn't answered before it is painted"
-        );
-        frames(&c.dialog, 3);
+        assert_eq!(listed(&c), now);
         assert_eq!(confirm(), deletion(&[3]));
     }
 
