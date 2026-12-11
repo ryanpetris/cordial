@@ -336,38 +336,36 @@ fn detected_below_minimum_never_formats_fresh_or_invalid_filesystems() {
 }
 
 #[test]
-fn invalid_roots_stay_mounted_without_reset_for_every_capacity_probe() {
-    for root in ["/format.pb", "/identity.pb", "/sequence.pb"] {
-        FLASH.with_borrow_mut(|f| *f = vec![0xff; 8 * 1024 * 1024]);
-        DETECTED.set(Some(8 * 1024 * 1024));
-        CACHED_SIZE.set(8 * 1024 * 1024);
-        let mut fs = open().unwrap();
-        block_on(Identity::initialize(&mut fs, [1; 6], || 7)).unwrap();
-        fs.replace_file("/devices/1/device.pb", &[42; 100]).unwrap();
-        fs.replace_file(root, &[8, 99]).unwrap();
-        drop(fs);
-        let before = FLASH.with_borrow(Clone::clone);
-        for capacity in [1, 2] {
-            DETECTED.set(Some(capacity * 1024 * 1024));
-            DRIVER_SIZE.set(board::MINIMUM_FLASH_BYTES);
-            MUTATIONS.set(0);
-            let fs = open().unwrap();
-            assert!(matches!(
-                fs.startup(),
-                cordial_core::migration::Startup::Blocked(_)
-            ));
-            drop(fs);
-            assert_eq!(MUTATIONS.get(), 0);
-            FLASH.with_borrow(|f| assert_eq!(*f, before));
-            PARTITIONS.with_borrow(|p| assert!(p.is_empty()));
-        }
-        DETECTED.set(Some(0));
-        let mut fs = open().unwrap();
+fn invalid_root_stays_mounted_without_reset_for_every_capacity_probe() {
+    FLASH.with_borrow_mut(|f| *f = vec![0xff; 8 * 1024 * 1024]);
+    DETECTED.set(Some(8 * 1024 * 1024));
+    CACHED_SIZE.set(8 * 1024 * 1024);
+    let mut fs = open().unwrap();
+    block_on(Identity::initialize(&mut fs, [1; 6], || 7)).unwrap();
+    fs.replace_file("/devices/1/device.pb", &[42; 100]).unwrap();
+    fs.replace_file("/format.pb", &[8, 99]).unwrap();
+    drop(fs);
+    let before = FLASH.with_borrow(Clone::clone);
+    for capacity in [1, 2] {
+        DETECTED.set(Some(capacity * 1024 * 1024));
+        DRIVER_SIZE.set(board::MINIMUM_FLASH_BYTES);
+        MUTATIONS.set(0);
+        let fs = open().unwrap();
         assert!(matches!(
             fs.startup(),
             cordial_core::migration::Startup::Blocked(_)
         ));
-        assert_eq!(fs.file_size("/devices/1/device.pb").unwrap(), Some(100));
+        drop(fs);
+        assert_eq!(MUTATIONS.get(), 0);
         FLASH.with_borrow(|f| assert_eq!(*f, before));
+        PARTITIONS.with_borrow(|p| assert!(p.is_empty()));
     }
+    DETECTED.set(Some(0));
+    let mut fs = open().unwrap();
+    assert!(matches!(
+        fs.startup(),
+        cordial_core::migration::Startup::Blocked(_)
+    ));
+    assert_eq!(fs.file_size("/devices/1/device.pb").unwrap(), Some(100));
+    FLASH.with_borrow(|f| assert_eq!(*f, before));
 }

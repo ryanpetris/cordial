@@ -42,59 +42,6 @@ impl<'a, S: RecordStore> Inventory<'a, S> {
             started: false,
         }
     }
-    /// Preserves recognizable historical or unsupported records under a current root.
-    /// Payload corruption stays with the ordinary record loaders and essential-root recovery.
-    /// Migration requires full dataset validation.
-    pub async fn validate_current_startup(&mut self) -> Result<(), Error> {
-        self.rewind();
-        while let Some(entry) = self.next_entry().await? {
-            let Path::Record(key) = classify_path(&entry.path, entry.kind)? else {
-                continue;
-            };
-            if entry.size == 0 {
-                continue;
-            }
-            let mut reader = Some(saved::FormatReader::default());
-            self.store
-                .read_parts(key, &mut |bytes| {
-                    if let Some(value) = &mut reader
-                        && value.feed(bytes).is_err()
-                    {
-                        reader = None;
-                    }
-                    true
-                })
-                .await?;
-            let format = reader.and_then(|reader| reader.finish().ok());
-            if format.is_some_and(|format| format != saved::CURRENT_FORMAT) {
-                return Err(Error::Layout);
-            }
-            // Historical Sequence.next_device can look exactly like a current format header.
-            if format == Some(saved::CURRENT_FORMAT) && key[0] != 7 {
-                continue;
-            }
-            let bytes = self.store.load_owned(key).await?.ok_or(Error::Corrupt)?;
-            if wire::validate(schema(key)?, &bytes, true).is_ok() {
-                return Err(Error::Layout);
-            }
-            // A damaged tail must not hide an unsupported version already declared in the file.
-            let mut remaining = bytes.as_slice();
-            while !remaining.is_empty() {
-                let Ok(field) = wire::field(&mut remaining) else {
-                    break;
-                };
-                if field.tag == 1 && field.wire == prost::encoding::WireType::Varint {
-                    let mut contents = field.contents;
-                    let version = prost::encoding::decode_varint(&mut contents)
-                        .map_err(|_| Error::Corrupt)?;
-                    if version != 0 && version != u64::from(saved::CURRENT_FORMAT) {
-                        return Err(Error::Layout);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
     async fn lookup(&mut self, path: &str) -> Result<Option<FileEntry>, Error> {
         let (parent, name) = path.rsplit_once('/').ok_or(Error::Bounds)?;
         let parent = if parent.is_empty() { "/" } else { parent };

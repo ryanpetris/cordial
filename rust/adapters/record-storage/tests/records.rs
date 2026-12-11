@@ -1522,55 +1522,42 @@ fn inaccessible_existing_blocks_never_trigger_formatting() {
 }
 
 #[test]
-fn invalid_epochs_and_essential_versions_block_without_mutations() {
+fn invalid_format_roots_block_without_mutations() {
     use cordial_core::{identity::Identity, migration::Startup};
     block_on(async {
-        for root in ["/format.pb", "/identity.pb", "/sequence.pb"] {
-            let cases: &[Option<&[u8]>] = if root == "/format.pb" {
-                &[None, Some(b"invalid"), Some(&[8, 0]), Some(&[8, 1, 16, 1])]
-            } else if root == "/sequence.pb" {
-                &[
-                    Some(&[8, 1]),
-                    Some(&[8, 2, 16, 1]),
-                    Some(&[8, 99]),
-                    Some(&[8, 99, 0xff]),
-                ]
+        for bytes in [
+            None,
+            Some(&b"invalid"[..]),
+            Some(&[8, 0]),
+            Some(&[8, 1, 16, 1]),
+        ] {
+            let flash = Flash::blank();
+            let range = 4096..128 * 1024;
+            let mut fs = Storage::open_or_recover(flash.clone(), range.clone(), [1; 32], random)
+                .await
+                .unwrap();
+            Identity::initialize(&mut fs, [1; 6], || 7).await.unwrap();
+            fs.replace_file("/devices/1/device.pb", b"saved bond")
+                .unwrap();
+            if let Some(bytes) = bytes {
+                fs.replace_file("/format.pb", bytes).unwrap();
             } else {
-                &[Some(&[8, 1]), Some(&[8, 99]), Some(&[8, 99, 0xff])]
-            };
-            for bytes in cases {
-                let flash = Flash::blank();
-                let range = 4096..128 * 1024;
-                let mut fs =
-                    Storage::open_or_recover(flash.clone(), range.clone(), [1; 32], random)
-                        .await
-                        .unwrap();
-                Identity::initialize(&mut fs, [1; 6], || 7).await.unwrap();
-                fs.replace_file("/devices/1/device.pb", b"saved bond")
-                    .unwrap();
-                if let Some(bytes) = bytes {
-                    fs.replace_file(root, bytes).unwrap();
-                } else {
-                    fs.remove_file(root).unwrap();
-                }
-                drop(fs);
-                let before = flash.0.borrow().clone();
-                let mut fs = Storage::open_or_recover(flash.clone(), range, [1; 32], random)
-                    .await
-                    .unwrap();
-                assert!(
-                    matches!(fs.startup(), Startup::Blocked(_)),
-                    "{root}: {bytes:?}"
-                );
-                assert_eq!(*flash.0.borrow(), before);
-                assert_eq!(fs.file_size("/devices/1/device.pb").unwrap(), Some(10));
+                fs.remove_file("/format.pb").unwrap();
             }
+            drop(fs);
+            let before = flash.0.borrow().clone();
+            let mut fs = Storage::open_or_recover(flash.clone(), range, [1; 32], random)
+                .await
+                .unwrap();
+            assert!(matches!(fs.startup(), Startup::Blocked(_)), "{bytes:?}");
+            assert_eq!(*flash.0.borrow(), before);
+            assert_eq!(fs.file_size("/devices/1/device.pb").unwrap(), Some(10));
         }
     });
 }
 
 #[test]
-fn current_essential_corruption_recovers_only_after_every_record_version_is_checked() {
+fn current_essential_corruption_recovers() {
     use cordial_core::{identity::Identity, migration::Startup};
     block_on(async {
         for root in ["/identity.pb", "/sequence.pb"] {
@@ -1580,48 +1567,32 @@ fn current_essential_corruption_recovers_only_after_every_record_version_is_chec
                 &[8, 2, 16, 0, 24, 1]
             };
             for bytes in [None, Some(&[][..]), Some(&b"invalid"[..]), Some(damaged)] {
-                for foreign in [
-                    None,
-                    Some(&[8, 99][..]),
-                    Some(&[10, 3, b'O', b'l', b'd'][..]),
-                ] {
-                    let flash = Flash::blank();
-                    let range = 4096..128 * 1024;
-                    let mut fs =
-                        Storage::open_or_recover(flash.clone(), range.clone(), [1; 32], random)
-                            .await
-                            .unwrap();
-                    Identity::initialize(&mut fs, [1; 6], || 7).await.unwrap();
-                    fs.replace_file("/extension", b"saved").unwrap();
-                    if let Some(bytes) = bytes {
-                        fs.replace_file(root, bytes).unwrap();
-                    } else {
-                        fs.remove_file(root).unwrap();
-                    }
-                    if let Some(bytes) = foreign {
-                        fs.replace_file("/adapter.pb", bytes).unwrap();
-                    }
-                    drop(fs);
-                    let before = flash.0.borrow().clone();
-                    let mut fs =
-                        Storage::open_or_recover(flash.clone(), range.clone(), [1; 32], random)
-                            .await
-                            .unwrap();
-                    if foreign.is_some() {
-                        assert!(matches!(fs.startup(), Startup::Blocked(_)));
-                        assert_eq!(*flash.0.borrow(), before);
-                    } else {
-                        assert_eq!(fs.startup(), Startup::Normal, "{root}: {bytes:?}");
-                        assert_eq!(fs.file_size("/extension").unwrap(), None);
-                        assert!(
-                            !cordial_core::storage::format(&mut fs)
-                                .await
-                                .unwrap()
-                                .initialized
-                        );
-                        assert!(Identity::load(&mut fs).await.unwrap().is_none());
-                    }
+                let flash = Flash::blank();
+                let range = 4096..128 * 1024;
+                let mut fs =
+                    Storage::open_or_recover(flash.clone(), range.clone(), [1; 32], random)
+                        .await
+                        .unwrap();
+                Identity::initialize(&mut fs, [1; 6], || 7).await.unwrap();
+                if let Some(bytes) = bytes {
+                    fs.replace_file(root, bytes).unwrap();
+                } else {
+                    fs.remove_file(root).unwrap();
                 }
+                fs.replace_file("/adapter.pb", &[8, 99]).unwrap();
+                drop(fs);
+                let mut fs = Storage::open_or_recover(flash, range, [1; 32], random)
+                    .await
+                    .unwrap();
+                assert_eq!(fs.startup(), Startup::Normal, "{root}: {bytes:?}");
+                assert_eq!(fs.file_size("/adapter.pb").unwrap(), None);
+                assert!(
+                    !cordial_core::storage::format(&mut fs)
+                        .await
+                        .unwrap()
+                        .initialized
+                );
+                assert!(Identity::load(&mut fs).await.unwrap().is_none());
             }
         }
     });
@@ -1636,7 +1607,7 @@ fn current_record_damage_is_tolerated_and_inactive_children_do_not_need_assistan
             "/devices/1/device.pb",
             "/profiles/1/profile.pb",
         ] {
-            for bytes in [&[0xff][..], &[8, 2][..]] {
+            for bytes in [&[0xff][..], &[8, 2], &[8, 99, 0xff]] {
                 let flash = Flash::blank();
                 let range = 4096..128 * 1024;
                 let mut fs =
@@ -1652,7 +1623,7 @@ fn current_record_damage_is_tolerated_and_inactive_children_do_not_need_assistan
                     .unwrap();
                 assert_eq!(fs.startup(), Startup::Normal, "{path}: {bytes:?}");
                 assert_eq!(Identity::load(&mut fs).await.unwrap(), Some(identity));
-                let mut actual = [0; 2];
+                let mut actual = [0; 3];
                 let n = fs.read_file(path, 0, &mut actual).unwrap();
                 assert_eq!(&actual[..n], bytes);
                 assert_eq!(fs.file_size("/devices/2/settings.pb").unwrap(), None);
@@ -1884,30 +1855,27 @@ fn pico_fresh_format_uses_only_the_minimum_region_without_detection() {
 }
 
 #[test]
-fn pico_blocked_roots_preserve_geometry_and_bytes() {
+fn pico_unsupported_format_root_preserves_geometry_and_bytes() {
     use cordial_core::{identity::Identity, migration::Startup};
     const MIB: u32 = 1024 * 1024;
     block_on(async {
         for minimum in [2 * MIB, 4 * MIB] {
-            for root in ["/format.pb", "/identity.pb", "/sequence.pb"] {
-                let flash = Flash::sized(16 * MIB as usize);
-                let mut fs =
-                    Storage::open_detected(flash.clone(), minimum, Some(8 * MIB), [1; 32], random)
-                        .await
-                        .unwrap();
-                Identity::initialize(&mut fs, [1; 6], || 7).await.unwrap();
-                fs.replace_file(root, &[8, 99]).unwrap();
+            let flash = Flash::sized(16 * MIB as usize);
+            let mut fs =
+                Storage::open_detected(flash.clone(), minimum, Some(8 * MIB), [1; 32], random)
+                    .await
+                    .unwrap();
+            Identity::initialize(&mut fs, [1; 6], || 7).await.unwrap();
+            fs.replace_file("/format.pb", &[8, 99]).unwrap();
+            drop(fs);
+            let before = flash.0.borrow().clone();
+            for measured in [None, Some(MIB), Some(2 * MIB)] {
+                let fs = Storage::open_detected(flash.clone(), minimum, measured, [1; 32], random)
+                    .await
+                    .unwrap();
+                assert_eq!(fs.startup(), Startup::Blocked(Error::Layout));
                 drop(fs);
-                let before = flash.0.borrow().clone();
-                for measured in [None, Some(MIB), Some(2 * MIB)] {
-                    let fs =
-                        Storage::open_detected(flash.clone(), minimum, measured, [1; 32], random)
-                            .await
-                            .unwrap();
-                    assert!(matches!(fs.startup(), Startup::Blocked(_)));
-                    drop(fs);
-                    assert_eq!(*flash.0.borrow(), before);
-                }
+                assert_eq!(*flash.0.borrow(), before);
             }
         }
     });

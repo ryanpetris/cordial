@@ -416,13 +416,6 @@ impl<F: NorFlash + 'static> Storage<F> {
                 let root = raw_root.and_then(|bytes| migration::classify_root(bytes.as_deref()));
                 match root {
                     Ok(Root::Current { .. }) => {
-                        if let Err(e) = migration::Inventory::new(&mut self)
-                            .validate_current_startup()
-                            .await
-                        {
-                            self.startup = Startup::Blocked(e);
-                            return Ok(self);
-                        }
                         self.remove_file("/.file-upload")?;
                         cordial_core::storage::validate_roots(&mut self).await
                     }
