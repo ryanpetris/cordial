@@ -1,5 +1,6 @@
 use super::*;
 use crate::mock::{self, Connection, Target};
+use cordial_core::bluetooth::ConnectionPeer;
 use std::sync::{Mutex, MutexGuard};
 
 static TEST: Mutex<()> = Mutex::new(());
@@ -9,8 +10,7 @@ pub(crate) fn setup() -> MutexGuard<'static, ()> {
     FENCES.lock(|f| f.borrow_mut().fill((0, ChangeFence::new())));
     SECURITY_RUNNING.set(false);
     bonds::with_mut(|b| b.clear());
-    EMIT.set(mock::emit).ok();
-    COMMANDS.store(ptr::dangling_mut(), Ordering::Release);
+    COMMANDS.lock().unwrap().clear();
     COMMAND_EVENT.store(ptr::dangling_mut(), Ordering::Release);
     HOST.with_borrow_mut(|h| *h = Some(Box::new(Host::new().unwrap())));
     with_host(|h| h.synced = true);
@@ -28,16 +28,34 @@ fn expire_radio_wake() {
     pass();
 }
 fn list(fast: &[bool]) {
-    let mut c = Command {
-        kind: RECONNECT as u8,
-        length: (fast.len() * 8) as u16,
-        ..Default::default()
-    };
-    for (i, fast) in fast.iter().enumerate() {
-        c.data[i * 8] = i as u8 + 1;
-        c.data[i * 8 + 7] = u8::from(*fast);
+    let targets = fast
+        .iter()
+        .enumerate()
+        .map(|(i, fast)| ConnectionPeer {
+            peer: Peer {
+                address: [i as u8 + 1, 0, 0, 0, 0, 0],
+                random: false,
+                transport: Transport::Ble,
+            },
+            fast: *fast,
+        })
+        .collect();
+    with_host(|h| h.command(&cmd(0, 0, Operation::Reconnect(targets))));
+}
+fn cmd(token: u32, request: u32, operation: Operation) -> Command {
+    Command {
+        token,
+        request,
+        revision: 0,
+        operation,
     }
-    with_host(|h| h.command(&c));
+}
+fn connect(token: u32, pairing: bool, fast: bool) -> Command {
+    let target = ConnectionPeer {
+        peer: peer(sys::ble_addr_t::default()),
+        fast,
+    };
+    cmd(token, 0, Operation::Connect { target, pairing })
 }
 fn finish_create(status: i32) {
     let target = mock::with(|s| {
@@ -61,7 +79,8 @@ fn hci_complete(handle: u16, interval: u16) {
                 conn_itvl: interval,
                 peer_id_addr: address(Peer {
                     address: [2, 0, 0, 0, 0, 0],
-                    random: 0,
+                    random: false,
+                    transport: Transport::Ble,
                 }),
                 ..Default::default()
             },
@@ -85,8 +104,6 @@ fn connected_event(handle: u16) {
     unsafe { target.callback.unwrap()(&mut event, target.arg) };
 }
 fn drop_handle(handle: u16, reason: i32) {
-    // NimBLE frees the connection's ACL queue before the GAP callback.
-    mock::retire_acl(handle);
     let connection = mock::with(|s| {
         let i = s
             .connections
@@ -171,49 +188,31 @@ fn backoff(delay: u32) {
 fn pairing_and_closing_links_hold_capacity() {
     let _guard = setup();
     for i in 0..CONNECTIONS {
-        with_host(|h| {
-            h.command(&Command {
-                kind: CONNECT as u8,
-                token: i as u32 + 1,
-                pairing: u8::from(i == 0),
-                ..Default::default()
-            })
-        });
+        with_host(|h| h.command(&connect(i as u32 + 1, i == 0, false)));
     }
     pass();
     with_host(|h| {
-        h.command(&Command {
-            kind: CONNECT as u8,
-            token: 99,
-            ..Default::default()
-        });
+        h.command(&connect(99, false, false));
         assert!(h.by_token(99).is_none());
         assert!(h.links[0].started);
         h.fail(0, Error::Connection);
         assert!(h.links[0].closing);
-        h.command(&Command {
-            kind: CONNECT as u8,
-            token: 100,
-            ..Default::default()
-        });
+        h.command(&connect(100, false, false));
         assert!(h.by_token(100).is_none());
     });
     finish_create(sys::BLE_HS_EAPP as i32);
     with_host(|h| {
-        h.command(&Command {
-            kind: CONNECT as u8,
-            token: 101,
-            pairing: 1,
-            ..Default::default()
-        });
+        h.command(&connect(101, true, false));
         assert!(h.by_token(101).is_some());
     });
     mock::with(|s| {
-        assert!(
-            s.events
-                .iter()
-                .any(|(e, _)| e.token == 99 && e.code == Error::Capacity as u8)
-        )
+        assert!(s.events.iter().any(|e| matches!(
+            e,
+            Message::Profile(Event::Disconnected {
+                token: 99,
+                error: Some(ErrorCode::Capacity)
+            })
+        )))
     });
 }
 #[test]
@@ -231,11 +230,7 @@ fn accept_list_serializes_scan_manual_connect_and_incoming_admission() {
     pass();
     mock::with(|s| assert!(s.scanning));
     with_host(|h| {
-        h.command(&Command {
-            kind: CONNECT as u8,
-            token: 7,
-            ..Default::default()
-        });
+        h.command(&connect(7, false, false));
     });
     pass();
     mock::with(|s| assert!(!s.scanning && s.master.is_some()));
@@ -348,14 +343,7 @@ fn mixed_reconnect_and_direct_create_fallback() {
     with_host(|h| assert!(!h.incoming.fast && h.retry_delay == 0 && h.retry_interval == 0));
     list(&[]);
     drop_handle(42, 0);
-    with_host(|h| {
-        h.command(&Command {
-            kind: CONNECT as u8,
-            token: 7,
-            fast: 1,
-            ..Default::default()
-        })
-    });
+    with_host(|h| h.command(&connect(7, false, true)));
     mock::with(|s| s.connect_status = 0x20d);
     pass();
     with_host(|h| assert!(!h.links[0].started && h.links[0].create_interval == 12));
@@ -410,31 +398,24 @@ fn privacy_commands_wait_for_auto_completion_without_reordering() {
     list(&[false]);
     pass();
     assert_eq!(
-        submit(&Command {
-            kind: FORGET as u8,
-            request: 1,
-            ..Default::default()
-        }),
-        0
+        submit(cmd(
+            0,
+            1,
+            Operation::Forget(peer(sys::ble_addr_t::default()))
+        )),
+        Ok(())
     );
-    assert_eq!(
-        submit(&Command {
-            kind: CONNECT as u8,
-            token: 7,
-            ..Default::default()
-        }),
-        0
-    );
+    assert_eq!(submit(connect(7, false, false)), Ok(()));
     pass();
     with_host(|h| assert!(h.auto_cancel));
-    mock::with(|s| assert_eq!(s.queue.len(), 2));
+    assert_eq!(COMMANDS.lock().unwrap().len(), 2);
     hci_complete(42, 12);
     pass();
     with_host(|h| assert!(h.create_waiting && h.auto_active));
-    mock::with(|s| assert_eq!(s.queue.len(), 2));
+    assert_eq!(COMMANDS.lock().unwrap().len(), 2);
     drop_handle(42, 0);
     pass();
-    mock::with(|s| assert!(s.queue.is_empty()));
+    assert!(COMMANDS.lock().unwrap().is_empty());
     with_host(|h| {
         assert!(!h.auto_active && !h.auto_cancel && !h.create_waiting && h.by_token(7).is_some())
     });
@@ -508,7 +489,7 @@ fn adopted_reserve_rejects_repeat_pairing_and_authentication_failure() {
         sys::BLE_GAP_REPEAT_PAIRING_IGNORE as i32
     );
     with_host(|h| {
-        assert!(h.links[0].closing && !h.links[0].secure && h.links[0].error == Error::Auth as u8)
+        assert!(h.links[0].closing && !h.links[0].secure && h.links[0].error == Error::Auth)
     });
     mock::with(|s| assert_eq!(s.terminates, [42]));
 }
@@ -549,11 +530,13 @@ fn refused_encryption_teardown_retries_without_peer_or_host_activity() {
     with_host(|h| assert!(h.by_handle(42).is_none() && !h.links[1].closing));
     mock::with(|s| {
         assert_eq!(s.connections[0].desc.conn_handle, 10);
-        assert!(
-            s.events
-                .iter()
-                .any(|(e, _)| u32::from(e.kind) == DISCONNECTED && e.code == Error::Auth as u8)
-        )
+        assert!(s.events.iter().any(|e| matches!(
+            e,
+            Message::Profile(Event::Disconnected {
+                error: Some(ErrorCode::AuthenticationFailed),
+                ..
+            })
+        )))
     });
 }
 #[test]
@@ -658,7 +641,8 @@ fn overflowing_native_events_restarts_once_and_accepts_saved_reconnects() {
     assert!(matches!(native.next_event(), Some(NativeEvent::Ready)));
     let identity = Peer {
         address: [2, 0, 0, 0, 0, 0],
-        random: 0,
+        random: false,
+        transport: Transport::Ble,
     };
     let core_peer = cordial_core::devices::Peer {
         address: identity.address,
@@ -698,19 +682,6 @@ fn overflowing_native_events_restarts_once_and_accepts_saved_reconnects() {
         native.next_event(),
         Some(NativeEvent::Restarting(ErrorCode::Capacity))
     ));
-    assert!(matches!(
-        native.next_event(),
-        Some(NativeEvent::CacheChanged {
-            token: 20,
-            handle: 3,
-            ..
-        })
-    ));
-    assert!(matches!(
-        native.next_event(),
-        Some(NativeEvent::CacheChanged { token: 20, peer, handle: 3, revision: 2 })
-            if peer == core_peer
-    ));
     assert!(native.next_event().is_none());
     pass();
     pass();
@@ -718,15 +689,11 @@ fn overflowing_native_events_restarts_once_and_accepts_saved_reconnects() {
         assert_eq!(s.resets, [sys::BLE_HS_ECONTROLLER as i32]);
         assert_eq!(s.connects, 1);
         assert_eq!(s.scan_starts, 0);
-        assert!(s.queue.is_empty());
+        assert!(COMMANDS.lock().unwrap().is_empty());
     });
 
     notify(42, 3, &mut [1, 0, 0xff, 0xff]);
-    assert!(matches!(
-        native.next_event(),
-        Some(NativeEvent::CacheChanged { token: 20, peer, handle: 3, revision: 3 })
-            if peer == core_peer
-    ));
+    assert!(native.next_event().is_none());
     drop_handle(42, sys::BLE_HS_ECONTROLLER as i32);
     unsafe { reset(sys::BLE_HS_ECONTROLLER as i32) };
     assert!(native.next_event().is_none());
@@ -816,106 +783,6 @@ fn overflowing_native_events_wait_for_the_latest_sdk_sync() {
 }
 
 #[test]
-fn database_out_of_sync_invalidates_only_the_request_peer_during_overflow() {
-    use cordial_ble_hid::Backend;
-    use cordial_core::{
-        bluetooth::{Bluetooth, CacheChange, Event as ProfileEvent},
-        bonds::Bond,
-        link::LinkId,
-    };
-    use std::task::{Context, Poll, Waker};
-
-    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
-        let Poll::Ready(value) =
-            std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
-        else {
-            panic!("profile work completes without waiting on the SDK");
-        };
-        value
-    }
-    fn reject_hash() {
-        let (conn, callback, arg) = mock::with(|s| s.hash_read.take().unwrap());
-        let error = sys::ble_gatt_error {
-            status: (sys::BLE_HS_ERR_ATT_BASE + ATT_DATABASE_OUT_OF_SYNC) as u16,
-            ..Default::default()
-        };
-        unsafe { callback.unwrap()(conn, &error, ptr::null_mut(), arg) };
-    }
-
-    // The ATT error is queued, triggers overflow, or arrives during reset.
-    for reports_before_error in [0, 40, 41] {
-        let _guard = setup();
-        let mut backend = Backend::new(native::tests::owner(), || 0).unwrap();
-        let saved = record();
-        let mut other = saved;
-        other[15] += 1;
-        bonds::with_mut(|b| {
-            b.import(&saved).unwrap();
-            b.import(&other).unwrap();
-        });
-        let target = Bond::decode(&saved).unwrap().identity;
-        let link = LinkId {
-            slot: 0,
-            generation: 1,
-        };
-        unsafe { synced() };
-        ready(backend.poll());
-        assert!(matches!(backend.next_event(), Some(ProfileEvent::Ready)));
-        assert_eq!(ready(backend.bonds()).unwrap().len(), 2);
-        backend.connect(link, target.into(), false, None).unwrap();
-        pass();
-        hci_complete(42, 12);
-        mock::with(|s| {
-            s.mtu_status = sys::BLE_HS_ENOMEM as i32;
-            let desc = &mut s.connections[0].desc;
-            desc.peer_id_addr = bonds::native(cordial_esp_platform::bonds::record_address(&saved));
-            desc.sec_state._bitfield_1.set(0, 3, 7);
-        });
-        connected_event(42);
-        ready(backend.poll());
-        assert!(matches!(
-            backend.next_event(),
-            Some(ProfileEvent::Security { .. })
-        ));
-        pass();
-
-        for _ in 0..reports_before_error {
-            notify(42, 9, &mut [4, 2]);
-        }
-        if reports_before_error <= 40 {
-            reject_hash();
-            for _ in reports_before_error..40 {
-                notify(42, 9, &mut [4, 2]);
-            }
-        }
-        ready(backend.poll());
-        assert!(matches!(
-            backend.next_event(),
-            Some(ProfileEvent::Restarting(_))
-        ));
-        pass();
-        if reports_before_error == 41 {
-            reject_hash();
-        }
-        drop_handle(42, sys::BLE_HS_ECONTROLLER as i32);
-        unsafe { reset(sys::BLE_HS_ECONTROLLER as i32) };
-        unsafe { synced() };
-        ready(backend.poll());
-        assert!(matches!(
-            backend.next_event(),
-            Some(ProfileEvent::PeerCacheChange { peer, change: CacheChange::Confirmed })
-                if peer == target
-        ));
-        assert!(matches!(
-            backend.next_event(),
-            Some(ProfileEvent::Disconnected { .. })
-        ));
-        assert!(matches!(backend.next_event(), Some(ProfileEvent::Ready)));
-        assert!(backend.next_event().is_none());
-    }
-}
-
-#[test]
 fn teardown_retry_stops_for_gone_and_already_closing_handles() {
     let _guard = setup();
     for status in [sys::BLE_HS_ENOTCONN, sys::BLE_HS_EALREADY] {
@@ -979,13 +846,7 @@ fn fastest_entitlement_and_fallback_follow_live_load_and_list() {
 #[test]
 fn cancelled_direct_owner_keeps_capacity_until_gap_retires_it() {
     let _guard = setup();
-    with_host(|h| {
-        h.command(&Command {
-            kind: CONNECT as u8,
-            token: 7,
-            ..Default::default()
-        })
-    });
+    with_host(|h| h.command(&connect(7, false, false)));
     pass();
     mock::with(|s| s.cancel_status = 15);
     with_host(|h| h.fail(0, Error::Auth));
@@ -994,7 +855,7 @@ fn cancelled_direct_owner_keeps_capacity_until_gap_retires_it() {
         assert!(
             !s.events
                 .iter()
-                .any(|(e, _)| u32::from(e.kind) == DISCONNECTED)
+                .any(|e| matches!(e, Message::Profile(Event::Disconnected { .. })))
         )
     });
     hci_complete(13, 12);
@@ -1009,11 +870,13 @@ fn cancelled_direct_owner_keeps_capacity_until_gap_retires_it() {
     drop_handle(13, 0);
     with_host(|h| assert!(h.by_token(7).is_none()));
     mock::with(|s| {
-        assert!(
-            s.events
-                .iter()
-                .any(|(e, _)| e.token == 7 && e.code == Error::Auth as u8)
-        )
+        assert!(s.events.iter().any(|e| matches!(
+            e,
+            Message::Profile(Event::Disconnected {
+                token: 7,
+                error: Some(ErrorCode::AuthenticationFailed)
+            })
+        )))
     });
 }
 #[test]
@@ -1107,13 +970,7 @@ fn unknown_initiators_and_unowned_acls_are_reconciled() {
     pass();
     mock::with(|s| assert!(s.terminates.contains(&14)));
     drop_handle(14, 0);
-    with_host(|h| {
-        h.command(&Command {
-            kind: CONNECT as u8,
-            token: 7,
-            ..Default::default()
-        })
-    });
+    with_host(|h| h.command(&connect(7, false, false)));
     pass();
     let count = mock::with(|s| {
         s.master = None;
@@ -1225,25 +1082,6 @@ fn refused_operations_retry_and_reset_stops_all_timers() {
     with_host(|h| assert!(h.synced));
 }
 #[test]
-fn malformed_reconnect_preserves_targets_and_retry() {
-    let _guard = setup();
-    list(&[true, false]);
-    mock::with(|s| s.connect_status = 6);
-    pass();
-    let deadline = with_host(|h| h.retry_deadline);
-    for length in [72, 9] {
-        with_host(|h| {
-            h.command(&Command {
-                kind: RECONNECT as u8,
-                length,
-                ..Default::default()
-            });
-            assert!(h.reconnect_count == 2 && h.reconnect_fast[0] && !h.reconnect_fast[1]);
-            assert!(h.retry_pending && h.retry_deadline == deadline && h.retry_interval == 12);
-        });
-    }
-}
-#[test]
 fn peer_timing_requests_preserve_current_interval_and_reject_overbudget() {
     let _guard = setup();
     resident(0, 10, 6, true);
@@ -1331,11 +1169,14 @@ fn gatt_callbacks_bound_reads_and_ignore_completed_requests() {
         assert_eq!(
             s.events
                 .iter()
-                .filter(|(e, _)| u32::from(e.kind) == DATA)
+                .filter(|e| matches!(e, Message::Profile(Event::Data { .. })))
                 .count(),
             4
         );
-        assert_eq!(s.events.last().unwrap().0.code, 0);
+        assert!(matches!(
+            s.events.last(),
+            Some(Message::Profile(Event::Complete { result: Ok(()), .. }))
+        ));
     });
     let count = mock::with(|s| s.events.len());
     error.status = 0;
@@ -1350,9 +1191,14 @@ fn gatt_callbacks_bound_reads_and_ignore_completed_requests() {
     error.status = 0x106;
     unsafe { uuid_callback(7, &error, ptr::null_mut(), 10usize as *mut c_void) };
     mock::with(|s| {
-        let e = &s.events.last().unwrap().0;
-        assert_eq!(e.code, Error::Unsupported as u8);
-        assert_eq!(e.att_error, 1);
+        assert!(matches!(
+            s.events.last(),
+            Some(Message::Profile(Event::Complete {
+                result: Err(ErrorCode::UnsupportedHid),
+                att_error: true,
+                ..
+            }))
+        ));
     });
     with_host(|h| h.links[0].read.start(11));
     error.status = 0;
@@ -1363,6 +1209,30 @@ fn gatt_callbacks_bound_reads_and_ignore_completed_requests() {
         4
     );
     with_host(|h| assert_eq!(h.links[0].read.request, 0));
+}
+
+#[test]
+fn numeric_comparison_displays_six_digits() {
+    let _guard = setup();
+    resident(0, 10, radio::SLOW, false);
+    with_host(|h| h.links[0].pairing = true);
+    let mut event = sys::ble_gap_event {
+        type_: sys::BLE_GAP_EVENT_PASSKEY_ACTION as u8,
+        ..Default::default()
+    };
+    event.__bindgen_anon_1.passkey.conn_handle = 10;
+    event.__bindgen_anon_1.passkey.params.action = sys::BLE_SM_IOACT_NUMCMP as u8;
+    for (number, expected) in [(8, "000008"), (999_999, "999999")] {
+        event.__bindgen_anon_1.passkey.params.numcmp = number;
+        unsafe { gap(&mut event, ptr::null_mut()) };
+        mock::with(|s| {
+            assert!(matches!(
+                s.events.pop(), Some(Message::Profile(Event::Prompt {
+                    token: 20, method: PromptMethod::ConfirmPasskey, value: Some(value)
+                })) if value.as_ref() == expected
+            ))
+        });
+    }
 }
 
 #[test]
@@ -1397,7 +1267,7 @@ fn synchronous_security_events_release_the_host_borrow_and_bound_sdk_nesting() {
     with_host(|h| h.connected(0));
     with_host(|h| {
         assert!(h.links[0].closing);
-        assert_eq!(h.links[0].error, Error::Auth as u8);
+        assert_eq!(h.links[0].error, Error::Auth);
         assert!(h.security.iter().all(Option::is_none));
     });
     mock::with(|s| {
@@ -1424,59 +1294,40 @@ fn record() -> [u8; 145] {
     bytes[141..145].copy_from_slice(&0x10203040u32.to_le_bytes());
     bytes
 }
-fn import_command(bytes: &[u8]) -> Command {
-    let mut c = Command {
-        kind: IMPORT as u8,
-        request: 91,
-        length: bytes.len() as u16,
-        ..Default::default()
-    };
-    c.data[..bytes.len()].copy_from_slice(bytes);
-    c
+fn import_command(record: &Record) -> Command {
+    cmd(0, 91, Operation::Import(Box::new(*record)))
 }
-fn result_code(request: u32) -> u8 {
+fn result_code(request: u32) -> Result<(), ErrorCode> {
     mock::with(|s| {
         s.events
             .iter()
             .rev()
-            .find(|(e, _)| e.request == request)
+            .find_map(|event| match event {
+                Message::Profile(Event::Complete {
+                    request: id,
+                    result,
+                    ..
+                })
+                | Message::Forgotten(id, result)
+                    if *id == request =>
+                {
+                    Some(*result)
+                }
+                Message::BondResult(id, result) if *id == request => {
+                    Some(result.as_ref().map(|_| ()).map_err(|e| *e))
+                }
+                _ => None,
+            })
             .unwrap()
-            .0
-            .code
     })
-}
-#[test]
-fn command_queue_rejects_oversized_lengths_without_side_effects() {
-    let _guard = setup();
-    for kind in [WRITE, IMPORT, RECONNECT] {
-        for length in [513, u16::MAX] {
-            assert_eq!(
-                submit(&Command {
-                    kind: kind as u8,
-                    length,
-                    ..Default::default()
-                }),
-                Error::ReportSize as i32
-            );
-        }
-    }
-    mock::with(|s| assert!(s.queue.is_empty() && !s.scheduled));
-    assert_eq!(
-        submit(&Command {
-            kind: WRITE as u8,
-            length: 512,
-            ..Default::default()
-        }),
-        0
-    );
 }
 #[test]
 fn bond_callbacks_convert_portable_keys_and_preserve_peer_only_inventory() {
     let _guard = setup();
     let bytes = record();
-    assert_eq!(submit(&import_command(&bytes)), 0);
+    assert_eq!(submit(import_command(&bytes)), Ok(()));
     pass();
-    assert_eq!(result_code(91), 0);
+    assert_eq!(result_code(91), Ok(()));
     let addr = cordial_esp_platform::bonds::record_address(&bytes);
     let key = sys::ble_store_key {
         sec: sys::ble_store_key_sec {
@@ -1522,23 +1373,20 @@ fn bond_callbacks_convert_portable_keys_and_preserve_peer_only_inventory() {
         unsafe { bonds::cordial_bonds_write(sys::BLE_STORE_OBJ_TYPE_PEER_SEC as i32, &value) },
         0
     );
-    let export = Command {
-        kind: EXPORT as u8,
-        request: 92,
-        peer: peer(bonds::native(addr)),
-        ..Default::default()
-    };
-    assert_eq!(submit(&export), 0);
+    let export = cmd(0, 92, Operation::Export(peer(bonds::native(addr))));
+    assert_eq!(submit(export.clone()), Ok(()));
     pass();
     mock::with(|s| {
         assert_eq!(
             s.events
                 .iter()
                 .rev()
-                .find(|(e, _)| e.request == 92)
-                .unwrap()
-                .1,
-            bytes
+                .find_map(|e| if let Message::BondResult(92, Ok(bytes)) = e {
+                    Some(bytes.as_slice())
+                } else {
+                    None
+                }),
+            Some(&bytes[..])
         );
         assert_eq!(s.privacy_installs.len(), 1);
         let v = s.privacy_installs[0];
@@ -1640,16 +1488,18 @@ fn bond_callbacks_convert_portable_keys_and_preserve_peer_only_inventory() {
         0
     );
     assert_eq!(unsafe { value.sec.ediv }, 0x5678);
-    submit(&export);
+    submit(export).unwrap();
     pass();
     mock::with(|s| {
-        let data = &s
+        let data = s
             .events
             .iter()
             .rev()
-            .find(|(e, _)| e.request == 92)
-            .unwrap()
-            .1;
+            .find_map(|e| match e {
+                Message::BondResult(92, Ok(data)) => Some(data),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(&data[19..21], &0x5678u16.to_le_bytes());
         assert_eq!(&data[21..29], &0x8070605040302010u64.to_be_bytes());
         assert_eq!(&data[81..145], &bytes[81..145]);
@@ -1677,15 +1527,10 @@ fn privacy_wiring_maps_failures_and_allows_synchronous_discovery_preemption() {
     let bytes = record();
     let addr = cordial_esp_platform::bonds::record_address(&bytes);
     mock::with(|s| s.preempt_install = true);
-    submit(&import_command(&bytes));
+    submit(import_command(&bytes)).unwrap();
     pass();
-    assert_eq!(result_code(91), 0);
-    let forget = Command {
-        kind: FORGET as u8,
-        request: 93,
-        peer: peer(bonds::native(addr)),
-        ..Default::default()
-    };
+    assert_eq!(result_code(91), Ok(()));
+    let forget = cmd(0, 93, Operation::Forget(peer(bonds::native(addr))));
     for (status, code) in [
         (0x20c, Error::Busy),
         (0x208, Error::Timeout),
@@ -1693,9 +1538,9 @@ fn privacy_wiring_maps_failures_and_allows_synchronous_discovery_preemption() {
         (0x212, Error::Radio),
     ] {
         mock::with(|s| s.remove_status = status);
-        submit(&forget);
+        submit(forget.clone()).unwrap();
         pass();
-        assert_eq!(result_code(93), code as u8);
+        assert_eq!(result_code(93), result(code));
         bonds::with(|b| assert_eq!(b.peers().count(), 1));
     }
     mock::with(|s| {
@@ -1706,9 +1551,9 @@ fn privacy_wiring_maps_failures_and_allows_synchronous_discovery_preemption() {
         );
         s.remove_status = 0;
     });
-    submit(&forget);
+    submit(forget.clone()).unwrap();
     pass();
-    assert_eq!(result_code(93), 0);
+    assert_eq!(result_code(93), Ok(()));
     for (status, code) in [
         (0x207, Error::Capacity),
         (0x20c, Error::Busy),
@@ -1717,14 +1562,11 @@ fn privacy_wiring_maps_failures_and_allows_synchronous_discovery_preemption() {
         (0x212, Error::Radio),
     ] {
         mock::with(|s| s.install_status = status);
-        submit(&import_command(&bytes));
+        submit(import_command(&bytes)).unwrap();
         pass();
-        assert_eq!(result_code(91), code as u8);
+        assert_eq!(result_code(91), result(code));
         bonds::with(|b| assert_eq!(b.peers().count(), 0));
     }
-    submit(&import_command(&bytes[..144]));
-    pass();
-    assert_eq!(result_code(91), Error::Storage as u8);
 }
 #[test]
 fn privacy_gate_preserves_forget_connect_import_order_and_reports_cancel_failure() {
@@ -1734,62 +1576,55 @@ fn privacy_gate_preserves_forget_connect_import_order_and_reports_cancel_failure
     bonds::with_mut(|b| b.import(&bytes).unwrap());
     list(&[false]);
     pass();
-    let forget = Command {
-        kind: FORGET as u8,
-        request: 92,
-        peer: peer(bonds::native(addr)),
-        ..Default::default()
-    };
-    submit(&forget);
-    submit(&Command {
-        kind: CONNECT as u8,
-        token: 7,
-        ..Default::default()
-    });
+    let forget = cmd(0, 92, Operation::Forget(peer(bonds::native(addr))));
+    submit(forget.clone()).unwrap();
+    submit(connect(7, false, false)).unwrap();
     mock::with(|s| {
         s.on_install = Some(|| {
             HOST.with_borrow(|h| assert!(h.as_ref().unwrap().by_token(7).is_some()));
-            assert_eq!(result_code(92), 0);
+            assert_eq!(result_code(92), Ok(()));
         })
     });
-    submit(&import_command(&bytes));
+    submit(import_command(&bytes)).unwrap();
     pass();
-    mock::with(|s| assert_eq!(s.queue.len(), 3));
+    assert_eq!(COMMANDS.lock().unwrap().len(), 3);
     finish_create(sys::BLE_HS_EPREEMPTED as i32);
     pass();
     mock::with(|s| {
-        assert!(s.queue.is_empty());
+        assert!(COMMANDS.lock().unwrap().is_empty());
         let results: Vec<_> = s
             .events
             .iter()
-            .filter(|(e, _)| [FORGOTTEN, BOND_RESULT].contains(&u32::from(e.kind)))
-            .map(|(e, _)| e.request)
+            .filter_map(|e| match e {
+                Message::Forgotten(id, _) | Message::BondResult(id, _) => Some(*id),
+                _ => None,
+            })
             .collect();
         assert_eq!(results, [92, 91]);
     });
     with_host(|h| assert!(h.links[h.by_token(7).unwrap()].started));
-    assert_eq!(result_code(92), 0);
-    assert_eq!(result_code(91), 0);
+    assert_eq!(result_code(92), Ok(()));
+    assert_eq!(result_code(91), Ok(()));
     mock::with(|s| s.on_install = None);
     // A direct initiation cannot be cancelled by a privacy command.
-    submit(&forget);
+    submit(forget.clone()).unwrap();
     pass();
-    assert_eq!(result_code(92), Error::Busy as u8);
+    assert_eq!(result_code(92), result(Error::Busy));
     let mut changed = bytes;
     changed[109] ^= 1;
-    submit(&import_command(&changed));
+    submit(import_command(&changed)).unwrap();
     pass();
-    assert_eq!(result_code(91), Error::Busy as u8);
+    assert_eq!(result_code(91), result(Error::Busy));
     finish_create(sys::BLE_HS_EPREEMPTED as i32);
     with_host(|h| {
         h.links = std::array::from_fn(|_| Link::default());
     });
     pass();
     mock::with(|s| s.cancel_status = 0x212);
-    submit(&forget);
+    submit(forget.clone()).unwrap();
     pass();
-    assert_eq!(result_code(92), Error::Radio as u8);
-    mock::with(|s| assert!(s.queue.is_empty()));
+    assert_eq!(result_code(92), result(Error::Radio));
+    assert!(COMMANDS.lock().unwrap().is_empty());
 }
 #[test]
 fn import_uses_live_link_when_controller_finishes_before_cancel_and_recovers_lost_create() {
@@ -1806,32 +1641,35 @@ fn import_uses_live_link_when_controller_finishes_before_cancel_and_recovers_los
             });
         })
     });
-    submit(&import_command(&bytes));
-    submit(&Command {
-        kind: FORGET as u8,
-        request: 92,
-        peer: peer(bonds::native(cordial_esp_platform::bonds::record_address(
-            &bytes,
+    submit(import_command(&bytes)).unwrap();
+    submit(cmd(
+        0,
+        92,
+        Operation::Forget(peer(bonds::native(
+            cordial_esp_platform::bonds::record_address(&bytes),
         ))),
-        ..Default::default()
-    });
+    ))
+    .unwrap();
     pass();
     mock::with(|s| {
         assert_eq!(s.cancels, 1);
-        assert_eq!(s.queue.len(), 2);
-        assert!(!s.events.iter().any(|(e, _)| [91, 92].contains(&e.request)));
+        assert_eq!(COMMANDS.lock().unwrap().len(), 2);
+        assert!(!s.events.iter().any(|e| matches!(
+            e,
+            Message::Forgotten(91 | 92, _) | Message::BondResult(91 | 92, _)
+        )));
         assert!(s.privacy_installs.is_empty() && s.privacy_removes.is_empty());
     });
     with_host(|h| assert!(h.auto_cancel));
     connected_event(42);
     pass();
-    assert_eq!(result_code(91), 0);
-    assert_eq!(result_code(92), Error::Busy as u8);
+    assert_eq!(result_code(91), Ok(()));
+    assert_eq!(result_code(92), result(Error::Busy));
     mock::with(|s| assert!(s.privacy_installs.is_empty() && s.privacy_removes.is_empty()));
     bonds::with(|b| assert!(b.dirty(cordial_esp_platform::bonds::record_address(&bytes))));
     drop_handle(42, 0);
     pass();
-    submit(&import_command(&bytes));
+    submit(import_command(&bytes)).unwrap();
     pass();
     mock::with(|s| {
         assert!(s.cancelling);
@@ -1841,9 +1679,43 @@ fn import_uses_live_link_when_controller_finishes_before_cancel_and_recovers_los
     });
     unsafe { create_expired(ptr::null_mut()) };
     pass();
-    assert_eq!(result_code(91), 0);
-    mock::with(|s| assert!(s.queue.is_empty() && s.privacy_installs.len() == 1));
+    assert_eq!(result_code(91), Ok(()));
+    mock::with(|s| assert!(COMMANDS.lock().unwrap().is_empty() && s.privacy_installs.len() == 1));
 }
+#[test]
+fn scan_reports_leave_room_for_a_disconnect() {
+    use cordial_ble_hid::native::Host as _;
+    let _guard = setup();
+    let mut native = native::tests::owner();
+    with_host(|h| h.scan_id = 17);
+    pass();
+    let data = [4, 9, b'H', b'I', b'D'];
+    let mut event = sys::ble_gap_event {
+        type_: sys::BLE_GAP_EVENT_DISC as u8,
+        ..Default::default()
+    };
+    event.__bindgen_anon_1.disc = sys::ble_gap_disc_desc {
+        data: data.as_ptr(),
+        length_data: data.len() as u8,
+        ..Default::default()
+    };
+    for _ in 0..=cordial_core::devices::SCAN_CANDIDATES {
+        unsafe { gap(&mut event, ptr::null_mut()) };
+    }
+    emit(|| Event::Disconnected {
+        token: 17,
+        error: None,
+    });
+    for _ in 0..cordial_core::devices::SCAN_CANDIDATES {
+        assert!(matches!(native.next_event(), Some(Event::Found { .. })));
+    }
+    assert!(matches!(
+        native.next_event(),
+        Some(Event::Disconnected { token: 17, .. })
+    ));
+    assert!(native.next_event().is_none());
+}
+
 #[test]
 fn discovery_reports_preserve_air_address_identity_appearance_and_scan_lifetime() {
     let _guard = setup();
@@ -1876,15 +1748,31 @@ fn discovery_reports_preserve_air_address_identity_appearance_and_scan_lifetime(
         event.__bindgen_anon_1.disc.event_type = report;
         unsafe { target.callback.unwrap()(&mut event, target.arg) };
         mock::with(|s| {
-            let (e, data) = s.events.last().unwrap();
+            let Some(Message::Profile(Event::Found {
+                scan,
+                kind,
+                peer,
+                address: Some(address),
+                rssi,
+                name,
+                connectable: flag,
+            })) = s.events.last()
+            else {
+                panic!("missing discovery result")
+            };
             assert_eq!(
-                (e.scan, e.number, e.rssi, e.code),
-                (17, 0x3c1, -37, connectable)
+                (*scan, *kind, *rssi, *flag),
+                (
+                    17,
+                    discovery_kind(Transport::Ble, 0x3c1),
+                    -37,
+                    connectable != 0
+                )
             );
-            assert_eq!(e.peer.address, [1, 2, 3, 4, 5, 6]);
-            assert_eq!(e.peer.random, 1);
-            assert_eq!(e.address.address, [0x70, 0x81, 0x94, 0x0d, 0xfb, 0xaa]);
-            assert_eq!(data, b"HID");
+            assert_eq!(peer.address, [1, 2, 3, 4, 5, 6]);
+            assert!(peer.random);
+            assert_eq!(address.address, [0x70, 0x81, 0x94, 0x0d, 0xfb, 0xaa]);
+            assert_eq!(name.as_ref(), "HID");
         });
     }
     let count = mock::with(|s| s.events.len());
@@ -1934,11 +1822,17 @@ fn repeat_pairing_and_encryption_events_update_keys_and_security() {
     unsafe { gap(&mut event, ptr::null_mut()) };
     with_host(|h| assert!(h.links[0].secure));
     mock::with(|s| {
-        assert!(
-            s.events
-                .iter()
-                .any(|(e, _)| u32::from(e.kind) == SECURITY && e.encrypted == 1 && e.bonded == 1)
-        )
+        assert!(s.events.iter().any(|e| matches!(
+            e,
+            Message::Profile(Event::Security {
+                security: ConnectionSecurity {
+                    encrypted: Some(true),
+                    bonded: Some(true),
+                    ..
+                },
+                ..
+            })
+        )))
     });
     with_host(|h| {
         h.links[0].secure = false;
@@ -1948,12 +1842,12 @@ fn repeat_pairing_and_encryption_events_update_keys_and_security() {
     unsafe { gap(&mut event, ptr::null_mut()) };
     with_host(|h| {
         assert!(!h.links[0].secure);
-        assert_eq!(h.links[0].error, Error::Auth as u8);
+        assert_eq!(h.links[0].error, Error::Auth);
         h.links[0].closing = false;
     });
     mock::with(|s| s.connections.clear());
     unsafe { gap(&mut event, ptr::null_mut()) };
-    with_host(|h| assert_eq!(h.links[0].error, Error::Connection as u8));
+    with_host(|h| assert_eq!(h.links[0].error, Error::Connection));
 }
 #[test]
 fn completion_callbacks_distinguish_peer_errors_from_host_failures() {
@@ -1962,8 +1856,14 @@ fn completion_callbacks_distinguish_peer_errors_from_host_failures() {
     for status in [10, 0x10a, 0x1ff] {
         complete(9, status, false);
         mock::with(|s| {
-            let e = s.events.last().unwrap().0;
-            assert_eq!((e.code, e.att_error), (Error::Connection as u8, 1));
+            assert!(matches!(
+                s.events.last(),
+                Some(Message::Profile(Event::Complete {
+                    result: Err(ErrorCode::ConnectionFailed),
+                    att_error: true,
+                    ..
+                }))
+            ));
         });
     }
     for status in [13, 7, 6, 8, 4, 0x208] {
@@ -1976,10 +1876,11 @@ fn completion_callbacks_distinguish_peer_errors_from_host_failures() {
         unsafe { uuid_callback(7, &error, ptr::null_mut(), 9usize as *mut c_void) };
         mock::with(|s| {
             assert_eq!(s.events.len(), before + 1);
-            let e = s.events.last().unwrap().0;
-            assert_ne!(e.code, Error::Ok as u8);
-            assert_ne!(e.code, Error::Unsupported as u8);
-            assert_eq!(e.att_error, 0);
+            assert!(
+                matches!(s.events.last(), Some(Message::Profile(Event::Complete {
+                    result: Err(e), att_error: false, ..
+                })) if *e != ErrorCode::UnsupportedHid)
+            );
         });
     }
     for status in [10, 0x10a, 0x102, 0x108, 0x106, 0x10d, 0x1ff] {
@@ -1998,8 +1899,14 @@ fn completion_callbacks_distinguish_peer_errors_from_host_failures() {
         };
         mock::with(|s| {
             assert_eq!(s.events.len(), before + 1);
-            let e = s.events.last().unwrap().0;
-            assert_eq!((e.code, e.att_error), (Error::Unsupported as u8, 1));
+            assert!(matches!(
+                s.events.last(),
+                Some(Message::Profile(Event::Complete {
+                    result: Err(ErrorCode::UnsupportedHid),
+                    att_error: true,
+                    ..
+                }))
+            ));
         });
     }
 }
@@ -2021,16 +1928,14 @@ fn database_out_of_sync_is_distinct_from_host_and_other_att_errors() {
         mock::with(|s| {
             let completions = &s.events[before..];
             assert_eq!(completions.len(), 2);
-            for (request, (e, _)) in (13..=14).zip(completions) {
-                assert_eq!(e.request, request);
-                assert_eq!(
-                    u32::from(e.kind),
-                    if status == 0x112 {
-                        DATABASE_OUT_OF_SYNC
-                    } else {
-                        COMPLETE
-                    }
-                );
+            for (request, message) in (13..=14).zip(completions) {
+                assert!(match message {
+                    Message::Profile(Event::DatabaseOutOfSync { request: id }) =>
+                        status == 0x112 && *id == request,
+                    Message::Profile(Event::Complete { request: id, .. }) =>
+                        status != 0x112 && *id == request,
+                    _ => false,
+                });
             }
         });
     }
@@ -2053,14 +1958,11 @@ fn an_encrypted_key_report_reaches_the_admitted_link_before_mtu_completion() {
     unsafe { gap(&mut event, ptr::null_mut()) };
     notify(7, 11, &mut report);
     mock::with(|s| {
-        let [(event, data)] = s.events.as_slice() else {
-            panic!("one notification before MTU completion")
-        };
-        assert_eq!(
-            (event.kind, event.token, event.handle),
-            (NOTIFICATION as u8, 20, 11)
+        assert!(
+            matches!(s.events.as_slice(), [Message::Profile(Event::Notification {
+                token: 20, handle: 11, data, ..
+            })] if data.bytes() == report)
         );
-        assert_eq!(data, &report);
     });
 
     unsafe {
@@ -2072,23 +1974,28 @@ fn an_encrypted_key_report_reaches_the_admitted_link_before_mtu_completion() {
         )
     };
     mock::with(|s| {
-        let [_, (bonds, _), (connected, _), (security, _)] = s.events.as_slice() else {
-            panic!("notification, bond inventory, connection, and security")
-        };
-        assert_eq!(bonds.kind, BONDS as u8);
-        assert_eq!((connected.kind, connected.number), (CONNECTED as u8, 44));
-        assert_eq!(security.kind, SECURITY as u8);
+        assert!(matches!(
+            s.events.as_slice(),
+            [
+                _,
+                Message::Bonds(_),
+                Message::Profile(Event::Connected { max_output: 44, .. }),
+                Message::Profile(Event::Security { .. })
+            ]
+        ));
     });
 
     with_host(|h| h.links[0].closing = true);
     notify(7, 11, &mut report);
     notify(7, 3, &mut [1, 0, 0xff, 0xff]);
     mock::with(|s| {
-        let [(hint, data)] = &s.events[4..] else {
-            panic!("one cache hint while closing")
-        };
-        assert_eq!((hint.kind, hint.handle), (CACHE_CANDIDATE as u8, 3));
-        assert!(data.is_empty());
+        assert!(matches!(
+            &s.events[4..],
+            [Message::Profile(Event::CacheCandidate {
+                handle: Some(3),
+                ..
+            })]
+        ));
     });
 }
 
@@ -2103,7 +2010,8 @@ fn an_incoming_bonded_change_is_a_cold_hint_even_if_the_offer_is_rejected() {
     });
     let identity = Peer {
         address: [1, 2, 3, 4, 5, 6],
-        random: 1,
+        random: true,
+        transport: Transport::Ble,
     };
     mock::with(|s| {
         s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7);
@@ -2112,34 +2020,13 @@ fn an_incoming_bonded_change_is_a_cold_hint_even_if_the_offer_is_rejected() {
     notify(7, 11, &mut [0, 0, 4, 0, 0, 0, 0, 0]);
     notify(7, 3, &mut [1, 0, 0xff, 0xff]);
     mock::with(|s| {
-        let [(change, value)] = s.events.as_slice() else {
-            panic!("one cache hint")
-        };
-        assert_eq!(
-            (
-                change.kind,
-                change.token,
-                change.handle,
-                change.peer.address,
-                change.peer.random
-            ),
-            (
-                CACHE_CANDIDATE as u8,
-                0,
-                3,
-                identity.address,
-                identity.random
-            )
+        assert!(
+            matches!(s.events.as_slice(), [Message::Profile(Event::CacheCandidate {
+                peer, handle: Some(3)
+            })] if *peer == identity)
         );
-        assert!(value.is_empty());
     });
-    with_host(|h| {
-        h.command(&Command {
-            kind: ACCEPT as u8,
-            number: 9,
-            ..Default::default()
-        })
-    });
+    with_host(|h| h.command(&cmd(0, 0, Operation::Accept(9))));
     mock::with(|s| assert_eq!(s.events.len(), 1));
 }
 
@@ -2149,7 +2036,8 @@ fn a_secure_token_keeps_a_pre_mtu_cache_hint_and_the_original_input_until_discon
     resident(0, 7, 12, false);
     let identity = Peer {
         address: [1, 2, 3, 4, 5, 6],
-        random: 1,
+        random: true,
+        transport: Transport::Ble,
     };
     mock::with(|s| {
         s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7);
@@ -2161,32 +2049,47 @@ fn a_secure_token_keeps_a_pre_mtu_cache_hint_and_the_original_input_until_discon
     notify(7, 11, &mut report);
     drop_handle(7, 0x213);
     mock::with(|s| {
-        let [
-            (hint, hint_data),
-            (input, input_data),
-            (bonds, _),
-            (closed, _),
-        ] = s.events.as_slice()
-        else {
-            panic!("cache candidate, input, bond inventory, then disconnect")
-        };
-        assert_eq!(
-            (hint.kind, hint.token, hint.handle),
-            (CACHE_CANDIDATE as u8, 20, 11)
-        );
-        assert_eq!(
-            (hint.peer.address, hint.peer.random),
-            (identity.address, identity.random)
-        );
-        assert!(hint_data.is_empty());
-        assert_eq!(
-            (input.kind, input.token, input.handle),
-            (NOTIFICATION as u8, 20, 11)
-        );
-        assert_eq!(input_data, &report);
-        assert_eq!(bonds.kind, BONDS as u8);
-        assert_eq!((closed.kind, closed.token), (DISCONNECTED as u8, 20));
+        assert!(matches!(s.events.as_slice(), [
+                Message::Profile(Event::CacheCandidate { peer, handle: Some(11) }),
+                Message::Profile(Event::Notification { token: 20, handle: 11, data, .. }),
+                Message::Bonds(_),
+                Message::Profile(Event::Disconnected { token: 20, .. }),
+            ] if *peer == identity && data.bytes() == report));
     });
+}
+
+fn finish_long_write(status: u16) {
+    let (conn, cb, arg) = mock::with(|s| s.long_write.take().unwrap());
+    let error = sys::ble_gatt_error {
+        status,
+        ..Default::default()
+    };
+    unsafe { cb.unwrap()(conn, &error, ptr::null_mut(), arg) };
+}
+
+#[test]
+fn prepare_write_failure_closes_only_the_writing_link() {
+    let _guard = setup();
+    resident(0, 7, 12, false);
+    resident(1, 8, 12, false);
+    let write = Operation::Gatt(Gatt::Write {
+        handle: 13,
+        data: Box::new([4; 21]),
+        response: true,
+    });
+    submit(cmd(20, 1, write.clone())).unwrap();
+    pass();
+    finish_long_write((sys::BLE_HS_ERR_ATT_BASE + sys::BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN) as u16);
+    assert_eq!(result_code(1), Err(ErrorCode::HidReportTooLarge));
+    mock::with(|s| assert_eq!(s.terminates, [7]));
+
+    submit(cmd(20, 2, write.clone())).unwrap();
+    submit(cmd(21, 3, write)).unwrap();
+    pass();
+    finish_long_write(0);
+    assert_eq!(result_code(2), Err(ErrorCode::ConnectionFailed));
+    assert_eq!(result_code(3), Ok(()));
+    mock::with(|s| assert_eq!(s.gatt_writes, [(7, 13, vec![4; 21]), (8, 13, vec![4; 21])]));
 }
 
 #[test]
@@ -2203,264 +2106,62 @@ fn a_service_change_callback_retires_only_old_commands_waiting_on_the_host_task(
     mock::with(|s| s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7));
     watch_change(20, Some(3));
     watch_change(21, Some(3));
-    let cccd = Command {
-        kind: SUBSCRIBE as u8,
-        token: 20,
-        request: 1,
-        handle: 11,
-        start: 12,
-        revision: revision(20),
-        ..Default::default()
-    };
-    assert_eq!(submit(&cccd), 0);
-    let mut other = Command {
-        kind: WRITE as u8,
-        token: 21,
-        request: 2,
-        handle: 13,
-        length: 1,
-        response: 1,
-        revision: revision(21),
-        ..Default::default()
-    };
-    other.data[0] = 4;
-    assert_eq!(submit(&other), 0);
+    let cccd = cmd(
+        20,
+        1,
+        Operation::Gatt(Gatt::Subscribe {
+            cccd: 12,
+            indications: false,
+        }),
+    );
+    submit(cccd.clone()).unwrap();
+    submit(cmd(
+        21,
+        2,
+        Operation::Gatt(Gatt::Write {
+            handle: 13,
+            data: Box::new([4; 21]),
+            response: true,
+        }),
+    ))
+    .unwrap();
     notify(7, 3, &mut [1, 0, 0xff, 0xff]);
     mock::with(|s| {
-        let (change, data) = &s.events[0];
-        assert_eq!(
-            (change.kind, change.token, change.number),
-            (CACHE_CHANGED as u8, 20, 1)
-        );
-        assert!(data.is_empty());
+        assert!(matches!(
+            s.events[0],
+            Message::Profile(Event::CacheChanged {
+                token: 20,
+                revision: 1,
+                ..
+            })
+        ));
     });
     // An acknowledgment cannot resurrect a command stamped before the notice.
     acknowledge_change(20, 1);
     pass();
     mock::with(|s| {
-        assert_eq!(s.gatt_writes, [(8, 13, vec![4])]);
-        let (complete, _) = &s.events[1];
-        assert_eq!(
-            (complete.kind, complete.request, complete.code),
-            (COMPLETE as u8, 1, Error::Connection as u8)
-        );
+        assert_eq!(s.gatt_writes, [(8, 13, vec![4; 21])]);
+        assert!(matches!(
+            s.events[1],
+            Message::Profile(Event::Complete {
+                request: 1,
+                result: Err(ErrorCode::ConnectionFailed),
+                ..
+            })
+        ));
     });
+    finish_long_write(0);
+    assert_eq!(result_code(2), Ok(()));
     assert_eq!(
-        submit(&Command {
+        submit(Command {
             revision: revision(20),
             request: 3,
             ..cccd
         }),
-        0
+        Ok(())
     );
     pass();
     mock::with(|s| assert_eq!(s.gatt_writes.last(), Some(&(7, 12, vec![1, 0]))));
-}
-
-#[test]
-fn a_service_change_cancels_only_the_stale_long_write_at_controller_handoff() {
-    let _guard = setup();
-    resident(0, 7, 12, false);
-    resident(1, 8, 12, false);
-    with_host(|h| h.links[0].secure = true);
-    mock::with(|s| s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7));
-    watch_change(20, Some(3));
-
-    let write = |token, request, value| {
-        assert_eq!(
-            submit(&Command {
-                kind: WRITE as u8,
-                token,
-                request,
-                handle: 13,
-                length: 30,
-                response: 1,
-                revision: revision(token),
-                data: [value; 512],
-                ..Default::default()
-            }),
-            0
-        );
-        pass();
-    };
-    write(20, 1, 0x11);
-    write(21, 2, 0x22);
-    for _ in 0..2 {
-        mock::prepare_response(7);
-        mock::prepare_response(8);
-    }
-    // The SDK has constructed both Executes but neither has an ACL credit.
-    mock::with(|s| assert!(s.acl_packets.is_empty()));
-    notify(7, 3, &mut [1, 0, 0xff, 0xff]);
-    acknowledge_change(20, 1);
-
-    let unrelated = [
-        [2, 9, 0, 6, 0, 2, 0, 4, 0, 0x18, 1],
-        [2, 7, 0, 6, 0, 2, 0, 4, 0, 0x52, 1],
-        [2, 7, 0x10, 6, 0, 2, 0, 4, 0, 0x18, 1],
-        [2, 7, 0, 6, 0, 2, 0, 5, 0, 0x18, 1],
-    ];
-    for packet in unrelated {
-        mock::send_acl(packet);
-    }
-    mock::acl_credit();
-    mock::acl_credit();
-    mock::execute_response(7, 0);
-    mock::execute_response(8, 0);
-    assert_eq!(result_code(1), Error::Connection as u8);
-    assert_eq!(result_code(2), Error::Ok as u8);
-
-    write(20, 3, 0x33);
-    mock::prepare_response(7);
-    mock::prepare_response(7);
-    mock::acl_credit();
-    notify(7, 3, &mut [1, 0, 0xff, 0xff]);
-    mock::execute_response(7, 0);
-    assert_eq!(result_code(3), Error::Ok as u8);
-    mock::with(|s| {
-        assert_eq!(s.acl_packets[..unrelated.len()], unrelated);
-        assert_eq!(
-            s.acl_packets[unrelated.len()..],
-            [
-                [2, 7, 0, 6, 0, 2, 0, 4, 0, 0x18, 0],
-                [2, 8, 0, 6, 0, 2, 0, 4, 0, 0x18, 1],
-                [2, 7, 0, 6, 0, 2, 0, 4, 0, 0x18, 1],
-            ],
-        );
-        assert_eq!(
-            s.gatt_writes,
-            [(8, 13, vec![0x22; 30]), (7, 13, vec![0x33; 30])]
-        );
-        assert!(s.terminates.is_empty());
-    });
-
-    acknowledge_change(20, 2);
-    write(20, 4, 0x44);
-    mock::prepare_response(7);
-    notify(7, 3, &mut [1, 0, 0xff, 0xff]);
-    mock::prepare_response(7);
-    mock::acl_credit();
-    // A failed Cancel leaves the peer's prepare queue in an unknown state.
-    mock::execute_response(7, sys::BLE_HS_ERR_ATT_BASE as u16 + 0x0e);
-    assert_eq!(result_code(4), Error::Connection as u8);
-    mock::with(|s| {
-        assert_eq!(s.acl_packets.last().unwrap()[10], 0);
-        assert_eq!(s.terminates, [7]);
-        assert_eq!(s.gatt_writes.len(), 2);
-    });
-}
-
-#[test]
-fn a_queued_execute_cannot_commit_after_its_long_write_times_out() {
-    for credit_before_disconnect in [true, false] {
-        let _guard = setup();
-        resident(0, 7, 12, false);
-        resident(1, 8, 12, false);
-
-        let queue_execute = |token, conn, request, value| {
-            assert_eq!(
-                submit(&Command {
-                    kind: WRITE as u8,
-                    token,
-                    request,
-                    handle: 13,
-                    length: 30,
-                    response: 1,
-                    data: [value; 512],
-                    ..Default::default()
-                }),
-                0
-            );
-            pass();
-            mock::prepare_response(conn);
-            mock::prepare_response(conn);
-        };
-        queue_execute(20, 7, 1, 0x11);
-        queue_execute(21, 8, 2, 0x22);
-        mock::fail_long_write(7, sys::BLE_HS_ETIMEOUT as u16);
-        assert_eq!(result_code(1), Error::Timeout as u8);
-        mock::with(|s| {
-            assert_eq!(s.terminates, [7]);
-            assert!(s.acl_packets.is_empty());
-        });
-
-        if credit_before_disconnect {
-            mock::acl_credit();
-            mock::with(|s| {
-                assert_eq!(s.acl_packets, [[2, 7, 0, 6, 0, 2, 0, 4, 0, 0x18, 0]]);
-            });
-        }
-        drop_handle(7, 0x213);
-        mock::acl_credit();
-        mock::execute_response(8, 0);
-        assert_eq!(result_code(2), Error::Ok as u8);
-
-        resident(2, 7, 12, false);
-        queue_execute(22, 7, 3, 0x33);
-        mock::acl_credit();
-        mock::execute_response(7, 0);
-        assert_eq!(result_code(3), Error::Ok as u8);
-        mock::with(|s| {
-            assert_eq!(
-                s.acl_packets.len(),
-                2 + usize::from(credit_before_disconnect)
-            );
-            assert_eq!(
-                s.gatt_writes,
-                [(8, 13, vec![0x22; 30]), (7, 13, vec![0x33; 30])]
-            );
-        });
-    }
-}
-
-#[test]
-fn failed_prepares_close_only_their_link_and_preserve_database_out_of_sync() {
-    for (status, changed) in [
-        (sys::BLE_HS_EBADDATA, false),
-        (sys::BLE_HS_ERR_ATT_BASE + 0x12, true),
-    ] {
-        let _guard = setup();
-        resident(0, 7, 12, false);
-        resident(1, 8, 12, false);
-        with_host(|h| h.links[0].secure = true);
-        mock::with(|s| s.connections[0].desc.sec_state._bitfield_1.set(0, 3, 7));
-        watch_change(20, Some(3));
-        assert_eq!(
-            submit(&Command {
-                kind: WRITE as u8,
-                token: 20,
-                request: 1,
-                handle: 13,
-                length: 30,
-                response: 1,
-                data: [0x33; 512],
-                ..Default::default()
-            }),
-            0
-        );
-        pass();
-        mock::prepare_response(7);
-        if changed {
-            notify(7, 3, &mut [1, 0, 0xff, 0xff]);
-        }
-        mock::fail_long_write(7, status as u16);
-        with_host(|h| {
-            assert!(h.links[0].closing);
-            assert!(!h.links[1].closing);
-        });
-        mock::with(|s| {
-            let (completed, _) = s.events.iter().find(|(e, _)| e.request == 1).unwrap();
-            if changed {
-                assert_eq!(completed.kind, DATABASE_OUT_OF_SYNC as u8);
-            } else {
-                assert_eq!(completed.kind, COMPLETE as u8);
-                assert_eq!(completed.att_error, 1);
-            }
-            assert_eq!(s.terminates, [7]);
-            assert!(s.acl_packets.is_empty());
-            assert!(s.gatt_writes.is_empty());
-        });
-    }
 }
 
 #[test]
@@ -2616,8 +2317,10 @@ fn notification_and_reads_copy_only_fragmented_mbufs_and_reject_truncation() {
         };
         mock::with(|s| {
             assert_eq!(s.mbuf_copies, before + if fragmented { 3 } else { 0 });
-            for (_, data) in s.events.iter().rev().take(3) {
-                assert_eq!(data, &[1, 2, 3, 4]);
+            for event in s.events.iter().rev().take(3) {
+                assert!(matches!(event,
+                        Message::Profile(Event::Data { data, .. } | Event::Notification { data, .. })
+                        if data.bytes() == [1, 2, 3, 4]));
             }
         });
     }
@@ -2628,7 +2331,7 @@ fn notification_and_reads_copy_only_fragmented_mbufs_and_reject_truncation() {
     packet.header.omp_len = 513;
     let before = mock::with(|s| (s.events.len(), s.mbuf_copies));
     assert_eq!(
-        unsafe { emit_mbuf(super::event(NOTIFICATION), &packet.mbuf) },
+        unsafe { emit_mbuf(&packet.mbuf, |_| panic!("oversize input")) },
         sys::BLE_HS_EMSGSIZE as i32
     );
     mock::with(|s| assert_eq!((s.events.len(), s.mbuf_copies), before));
@@ -2639,7 +2342,7 @@ fn notification_and_reads_copy_only_fragmented_mbufs_and_reject_truncation() {
     event.__bindgen_anon_1.notify_rx.om = &mut packet.mbuf;
     attr.om = &mut packet.mbuf;
     unsafe { gap(&mut event, ptr::null_mut()) };
-    with_host(|h| assert_eq!(h.links[0].error, Error::Overflow as u8));
+    with_host(|h| assert_eq!(h.links[0].error, Error::Overflow));
     with_host(|h| h.links[0].read.start(10));
     assert_eq!(
         unsafe {
@@ -2652,17 +2355,13 @@ fn notification_and_reads_copy_only_fragmented_mbufs_and_reject_truncation() {
         },
         sys::BLE_HS_EMSGSIZE as i32
     );
-    assert_eq!(result_code(10), Error::ReportSize as u8);
+    assert_eq!(result_code(10), result(Error::ReportSize));
 }
 
 #[test]
 fn sdk_callback_arguments_identify_direct_and_accept_list_attempts() {
     let _guard = setup();
-    submit(&Command {
-        kind: CONNECT as u8,
-        token: 17,
-        ..Default::default()
-    });
+    submit(connect(17, false, false)).unwrap();
     pass();
     mock::with(|s| assert_eq!(s.master.unwrap().arg as usize, 17));
     finish_create(sys::BLE_HS_ENOTCONN as i32);
@@ -2679,17 +2378,17 @@ fn bond_commands_keep_primary_failures_and_retry_scan_and_privacy_cleanup() {
     let addr = cordial_esp_platform::bonds::record_address(&bytes);
     with_host(|h| h.scan_id = 1);
     pass();
-    submit(&import_command(&bytes));
+    submit(import_command(&bytes)).unwrap();
     pass();
     let installed = mock::with(|s| s.privacy_installs.len());
-    submit(&import_command(&bytes));
+    submit(import_command(&bytes)).unwrap();
     pass();
     mock::with(|s| assert_eq!(s.privacy_installs.len(), installed));
     bytes[109] ^= 1;
     mock::with(|s| s.stop_status = sys::BLE_HS_EBUSY as i32);
-    submit(&import_command(&bytes));
+    submit(import_command(&bytes)).unwrap();
     pass();
-    assert_eq!(result_code(91), Error::Busy as u8);
+    assert_eq!(result_code(91), result(Error::Busy));
     bonds::with(|b| assert!(!b.same_privacy(&bytes)));
     mock::with(|s| {
         assert_eq!(s.privacy_installs.len(), installed);
@@ -2699,9 +2398,9 @@ fn bond_commands_keep_primary_failures_and_retry_scan_and_privacy_cleanup() {
         s.cleanup_status = 0x20c;
         s.scan_status = sys::BLE_HS_ENOMEM as i32;
     });
-    submit(&import_command(&bytes));
+    submit(import_command(&bytes)).unwrap();
     pass();
-    assert_eq!(result_code(91), Error::Radio as u8);
+    assert_eq!(result_code(91), result(Error::Radio));
     bonds::with(|b| {
         assert!(b.same_privacy(&bytes));
         assert!(b.dirty(addr));
@@ -2719,40 +2418,28 @@ fn bond_commands_keep_primary_failures_and_retry_scan_and_privacy_cleanup() {
         s.cleanup_status = 0;
         s.scan_status = 0;
     });
-    submit(&import_command(&bytes));
+    submit(import_command(&bytes)).unwrap();
     pass();
-    assert_eq!(result_code(91), 0);
+    assert_eq!(result_code(91), Ok(()));
     bonds::with(|b| assert!(!b.dirty(addr)));
     mock::with(|s| assert!(s.scanning));
-    // Invalid input keeps the authoritative record and controller unchanged.
-    let counts = mock::with(|s| (s.privacy_removes.len(), s.privacy_installs.len()));
-    submit(&import_command(&bytes[..144]));
-    pass();
-    assert_eq!(result_code(91), Error::Storage as u8);
-    bonds::with(|b| assert!(b.same_privacy(&bytes)));
-    mock::with(|s| assert_eq!((s.privacy_removes.len(), s.privacy_installs.len()), counts));
-    let forget = Command {
-        kind: FORGET as u8,
-        request: 92,
-        peer: peer(bonds::native(addr)),
-        ..Default::default()
-    };
+    let forget = cmd(0, 92, Operation::Forget(peer(bonds::native(addr))));
     mock::with(|s| s.scan_status = sys::BLE_HS_ENOMEM as i32);
-    submit(&forget);
+    submit(forget.clone()).unwrap();
     pass();
-    assert_eq!(result_code(92), 0);
+    assert_eq!(result_code(92), Ok(()));
     bonds::with(|b| assert_eq!(b.peers().count(), 0));
     with_host(|h| assert_eq!(h.scan_id, 1));
     // Both queued bond operations finish before one restart attempt.
     let starts = mock::with(|s| s.scan_starts);
-    submit(&import_command(&bytes));
-    submit(&forget);
+    submit(import_command(&bytes)).unwrap();
+    submit(forget.clone()).unwrap();
     pass();
-    assert_eq!(result_code(91), 0);
-    assert_eq!(result_code(92), 0);
+    assert_eq!(result_code(91), Ok(()));
+    assert_eq!(result_code(92), Ok(()));
     mock::with(|s| {
         assert_eq!(s.scan_starts, starts + 1);
-        assert!(s.queue.is_empty());
+        assert!(COMMANDS.lock().unwrap().is_empty());
         s.scan_status = 0;
     });
     pass();
@@ -2776,7 +2463,7 @@ fn full_security_queue_fails_the_link_without_losing_pending_actions() {
             handle: 7,
         });
         assert!(h.links[0].closing);
-        assert_eq!(h.links[0].error, Error::Capacity as u8);
+        assert_eq!(h.links[0].error, Error::Capacity);
         for index in 0..CONNECTIONS {
             assert!(
                 matches!(h.pop_security(), Some(SecurityAction::Start { token, handle })

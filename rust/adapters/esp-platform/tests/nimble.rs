@@ -16,7 +16,6 @@ mod mock;
 #[path = "../../../platforms/esp32s3/src/nimble.rs"]
 mod nimble;
 
-#[allow(clippy::chunks_exact_to_as_chunks)]
 #[path = "../../../platforms/esp32s3/src/native.rs"]
 mod native;
 

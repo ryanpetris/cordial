@@ -2087,35 +2087,6 @@ pub unsafe fn os_mbuf_copydata(
 ) -> ::core::ffi::c_int {
     unsafe { crate::mock::os_mbuf_copydata(m, off, len, dst) }
 }
-pub unsafe fn xQueueGenericCreate(
-    uxQueueLength: UBaseType_t,
-    uxItemSize: UBaseType_t,
-    ucQueueType: u8,
-) -> QueueHandle_t {
-    unsafe { crate::mock::xQueueGenericCreate(uxQueueLength, uxItemSize, ucQueueType) }
-}
-pub unsafe fn xQueueGenericSend(
-    xQueue: QueueHandle_t,
-    pvItemToQueue: *const ::core::ffi::c_void,
-    xTicksToWait: TickType_t,
-    xCopyPosition: BaseType_t,
-) -> BaseType_t {
-    unsafe { crate::mock::xQueueGenericSend(xQueue, pvItemToQueue, xTicksToWait, xCopyPosition) }
-}
-pub unsafe fn xQueuePeek(
-    xQueue: QueueHandle_t,
-    pvBuffer: *mut ::core::ffi::c_void,
-    xTicksToWait: TickType_t,
-) -> BaseType_t {
-    unsafe { crate::mock::xQueuePeek(xQueue, pvBuffer, xTicksToWait) }
-}
-pub unsafe fn xQueueReceive(
-    xQueue: QueueHandle_t,
-    pvBuffer: *mut ::core::ffi::c_void,
-    xTicksToWait: TickType_t,
-) -> BaseType_t {
-    unsafe { crate::mock::xQueueReceive(xQueue, pvBuffer, xTicksToWait) }
-}
 pub unsafe fn xTaskGetTickCount() -> TickType_t {
     unsafe { crate::mock::xTaskGetTickCount() }
 }

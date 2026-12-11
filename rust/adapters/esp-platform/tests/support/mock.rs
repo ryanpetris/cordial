@@ -1,13 +1,7 @@
 #![allow(unused_variables, non_snake_case, clippy::all)]
-use crate::{
-    ble::{Command, Event},
-    sdk::*,
-};
-use std::{
-    cell::RefCell,
-    collections::{HashMap, VecDeque},
-    ffi::c_void,
-};
+use crate::{ble::Message, sdk::*};
+use cordial_ble_hid::native::Event;
+use std::{cell::RefCell, collections::HashMap, ffi::c_void};
 #[derive(Clone, Copy, Default)]
 pub struct Target {
     pub callback: ble_gap_event_fn,
@@ -17,13 +11,6 @@ pub struct Target {
 pub struct Connection {
     pub desc: ble_gap_conn_desc,
     pub target: Target,
-}
-struct LongWrite {
-    handle: u16,
-    data: Vec<u8>,
-    offset: usize,
-    cb: ble_gatt_attr_fn,
-    arg: *mut c_void,
 }
 #[derive(Default)]
 pub struct State {
@@ -43,11 +30,8 @@ pub struct State {
     pub on_install: Option<fn()>,
     pub mbuf_copies: usize,
     pub gatt_writes: Vec<(u16, u16, Vec<u8>)>,
+    pub long_write: Option<(u16, ble_gatt_attr_fn, *mut c_void)>,
     pub hash_read: Option<(u16, ble_gatt_attr_fn, *mut c_void)>,
-    pub acl_packets: Vec<[u8; 11]>,
-    acl_queue: VecDeque<[u8; 11]>,
-    long_writes: HashMap<u16, LongWrite>,
-
     pub scheduled: bool,
     pub scanning: bool,
     pub resolving: bool,
@@ -77,28 +61,27 @@ pub struct State {
     pub updates: Vec<(u16, u16)>,
     pub whitelist: Vec<ble_addr_t>,
     pub connections: Vec<Connection>,
-    pub queue: VecDeque<Box<Command>>,
     pub native_events: bool,
     pub timers: HashMap<usize, (bool, u32)>,
     timer_callbacks: HashMap<usize, ble_npl_event_fn>,
-    pub events: Vec<(Event, Vec<u8>)>,
+    pub events: Vec<Message<Event>>,
 }
 thread_local! { pub static STATE: RefCell<State> = RefCell::new(State::default()); }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
 }
-pub unsafe extern "C" fn emit(e: *const Event) {
+pub fn receive(message: Message<&mut Event>) {
     if with(|s| s.native_events) {
-        unsafe { crate::native::tests::receive_event(e) };
+        crate::native::receive(message);
         return;
     }
-    let event = unsafe { *e };
-    let bytes = if event.length == 0 {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(event.data, event.length.into()) }.to_vec()
+    let message = match message {
+        Message::Profile(event) => Message::Profile(std::mem::replace(event, Event::Ready)),
+        Message::Bonds(peers) => Message::Bonds(peers),
+        Message::BondResult(id, result) => Message::BondResult(id, result),
+        Message::Forgotten(id, result) => Message::Forgotten(id, result),
     };
-    with(|s| s.events.push((event, bytes)));
+    with(|s| s.events.push(message));
 }
 pub unsafe fn ble_att_set_preferred_mtu(mtu: u16) -> ::core::ffi::c_int {
     panic!("unexpected SDK call: ble_att_set_preferred_mtu")
@@ -372,78 +355,10 @@ pub unsafe fn ble_gattc_write_long(
     // The fixture carries the bytes in an opaque pointer rather than an SDK mbuf.
     let data = *unsafe { Box::from_raw(om.cast::<Vec<u8>>()) };
     with(|s| {
-        let write = LongWrite {
-            handle: attr_handle,
-            data,
-            offset: 0,
-            cb,
-            arg: cb_arg,
-        };
-        assert!(s.long_writes.insert(conn_handle, write).is_none());
+        s.gatt_writes.push((conn_handle, attr_handle, data));
+        assert!(s.long_write.replace((conn_handle, cb, cb_arg)).is_none());
     });
     0
-}
-pub fn prepare_response(conn: u16) {
-    let finished = with(|s| {
-        let w = s.long_writes.get_mut(&conn).unwrap();
-        assert!(w.offset < w.data.len());
-        w.offset += (w.data.len() - w.offset).min(23 - 5);
-        w.offset == w.data.len()
-    });
-    if finished {
-        let [lo, hi] = conn.to_le_bytes();
-        with(|s| {
-            s.acl_queue
-                .push_back([2, lo, hi, 6, 0, 2, 0, 4, 0, 0x18, 1])
-        });
-    }
-}
-pub fn acl_credit() {
-    let packet = with(|s| s.acl_queue.pop_front().unwrap());
-    send_acl(packet);
-}
-pub fn send_acl(mut packet: [u8; 11]) {
-    unsafe { crate::nimble::__wrap_esp_vhci_host_send_packet(packet.as_mut_ptr(), 11) };
-}
-pub unsafe fn vhci_send(data: *mut u8, len: u16) {
-    assert_eq!(len, 11);
-    let packet = unsafe { *data.cast::<[u8; 11]>() };
-    with(|s| s.acl_packets.push(packet));
-}
-pub fn retire_acl(conn: u16) {
-    with(|s| {
-        s.acl_queue
-            .retain(|p| u16::from_le_bytes([p[1], p[2]]) & 0x0fff != conn);
-    });
-}
-pub fn fail_long_write(conn: u16, status: u16) {
-    finish_write(conn, status, false);
-}
-pub fn execute_response(conn: u16, status: u16) {
-    let [lo, hi] = conn.to_le_bytes();
-    let commit = with(|s| {
-        s.acl_packets
-            .iter()
-            .rev()
-            .find(|packet| packet[1..3] == [lo, hi] && packet[7..10] == [4, 0, 0x18])
-            .unwrap()[10]
-            == 1
-    });
-    finish_write(conn, status, commit);
-}
-fn finish_write(conn: u16, status: u16, commit: bool) {
-    let (cb, arg) = with(|s| {
-        let w = s.long_writes.remove(&conn).unwrap();
-        if commit && status == 0 {
-            s.gatt_writes.push((conn, w.handle, w.data));
-        }
-        (w.cb.unwrap(), w.arg)
-    });
-    let error = ble_gatt_error {
-        status,
-        ..Default::default()
-    };
-    unsafe { cb(conn, &error, std::ptr::null_mut(), arg) };
 }
 pub unsafe fn ble_gattc_write_no_rsp_flat(
     conn_handle: u16,
@@ -710,55 +625,6 @@ pub unsafe fn os_mbuf_copydata(
     } else {
         BLE_HS_EBADDATA as i32
     }
-}
-pub unsafe fn xQueueGenericCreate(
-    uxQueueLength: UBaseType_t,
-    uxItemSize: UBaseType_t,
-    ucQueueType: u8,
-) -> QueueHandle_t {
-    std::ptr::dangling_mut()
-}
-pub unsafe fn xQueueGenericSend(
-    xQueue: QueueHandle_t,
-    pvItemToQueue: *const ::core::ffi::c_void,
-    xTicksToWait: TickType_t,
-    xCopyPosition: BaseType_t,
-) -> BaseType_t {
-    with(|s| {
-        if s.queue.len() == 8 {
-            return 0;
-        }
-        let mut c = Box::<Command>::default();
-        unsafe { std::ptr::copy_nonoverlapping(pvItemToQueue.cast::<Command>(), &mut *c, 1) };
-        s.queue.push_back(c);
-        1
-    })
-}
-pub unsafe fn xQueuePeek(
-    xQueue: QueueHandle_t,
-    pvBuffer: *mut ::core::ffi::c_void,
-    xTicksToWait: TickType_t,
-) -> BaseType_t {
-    with(|s| {
-        let Some(c) = s.queue.front() else {
-            return 0;
-        };
-        unsafe { std::ptr::copy_nonoverlapping(&**c, pvBuffer.cast::<Command>(), 1) };
-        1
-    })
-}
-pub unsafe fn xQueueReceive(
-    xQueue: QueueHandle_t,
-    pvBuffer: *mut ::core::ffi::c_void,
-    xTicksToWait: TickType_t,
-) -> BaseType_t {
-    with(|s| {
-        let Some(c) = s.queue.pop_front() else {
-            return 0;
-        };
-        unsafe { std::ptr::copy_nonoverlapping(&*c, pvBuffer.cast::<Command>(), 1) };
-        1
-    })
 }
 pub unsafe fn xTaskGetTickCount() -> TickType_t {
     with(|s| s.now)

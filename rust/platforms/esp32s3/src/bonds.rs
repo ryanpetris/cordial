@@ -34,7 +34,6 @@ fn direction(kind: i32) -> Option<Direction> {
 pub fn status(result: Result<(), Error>) -> i32 {
     match result {
         Ok(()) => 0,
-        Err(Error::Invalid) => sys::BLE_HS_EINVAL as i32,
         Err(Error::Capacity) => sys::BLE_HS_ENOMEM as i32,
         Err(Error::Missing) => sys::BLE_HS_ENOENT as i32,
     }

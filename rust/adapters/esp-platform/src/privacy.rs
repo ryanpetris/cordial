@@ -1,5 +1,5 @@
 //! Controller privacy changes preserve host keys until controller removal succeeds.
-use crate::bonds::{Address, RECORD_BYTES, Security, record_address};
+use crate::bonds::{Address, Record, Security, record_address};
 use crate::radio::codes::*;
 
 pub trait Backend {
@@ -10,8 +10,8 @@ pub trait Backend {
     fn delete_host(&mut self, peer: Address) -> i32;
     fn clean(&mut self, peer: Address);
     fn mark_dirty(&mut self, peer: Address) -> i32;
-    fn same_privacy(&mut self, bytes: &[u8]) -> bool;
-    fn import(&mut self, bytes: &[u8]) -> i32;
+    fn same_privacy(&mut self, bytes: &Record) -> bool;
+    fn import(&mut self, bytes: &Record) -> i32;
     fn install_controller(&mut self, value: &Security) -> i32;
     fn stop_scan(&mut self) -> i32;
     fn inventory(&mut self, absent: Option<Address>) -> bool;
@@ -38,15 +38,8 @@ pub fn unpair(backend: &mut impl Backend, peer: Address) -> i32 {
     }
     status
 }
-pub fn changes(backend: &mut impl Backend, peer: Address, bytes: Option<&[u8]>) -> bool {
+pub fn changes(backend: &mut impl Backend, peer: Address, bytes: Option<&Record>) -> bool {
     if let Some(bytes) = bytes {
-        let Ok(record) = <&[u8; RECORD_BYTES]>::try_from(bytes) else {
-            return false;
-        };
-        if record[8] != 2 || record[9] > 1 {
-            return false;
-        }
-        let peer = record_address(record);
         (!backend.same_privacy(bytes) || backend.dirty(peer)) && !backend.live(peer)
     } else {
         let has_irk = match backend.read(peer) {
@@ -57,14 +50,8 @@ pub fn changes(backend: &mut impl Backend, peer: Address, bytes: Option<&[u8]>) 
         backend.dirty(peer) || has_irk
     }
 }
-pub fn import(backend: &mut impl Backend, bytes: &[u8]) -> i32 {
-    let Ok(record) = <&[u8; RECORD_BYTES]>::try_from(bytes) else {
-        return BLE_HS_EBADDATA as i32;
-    };
-    if record[8] != 2 || record[9] > 1 {
-        return BLE_HS_EBADDATA as i32;
-    }
-    let peer = record_address(record);
+pub fn import(backend: &mut impl Backend, bytes: &Record) -> i32 {
+    let peer = record_address(bytes);
     let mut change = !backend.same_privacy(bytes) || backend.dirty(peer);
     let mut status = 0;
     if change && backend.live(peer) {
@@ -124,7 +111,7 @@ pub fn forget(backend: &mut impl Backend, peer: Address) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bonds::{Direction, Error, Store};
+    use crate::bonds::{Direction, Error, RECORD_BYTES, Store};
     struct Fake {
         store: Store<2>,
         live: bool,
@@ -145,7 +132,6 @@ mod tests {
             Ok(()) => 0,
             Err(Error::Missing) => 5,
             Err(Error::Capacity) => 6,
-            Err(Error::Invalid) => 3,
         }
     }
     impl Backend for Fake {
@@ -190,10 +176,10 @@ mod tests {
         fn mark_dirty(&mut self, p: Address) -> i32 {
             status(self.store.mark_dirty(p))
         }
-        fn same_privacy(&mut self, b: &[u8]) -> bool {
+        fn same_privacy(&mut self, b: &Record) -> bool {
             self.store.same_privacy(b)
         }
-        fn import(&mut self, b: &[u8]) -> i32 {
+        fn import(&mut self, b: &Record) -> i32 {
             status(self.store.import(b))
         }
         fn install_controller(&mut self, _: &Security) -> i32 {
@@ -212,7 +198,7 @@ mod tests {
             !self.store.peers().any(|p| Some(p) == absent)
         }
     }
-    fn fixture() -> (Fake, [u8; RECORD_BYTES], Address) {
+    fn fixture() -> (Fake, Record, Address) {
         let mut bytes = [0; RECORD_BYTES];
         bytes[8] = 2;
         bytes[9] = 1;
@@ -311,9 +297,6 @@ mod tests {
         assert!(!b.same_privacy(&bytes));
         b.stop_error = 0;
         assert_eq!(import(&mut b, &bytes), 0);
-        let before = (b.deletes, b.installs);
-        assert_eq!(import(&mut b, &bytes[..144]), 10);
-        assert_eq!((b.deletes, b.installs), before);
         assert_eq!(forget(&mut b, peer), 0);
         assert!(b.read(peer).is_err());
     }
@@ -328,7 +311,6 @@ mod tests {
         b.live = true;
         assert!(!changes(&mut b, peer, Some(&bytes)));
         b.live = false;
-        assert!(!changes(&mut b, peer, Some(&bytes[..144])));
         assert!(changes(&mut b, peer, None));
         b.store.clear();
         assert!(!changes(&mut b, peer, None));

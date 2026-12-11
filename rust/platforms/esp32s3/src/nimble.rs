@@ -1,13 +1,25 @@
 //! GAP and GATT run on the NimBLE host task. Command submission and the
 //! Service Changed fence are shared with the application task.
+#[cfg(all(test, not(target_os = "espidf")))]
+use crate::mock::receive;
 use crate::{ble::*, bonds, native};
-use cordial_ble_hid::native::{ATT_DATABASE_OUT_OF_SYNC, ChangeFence, service_changed};
+use cordial_ble_hid::native::{
+    ATT_DATABASE_OUT_OF_SYNC, ChangeFence, Data, Event, service_changed,
+};
+use cordial_core::{
+    bluetooth::{ConnectionSecurity, discovery_kind},
+    devices::{Peer, display_name},
+    gatt::Uuid,
+    model::{errors::ErrorCode, identifiers::Transport, link::PromptMethod},
+};
 use cordial_esp_platform::{
-    bonds::Direction,
+    bonds::{Direction, Record},
     radio::{self, Error, Load},
 };
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex as Raw};
 use esp_idf_sys::{self as idf, platform as sys};
+#[cfg(not(all(test, not(target_os = "espidf"))))]
+use native::receive;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -82,29 +94,18 @@ enum Settling {
     Retry,
     Submitted,
 }
-enum LongWritePhase {
-    Preparing,
-    Executing,
-    Cancelling,
-}
-struct LongWrite {
-    request: u32,
-    revision: u32,
-    phase: LongWritePhase,
-}
 #[derive(Default)]
 struct Link {
     token: u32,
     read: radio::Read,
-    long_write: Option<LongWrite>,
-    peer: Peer,
+    peer: sys::ble_addr_t,
     started: bool,
     connection: u16,
     interval: u16,
     create_interval: u16,
     mtu: u16,
     prompt: u8,
-    error: u8,
+    error: Error,
     settling: Settling,
     pairing: bool,
     fast: bool,
@@ -134,7 +135,7 @@ enum SecurityAction {
         token: u32,
         handle: u16,
         io: sys::ble_sm_io,
-        prompt: Option<Event>,
+        prompt: Option<u32>,
     },
 }
 struct Host {
@@ -174,15 +175,15 @@ thread_local! {
     #[allow(clippy::missing_const_for_thread_local)]
     static HOST: RefCell<Option<Box<Host>>> = const { RefCell::new(None) };
     #[allow(clippy::missing_const_for_thread_local)]
-    static COMMAND_BUFFER: RefCell<Command> = RefCell::new(Command::default());
+    static PENDING_EVENT: RefCell<Event> = const { RefCell::new(Event::Ready) };
     #[allow(clippy::missing_const_for_thread_local)]
     static SECURITY_RUNNING: Cell<bool> = const { Cell::new(false) };
 }
-// Initialization publishes these once before the host task starts. Only their
-// SDK-owned queue and event internals change after publication.
-static COMMANDS: AtomicPtr<idf::QueueDefinition> = AtomicPtr::new(ptr::null_mut());
+static COMMANDS: std::sync::Mutex<std::collections::VecDeque<Command>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+static ROOM: std::sync::Condvar = std::sync::Condvar::new();
+const COMMAND_CAPACITY: usize = 8;
 static COMMAND_EVENT: AtomicPtr<sys::ble_npl_event> = AtomicPtr::new(ptr::null_mut());
-static EMIT: OnceLock<unsafe extern "C" fn(*const Event)> = OnceLock::new();
 static IRK: OnceLock<[u8; 16]> = OnceLock::new();
 type Fences = [(u32, ChangeFence); cordial_core::devices::ACTIVE_CONNECTIONS];
 static FENCES: Mutex<Raw, RefCell<Fences>> = Mutex::new(RefCell::new(
@@ -283,33 +284,40 @@ fn security_actions() {
                 }
             });
         } else if let Some(prompt) = prompt {
-            emit(prompt);
+            emit(|| Event::Prompt {
+                token,
+                method: PromptMethod::DisplayPasskey,
+                value: Some(format!("{prompt:06}").into_boxed_str()),
+            });
         }
     }
     SECURITY_RUNNING.set(false);
 }
-fn emit(event: Event) {
-    unsafe { EMIT.get().unwrap()(&event) };
+fn with_pending<R>(make: impl FnOnce() -> Event, send: impl FnOnce(&mut Event) -> R) -> R {
+    PENDING_EVENT.with_borrow_mut(|event| {
+        // Drop any undelivered value before constructing the next event in this slot.
+        *event = Event::Ready;
+        *event = make();
+        send(event)
+    })
 }
-fn event(kind: u32) -> Event {
-    Event {
-        kind: kind as u8,
-        ..Event::default()
-    }
+fn emit(make: impl FnOnce() -> Event) {
+    with_pending(make, |event| receive(Message::Profile(event)));
 }
 fn peer(address: sys::ble_addr_t) -> Peer {
     let mut bytes = address.val;
     bytes.reverse();
     Peer {
         address: bytes,
-        random: address.type_ & 1,
+        random: address.type_ & 1 != 0,
+        transport: Transport::Ble,
     }
 }
 fn address(peer: Peer) -> sys::ble_addr_t {
     let mut val = peer.address;
     val.reverse();
     sys::ble_addr_t {
-        type_: u8::from(peer.random != 0),
+        type_: u8::from(peer.random),
         val,
     }
 }
@@ -359,56 +367,43 @@ impl Timer {
 }
 fn complete(request: u32, status: i32, uuid: bool) {
     if database_out_of_sync(status) {
-        emit(Event {
-            request,
-            ..event(DATABASE_OUT_OF_SYNC)
-        });
+        emit(|| Event::DatabaseOutOfSync { request });
         return;
     }
-    let (code, att) = radio::completion(status, uuid);
-    emit(Event {
+    let (code, att_error) = radio::completion(status, uuid);
+    emit(|| Event::Complete {
         request,
-        code: code as u8,
-        att_error: u8::from(att),
-        ..event(COMPLETE)
+        result: result(code),
+        att_error,
     });
 }
 fn database_out_of_sync(status: i32) -> bool {
     status as u32 == sys::BLE_HS_ERR_ATT_BASE + ATT_DATABASE_OUT_OF_SYNC
 }
 fn bond_complete(c: &Command, status: i32) {
-    emit(Event {
-        request: c.request,
-        code: radio::bond_error(status) as u8,
-        ..event(if c.kind as u32 == FORGET {
-            FORGOTTEN
-        } else {
-            BOND_RESULT
-        })
+    let result = result(radio::bond_error(status));
+    receive(if matches!(c.operation, Operation::Forget(_)) {
+        Message::Forgotten(c.request, result)
+    } else {
+        Message::BondResult(c.request, result.map(|()| Vec::new()))
     });
 }
 fn inventory(absent: Option<sys::ble_addr_t>) -> bool {
-    let mut peers = [Peer::default(); BOND_CAPACITY];
-    let count = bonds::with(|b| {
-        let mut count = 0;
-        for p in b.peers() {
-            if absent.is_some_and(|a| bonds::address(a) == p) {
-                return None;
-            }
-            peers[count] = peer(bonds::native(p));
-            count += 1;
-        }
-        Some(count)
+    let peers = bonds::with(|b| {
+        b.peers()
+            .map(|p| {
+                absent
+                    .is_none_or(|a| bonds::address(a) != p)
+                    .then(|| peer(bonds::native(p)))
+            })
+            .collect::<Option<Vec<_>>>()
     });
-    let Some(count) = count else {
-        return false;
-    };
-    emit(Event {
-        data: peers.as_ptr().cast(),
-        length: (count * size_of::<Peer>()) as u16,
-        ..event(BONDS)
-    });
-    true
+    if let Some(peers) = peers {
+        receive(Message::Bonds(peers));
+        true
+    } else {
+        false
+    }
 }
 fn connection(handle: u16) -> Result<sys::ble_gap_conn_desc, i32> {
     let mut desc = sys::ble_gap_conn_desc::default();
@@ -556,7 +551,7 @@ impl Host {
         }
         if l.connection != NONE || l.started {
             // Keep the owner until GAP retires its initiation or connection.
-            l.error = code as u8;
+            l.error = code;
             l.closing = true;
             if l.connection != NONE {
                 let handle = l.connection;
@@ -565,10 +560,9 @@ impl Host {
                 unsafe { sys::ble_gap_conn_cancel() };
             }
         } else {
-            emit(Event {
+            emit(|| Event::Disconnected {
                 token: l.token,
-                code: code as u8,
-                ..event(DISCONNECTED)
+                error: result(code).err(),
             });
             *l = Link::default();
         }
@@ -1022,7 +1016,7 @@ impl Host {
             let desired = load.entitlement(l.fast, CONNECTIONS);
             l.create_interval = l.create_interval.max(desired);
             let params = connection_params(l.create_interval);
-            let address = address(l.peer);
+            let address = l.peer;
             let status = unsafe {
                 sys::ble_gap_connect(
                     sys::BLE_OWN_ADDR_PUBLIC as u8,
@@ -1085,11 +1079,10 @@ impl Host {
         }
         false
     }
-    fn retire(&mut self, i: usize, code: u8) {
-        emit(Event {
+    fn retire(&mut self, i: usize, code: Error) {
+        emit(|| Event::Disconnected {
             token: self.links[i].token,
-            code,
-            ..event(DISCONNECTED)
+            error: result(code).err(),
         });
         self.links[i] = Link::default();
     }
@@ -1113,17 +1106,15 @@ impl Host {
         let mut code = if l.closing {
             l.error
         } else {
-            Error::Connection as u8
+            Error::Connection
         };
         // A peer can reject stored keys before it reports an encryption result.
-        if !l.reported
-            && code == Error::Connection as u8
-            && radio::security_error(reason) == Error::Auth
+        if !l.reported && code == Error::Connection && radio::security_error(reason) == Error::Auth
         {
-            code = Error::Auth as u8;
+            code = Error::Auth;
         }
         if !inventory(None) {
-            code = Error::Storage as u8;
+            code = Error::Storage;
         }
         self.retire(i, code);
     }
@@ -1143,20 +1134,18 @@ impl Host {
             return;
         }
         if !l.reported {
-            emit(Event {
+            emit(|| Event::Connected {
                 token: l.token,
-                number: u32::from(l.mtu - 3),
-                ..event(CONNECTED)
+                max_output: l.mtu - 3,
             });
         }
-        let mut e = Event {
-            token: l.token,
-            peer: peer(desc.peer_id_addr),
-            bonded: (desc.sec_state.bonded() as u8),
-            encrypted: (desc.sec_state.encrypted() as u8),
-            authenticated: 1 + (desc.sec_state.authenticated() as u8),
-            key_size: (desc.sec_state.key_size() as u8),
-            ..event(SECURITY)
+        let key_size = desc.sec_state.key_size() as u8;
+        let mut security = ConnectionSecurity {
+            bonded: Some(desc.sec_state.bonded() != 0),
+            encrypted: Some(desc.sec_state.encrypted() != 0),
+            authenticated: Some(desc.sec_state.authenticated() != 0),
+            key_size: (7..=16).contains(&key_size).then_some(key_size),
+            secure_connections: None,
         };
         // NimBLE exposes SC on the bond, not the connection. Report it only
         // after matching the peer LTK to this encrypted session's metadata.
@@ -1168,12 +1157,17 @@ impl Host {
                     && value.key_size == (desc.sec_state.key_size() as u8)
                     && (value.flags >> 3) & 1 == (desc.sec_state.authenticated() as u8)
                 {
-                    e.secure_connections = 1 + ((value.flags >> 5) & 1);
+                    security.secure_connections = Some(value.flags & 32 != 0);
                 }
             });
         }
+        let token = l.token;
         self.links[i].reported = true;
-        emit(e);
+        emit(|| Event::Security {
+            token,
+            identity: peer(desc.peer_id_addr),
+            security,
+        });
     }
     fn connected(&mut self, i: usize) {
         let handle = self.links[i].connection;
@@ -1293,6 +1287,9 @@ fn advertisement(e: &sys::ble_gap_event) {
     let Some(scan) = scan else {
         return;
     };
+    if !native::scan_room() {
+        return;
+    }
     let d = unsafe { &e.__bindgen_anon_1.disc };
     let mut fields = sys::ble_hs_adv_fields::default();
     if d.addr.type_ > 1
@@ -1303,23 +1300,29 @@ fn advertisement(e: &sys::ble_gap_event) {
     // Keep the on-air address for pairing; resolve only the identity
     // with application-owned IRKs, without changing saved records.
     let resolved = resolve_advertiser(d.addr);
-    emit(Event {
+    let name = if fields.name_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(fields.name, usize::from(fields.name_len)) }
+    };
+    emit(|| Event::Found {
         scan,
         peer: peer(resolved),
-        address: peer(d.addr),
+        address: Some(peer(d.addr)),
         rssi: i16::from(d.rssi),
-        code: u8::from(matches!(
+        connectable: matches!(
             d.event_type as u32,
             sys::BLE_HCI_ADV_RPT_EVTYPE_ADV_IND | sys::BLE_HCI_ADV_RPT_EVTYPE_DIR_IND
-        )),
-        number: if fields.appearance_is_present() != 0 {
-            u32::from(fields.appearance)
-        } else {
-            0
-        },
-        data: fields.name,
-        length: u16::from(fields.name_len),
-        ..event(FOUND)
+        ),
+        kind: discovery_kind(
+            Transport::Ble,
+            if fields.appearance_is_present() != 0 {
+                u32::from(fields.appearance)
+            } else {
+                0
+            },
+        ),
+        name: display_name(name),
     });
 }
 pub(crate) unsafe extern "C" fn gap(event_ptr: *mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
@@ -1371,10 +1374,9 @@ fn dispatch(h: &mut Host, e: &mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
                                 h.reject_incoming();
                                 return 0;
                             }
-                            emit(Event {
-                                number: h.incoming.attempt,
+                            emit(|| Event::Incoming {
+                                attempt: h.incoming.attempt,
                                 peer: peer(desc.peer_id_addr),
-                                ..event(INCOMING)
                             });
                         }
                         _ => {
@@ -1471,39 +1473,38 @@ fn dispatch(h: &mut Host, e: &mut sys::ble_gap_event, arg: *mut c_void) -> i32 {
                 return 0;
             }
             l.prompt = p.params.action;
-            let mut e = Event {
-                token: l.token,
-                ..event(PROMPT)
-            };
-            match u32::from(l.prompt) {
+            let token = l.token;
+            let (method, value) = match u32::from(l.prompt) {
                 sys::BLE_SM_IOACT_DISP => {
                     let passkey = unsafe { idf::esp_random() } % 1_000_000;
                     let io = sys::ble_sm_io {
                         action: l.prompt,
                         __bindgen_anon_1: sys::ble_sm_io__bindgen_ty_1 { passkey },
                     };
-                    e.code = DISPLAY as u8;
-                    e.number = passkey;
                     let action = SecurityAction::Reply {
                         token: l.token,
                         handle: l.connection,
                         io,
-                        prompt: Some(e),
+                        prompt: Some(passkey),
                     };
                     h.queue_security(action);
                     return 0;
                 }
-                sys::BLE_SM_IOACT_INPUT => e.code = ENTER as u8,
-                sys::BLE_SM_IOACT_NUMCMP => {
-                    e.code = CONFIRM as u8;
-                    e.number = p.params.numcmp;
-                }
+                sys::BLE_SM_IOACT_INPUT => (PromptMethod::EnterPasskey, None),
+                sys::BLE_SM_IOACT_NUMCMP => (
+                    PromptMethod::ConfirmPasskey,
+                    Some(format!("{:06}", p.params.numcmp).into_boxed_str()),
+                ),
                 _ => {
                     h.fail(i, Error::Auth);
                     return 0;
                 }
-            }
-            emit(e);
+            };
+            emit(|| Event::Prompt {
+                token,
+                method,
+                value,
+            });
         }
         sys::BLE_GAP_EVENT_REPEAT_PAIRING => {
             let handle = unsafe { e.__bindgen_anon_1.repeat_pairing.conn_handle };
@@ -1592,16 +1593,19 @@ fn notification(e: &sys::ble_gap_event) {
     {
         let (revision, watched) = fence(token, |f| (f.observe(n.attr_handle), f.watched()));
         if revision.is_some() || (!input || awaiting_mtu) && !watched {
-            emit(Event {
-                token,
-                peer: peer(desc.peer_id_addr),
-                handle: n.attr_handle,
-                number: revision.unwrap_or_default(),
-                ..event(if revision.is_some() {
-                    CACHE_CHANGED
-                } else {
-                    CACHE_CANDIDATE
-                })
+            let peer = peer(desc.peer_id_addr);
+            let handle = n.attr_handle;
+            emit(|| match revision {
+                Some(revision) => Event::CacheChanged {
+                    token,
+                    peer,
+                    handle,
+                    revision,
+                },
+                None => Event::CacheCandidate {
+                    peer,
+                    handle: Some(handle),
+                },
             });
             if revision.is_some() || !input {
                 return;
@@ -1613,14 +1617,15 @@ fn notification(e: &sys::ble_gap_event) {
         return;
     }
     let status = unsafe {
-        emit_mbuf(
-            Event {
-                token,
-                handle: n.attr_handle,
-                ..event(NOTIFICATION)
+        emit_mbuf(n.om, |length| Event::Notification {
+            token,
+            handle: n.attr_handle,
+            early: false,
+            data: Data {
+                length,
+                bytes: [0; 512],
             },
-            n.om,
-        )
+        })
     };
     if status != 0 {
         with_host(|h| {
@@ -1634,33 +1639,30 @@ fn is_change_candidate(buffer: *const sys::os_mbuf) -> bool {
     let mut bytes = [0; 4];
     (unsafe { copy_mbuf(buffer, &mut bytes) } == Ok(4)) && service_changed(&bytes)
 }
-// Single-segment ATT values remain owned by NimBLE until this callback returns.
-unsafe fn emit_mbuf(mut event: Event, buffer: *const sys::os_mbuf) -> i32 {
+// Both contiguous packets and mbuf chains copy into the host task's pending event.
+#[inline(never)]
+unsafe fn emit_mbuf(buffer: *const sys::os_mbuf, make: impl FnOnce(u16) -> Event) -> i32 {
     let length = unsafe { (*buffer.add(1).cast::<sys::os_mbuf_pkthdr>()).omp_len };
     if length > 512 {
         return sys::BLE_HS_EMSGSIZE as i32;
     }
-    if unsafe { (*buffer).om_len } == length {
-        event.data = unsafe { (*buffer).om_data };
-        event.length = length;
-        emit(event);
-        0
-    } else {
-        unsafe { emit_fragmented(event, buffer) }
-    }
-}
-#[inline(never)]
-unsafe fn emit_fragmented(mut event: Event, buffer: *const sys::os_mbuf) -> i32 {
-    let mut data = [0; 512];
-    match unsafe { copy_mbuf(buffer, &mut data) } {
-        Ok(length) => {
-            event.data = data.as_ptr();
-            event.length = length;
-            emit(event);
+    with_pending(
+        || make(length),
+        |event| {
+            let (Event::Notification { data, .. } | Event::Data { data, .. }) = event else {
+                unreachable!()
+            };
+            if length != 0 && unsafe { (*buffer).om_len } == length {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts((*buffer).om_data, usize::from(length)) };
+                data.bytes[..bytes.len()].copy_from_slice(bytes);
+            } else if let Err(status) = unsafe { copy_mbuf(buffer, &mut data.bytes) } {
+                return status;
+            }
+            receive(Message::Profile(event));
             0
-        }
-        Err(status) => status,
-    }
+        },
+    )
 }
 // The SDK places os_mbuf_pkthdr immediately after os_mbuf for packet buffers.
 unsafe fn copy_mbuf(buffer: *const sys::os_mbuf, out: &mut [u8]) -> Result<u16, i32> {
@@ -1673,17 +1675,28 @@ unsafe fn copy_mbuf(buffer: *const sys::os_mbuf, out: &mut [u8]) -> Result<u16, 
     }
     Ok(length)
 }
-fn emit_uuid(mut event: Event, uuid: &sys::ble_uuid_t) -> i32 {
+fn emit_uuid(request: u32, uuid: &sys::ble_uuid_t, event: impl FnOnce(Uuid) -> Event) -> i32 {
     let mut data = [0u8; 16];
     let status = unsafe { sys::ble_uuid_flat(uuid, data.as_mut_ptr().cast()) };
     if status != 0 {
-        complete(event.request, status, false);
+        complete(request, status, false);
         return status;
     }
-    event.data = data.as_ptr();
-    event.length = unsafe { sys::ble_uuid_length(uuid) } as u16;
-    emit(event);
-    0
+    let length = unsafe { sys::ble_uuid_length(uuid) } as usize;
+    match data
+        .get(..length)
+        .and_then(|bytes| Uuid::from_wire(bytes).ok())
+    {
+        Some(uuid) => {
+            emit(|| event(uuid));
+            0
+        }
+        None => {
+            let status = sys::BLE_HS_EBADDATA as i32;
+            complete(request, status, false);
+            status
+        }
+    }
 }
 unsafe extern "C" fn service_callback(
     _: u16,
@@ -1706,15 +1719,12 @@ unsafe extern "C" fn service_callback(
         return 0;
     }
     let s = unsafe { &*service };
-    emit_uuid(
-        Event {
-            request,
-            start: s.start_handle,
-            end: s.end_handle,
-            ..event(SERVICE)
-        },
-        unsafe { &s.uuid.u },
-    )
+    emit_uuid(request, unsafe { &s.uuid.u }, |uuid| Event::Service {
+        request,
+        start: s.start_handle,
+        end: s.end_handle,
+        uuid,
+    })
 }
 unsafe extern "C" fn characteristic_callback(
     _: u16,
@@ -1737,16 +1747,15 @@ unsafe extern "C" fn characteristic_callback(
         return 0;
     }
     let c = unsafe { &*characteristic };
-    emit_uuid(
-        Event {
+    emit_uuid(request, unsafe { &c.uuid.u }, |uuid| {
+        Event::Characteristic {
             request,
-            start: c.def_handle,
-            handle: c.val_handle,
+            declaration: c.def_handle,
+            value: c.val_handle,
             properties: c.properties,
-            ..event(CHARACTERISTIC)
-        },
-        unsafe { &c.uuid.u },
-    )
+            uuid,
+        }
+    })
 }
 unsafe extern "C" fn descriptor_callback(
     _: u16,
@@ -1770,14 +1779,11 @@ unsafe extern "C" fn descriptor_callback(
         return 0;
     }
     let d = unsafe { &*descriptor };
-    emit_uuid(
-        Event {
-            request,
-            handle: d.handle,
-            ..event(DESCRIPTOR)
-        },
-        unsafe { &d.uuid.u },
-    )
+    emit_uuid(request, unsafe { &d.uuid.u }, |uuid| Event::Descriptor {
+        request,
+        handle: d.handle,
+        uuid,
+    })
 }
 unsafe extern "C" fn include_callback(
     conn: u16,
@@ -1809,14 +1815,12 @@ unsafe extern "C" fn include_callback(
                 return 0;
             }
             if unsafe { copy_mbuf(a.om, &mut data) }.is_ok() {
-                emit(Event {
+                emit(|| Event::Include {
                     request,
                     handle: a.handle,
                     start: u16::from_le_bytes([data[0], data[1]]),
                     end: u16::from_le_bytes([data[2], data[3]]),
-                    data: data[4..].as_ptr(),
-                    length: length - 4,
-                    ..event(INCLUDE)
+                    uuid: (length == 6).then(|| u16::from_le_bytes([data[4], data[5]])),
                 });
                 return 0;
             }
@@ -1853,14 +1857,14 @@ unsafe extern "C" fn read_callback(
         let length = unsafe { (*a.om.add(1).cast::<sys::os_mbuf_pkthdr>()).omp_len };
         let status = if read.chunk(request, a.offset, length) == Ok(true) {
             unsafe {
-                emit_mbuf(
-                    Event {
-                        request,
-                        offset: a.offset,
-                        ..event(DATA)
+                emit_mbuf(a.om, |length| Event::Data {
+                    request,
+                    offset: a.offset,
+                    data: Data {
+                        length,
+                        bytes: [0; 512],
                     },
-                    a.om,
-                )
+                })
             }
         } else {
             sys::BLE_HS_EMSGSIZE as i32
@@ -1908,13 +1912,14 @@ unsafe extern "C" fn uuid_callback(
         let length = unsafe { (*a.om.add(1).cast::<sys::os_mbuf_pkthdr>()).omp_len };
         let status = if read.uuid(request, length) == Ok(true) {
             unsafe {
-                emit_mbuf(
-                    Event {
-                        request,
-                        ..event(DATA)
+                emit_mbuf(a.om, |length| Event::Data {
+                    request,
+                    offset: 0,
+                    data: Data {
+                        length,
+                        bytes: [0; 512],
                     },
-                    a.om,
-                )
+                })
             }
         } else {
             sys::BLE_HS_EMSGSIZE as i32
@@ -1940,93 +1945,22 @@ unsafe extern "C" fn write_callback(
     0
 }
 
-#[cfg(not(test))]
-unsafe extern "C" {
-    #[link_name = "__real_esp_vhci_host_send_packet"]
-    fn vhci_send(data: *mut u8, len: u16);
-}
-#[cfg(test)]
-use crate::mock::vhci_send;
-
-// NimBLE can queue an Execute for ACL credits. Change the flag only at the
-// controller handoff, after the queue and VHCI send semaphore.
-#[cfg_attr(not(test), unsafe(no_mangle))]
-pub(crate) unsafe extern "C" fn __wrap_esp_vhci_host_send_packet(data: *mut u8, len: u16) {
-    if len == 11 {
-        fence_execute(unsafe { &mut *data.cast::<[u8; 11]>() });
-    }
-    unsafe { vhci_send(data, len) }
-}
-
-fn fence_execute(packet: &mut [u8; 11]) {
-    // H4 ACL, first non-flush fragment, complete two-byte Execute on fixed ATT.
-    let &[0x02, lo, hi, 6, 0, 2, 0, 4, 0, 0x18, 1] = &*packet else {
-        return;
-    };
-    if hi & 0xf0 != 0 {
-        return;
-    }
-    let conn = u16::from_le_bytes([lo, hi]);
-    HOST.with_borrow_mut(|host| {
-        let Some(h) = host.as_mut() else {
-            return;
-        };
-        let Some(i) = h.by_handle(conn) else {
-            return;
-        };
-        let l = &mut h.links[i];
-        // Cordial owns the only prepare/execute procedure on this bearer.
-        if let Some(write) = &mut l.long_write
-            && matches!(write.phase, LongWritePhase::Preparing)
-        {
-            if l.closing || write.revision != fence(l.token, |f| f.observed) {
-                packet[10] = 0;
-                write.phase = LongWritePhase::Cancelling;
-            } else {
-                write.phase = LongWritePhase::Executing;
-            }
-        } else if l.closing {
-            // A timeout can release the write before NimBLE drains its ACL queue.
-            packet[10] = 0;
-        }
-    });
-}
-
-unsafe extern "C" fn long_write_callback(
+unsafe extern "C" fn write_long_callback(
     conn: u16,
     error: *const sys::ble_gatt_error,
     _: *mut sys::ble_gatt_attr,
     arg: *mut c_void,
 ) -> i32 {
-    let request = arg as usize as u32;
     let status = i32::from(unsafe { (*error).status });
-    with_host(|h| {
-        let Some(i) = h.by_handle(conn) else {
-            return;
-        };
-        let l = &mut h.links[i];
-        if !l.long_write.as_ref().is_some_and(|w| w.request == request) {
-            return;
-        }
-        let write = l.long_write.take().unwrap();
-        let cancelled = matches!(write.phase, LongWritePhase::Cancelling)
-            || matches!(write.phase, LongWritePhase::Preparing)
-                && write.revision != fence(l.token, |f| f.observed);
-        let close = status != 0 && !l.closing && !matches!(write.phase, LongWritePhase::Executing);
-        complete(
-            request,
-            if cancelled && !database_out_of_sync(status) {
-                sys::BLE_HS_ENOTCONN as i32
-            } else {
-                status
-            },
-            false,
-        );
-        if close {
-            // NimBLE can end a failed Prepare without confirming a Cancel.
-            h.fail(i, Error::Connection);
-        }
-    });
+    if status != 0 {
+        // NimBLE reports failure before the peer acknowledges cancellation.
+        with_host(|h| {
+            if let Some(i) = h.by_handle(conn) {
+                h.fail(i, radio::operation_error(status));
+            }
+        });
+    }
+    complete(arg as usize as u32, status, false);
     0
 }
 
@@ -2059,10 +1993,10 @@ impl cordial_esp_platform::privacy::Backend for Privacy {
     fn mark_dirty(&mut self, peer: cordial_esp_platform::bonds::Address) -> i32 {
         bonds::with_mut(|b| bonds::status(b.mark_dirty(peer)))
     }
-    fn same_privacy(&mut self, bytes: &[u8]) -> bool {
+    fn same_privacy(&mut self, bytes: &Record) -> bool {
         bonds::with(|b| b.same_privacy(bytes))
     }
-    fn import(&mut self, bytes: &[u8]) -> i32 {
+    fn import(&mut self, bytes: &Record) -> i32 {
         bonds::with_mut(|b| bonds::status(b.import(bytes)))
     }
     fn install_controller(&mut self, value: &cordial_esp_platform::bonds::Security) -> i32 {
@@ -2075,96 +2009,59 @@ impl cordial_esp_platform::privacy::Backend for Privacy {
         inventory(absent.map(bonds::native))
     }
 }
-impl Host {
-    fn changes_privacy(&mut self, c: &Command) -> bool {
-        match u32::from(c.kind) {
-            FORGET => cordial_esp_platform::privacy::changes(
-                &mut Privacy,
-                bonds::address(address(c.peer)),
-                None,
-            ),
-            IMPORT => cordial_esp_platform::privacy::changes(
-                &mut Privacy,
-                bonds::address(address(c.peer)),
-                Some(&c.data[..usize::from(c.length)]),
-            ),
-            _ => false,
+fn changes_privacy(op: &Operation) -> bool {
+    match op {
+        Operation::Forget(p) => {
+            cordial_esp_platform::privacy::changes(&mut Privacy, bonds::address(address(*p)), None)
         }
+        Operation::Import(record) => cordial_esp_platform::privacy::changes(
+            &mut Privacy,
+            cordial_esp_platform::bonds::record_address(record),
+            Some(record),
+        ),
+        _ => false,
     }
 }
+
 impl Host {
-    #[inline(never)]
-    fn bond_command(c: &Command) {
-        let mut data = [0u8; 145];
-        let import = u32::from(c.kind) == IMPORT;
-        let status = if import {
-            cordial_esp_platform::privacy::import(&mut Privacy, &c.data[..usize::from(c.length)])
-        } else {
-            let mut status = bonds::with(|b| {
-                bonds::status(b.export(bonds::address(address(c.peer)), &mut data))
-            });
-            if status == 0 && !inventory(None) {
-                status = sys::BLE_HS_ESTORE_FAIL as i32;
-            }
-            status
-        };
-        emit(Event {
-            request: c.request,
-            code: radio::bond_error(status) as u8,
-            data: data.as_ptr(),
-            length: if status == 0 && !import { 145 } else { 0 },
-            ..event(BOND_RESULT)
-        });
-    }
     #[inline(never)]
     fn command(&mut self, c: &Command) {
         let index = self.by_token(c.token);
-        if !self.synced && u32::from(c.kind) != FORGET {
-            match u32::from(c.kind) {
-                CONNECT => emit(Event {
+        if !self.synced && !matches!(c.operation, Operation::Forget(_)) {
+            match c.operation {
+                Operation::Connect { .. } => emit(|| Event::Disconnected {
                     token: c.token,
-                    code: Error::Radio as u8,
-                    ..event(DISCONNECTED)
+                    error: Some(ErrorCode::RadioUnavailable),
                 }),
-                IMPORT | EXPORT => bond_complete(c, sys::BLE_HS_ENOTSYNCED as i32),
+                Operation::Import(_) | Operation::Export(_) => {
+                    bond_complete(c, sys::BLE_HS_ENOTSYNCED as i32)
+                }
                 _ if c.request != 0 => complete(c.request, sys::BLE_HS_ENOTSYNCED as i32, false),
                 _ => {}
             }
             return;
         }
-        match u32::from(c.kind) {
-            RECONNECT => {
-                if usize::from(c.length) / 8 > self.reconnect.len() || !c.length.is_multiple_of(8) {
-                    return;
-                }
-                self.reconnect_count = usize::from(c.length) / 8;
+        match c.operation {
+            Operation::Reconnect(ref targets) => {
+                self.reconnect_count = targets.len();
                 self.retry_interval = 0;
-                if self.reconnect_count == 0 {
+                if targets.is_empty() {
                     self.clear_retry();
                 }
-                for (i, bytes) in c.data[..usize::from(c.length)]
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .enumerate()
-                {
-                    self.reconnect[i] = address(Peer {
-                        address: bytes[..6].try_into().unwrap(),
-                        random: bytes[6],
-                    });
-                    self.reconnect_fast[i] = bytes[7] != 0;
+                for (i, target) in targets.iter().enumerate() {
+                    self.reconnect[i] = address(target.peer);
+                    self.reconnect_fast[i] = target.fast;
                 }
                 self.auto_dirty = true;
                 self.auto_consumed = false;
                 return;
             }
-            ACCEPT => {
-                if self.incoming.attempt == 0 || self.incoming.attempt != c.number {
+            Operation::Accept(attempt) => {
+                if self.incoming.attempt == 0 || self.incoming.attempt != attempt {
                     if c.token != 0 {
-                        emit(Event {
+                        emit(|| Event::Disconnected {
                             token: c.token,
-                            code: Error::Connection as u8,
-                            ..event(DISCONNECTED)
+                            error: Some(ErrorCode::ConnectionFailed),
                         });
                     }
                     return;
@@ -2178,10 +2075,9 @@ impl Host {
                 }
                 let Some(i) = index.or_else(|| self.links.iter().position(|l| l.token == 0)) else {
                     self.reject_incoming();
-                    emit(Event {
+                    emit(|| Event::Disconnected {
                         token: c.token,
-                        code: Error::Capacity as u8,
-                        ..event(DISCONNECTED)
+                        error: Some(ErrorCode::Capacity),
                     });
                     return;
                 };
@@ -2197,33 +2093,32 @@ impl Host {
                 self.connected(i);
                 return;
             }
-            SCAN => {
-                self.scan_id = if c.enabled != 0 { c.scan } else { 0 };
+            Operation::Scan { scan, enabled } => {
+                self.scan_id = if enabled { scan } else { 0 };
                 return;
             }
-            CONNECT => {
-                let pairing = self.links.iter().any(|l| l.token != 0 && l.pairing);
+            Operation::Connect { target, pairing } => {
+                let has_pairing = self.links.iter().any(|l| l.token != 0 && l.pairing);
                 let slot = index.or_else(|| self.links.iter().position(|l| l.token == 0));
-                if slot.is_none() || c.pairing != 0 && pairing {
-                    emit(Event {
+                if slot.is_none() || pairing && has_pairing {
+                    emit(|| Event::Disconnected {
                         token: c.token,
-                        code: Error::Capacity as u8,
-                        ..event(DISCONNECTED)
+                        error: Some(ErrorCode::Capacity),
                     });
                     return;
                 }
                 self.links[slot.unwrap()] = Link {
                     token: c.token,
                     connection: NONE,
-                    peer: c.peer,
-                    pairing: c.pairing != 0,
-                    fast: c.fast != 0,
+                    peer: address(target.peer),
+                    pairing,
+                    fast: target.fast,
                     mtu: 23,
                     ..Default::default()
                 };
                 return;
             }
-            PROMOTE => {
+            Operation::Promote => {
                 if let Some(i) = index {
                     self.links[i].pairing = false;
                 }
@@ -2237,18 +2132,22 @@ impl Host {
             }
             return;
         };
-        match u32::from(c.kind) {
-            ADOPT => {
+        let gatt = match c.operation {
+            Operation::Adopt => {
                 self.links[i].adopted = true;
                 return;
             }
-            DISCONNECT => {
+            Operation::Disconnect => {
                 self.fail(i, Error::Ok);
                 return;
             }
-            REPLY => {
+            Operation::Reply {
+                method,
+                accept,
+                number,
+            } => {
                 let l = &self.links[i];
-                if c.accept == 0 || !l.pairing || l.adopted {
+                if !accept || !l.pairing || l.adopted {
                     self.fail(i, Error::Auth);
                     return;
                 }
@@ -2256,10 +2155,13 @@ impl Host {
                     action: l.prompt,
                     ..Default::default()
                 };
-                match (u32::from(l.prompt), u32::from(c.method)) {
-                    (sys::BLE_SM_IOACT_INPUT, ENTER) => io.__bindgen_anon_1.passkey = c.number,
-                    (sys::BLE_SM_IOACT_NUMCMP, CONFIRM) => io.__bindgen_anon_1.numcmp_accept = 1,
-                    (sys::BLE_SM_IOACT_DISP, DISPLAY) => return,
+                match (u32::from(l.prompt), method) {
+                    (sys::BLE_SM_IOACT_INPUT, PromptMethod::EnterPasskey) => {
+                        io.__bindgen_anon_1.passkey = number
+                    }
+                    (sys::BLE_SM_IOACT_NUMCMP, PromptMethod::ConfirmPasskey) => {
+                        io.__bindgen_anon_1.numcmp_accept = 1
+                    }
                     _ => {
                         self.fail(i, Error::Auth);
                         return;
@@ -2273,19 +2175,20 @@ impl Host {
                 });
                 return;
             }
-            _ => {}
-        }
+            Operation::Gatt(ref op) => op,
+            _ => return,
+        };
         let l = &mut self.links[i];
         if c.request != 0 && c.revision != fence(c.token, |f| f.observed) {
             complete(c.request, sys::BLE_HS_ENOTCONN as i32, false);
             return;
         }
         let arg = c.request as usize as *mut c_void;
-        let status = match u32::from(c.kind) {
-            SERVICES => unsafe {
+        let status = match *gatt {
+            Gatt::Services => unsafe {
                 sys::ble_gattc_disc_all_svcs(l.connection, Some(service_callback), arg)
             },
-            INCLUDES => {
+            Gatt::Includes { start, end } => {
                 l.read.request = c.request;
                 let uuid = sys::ble_uuid16_t {
                     u: sys::ble_uuid_t { type_: 16 },
@@ -2294,8 +2197,8 @@ impl Host {
                 let status = unsafe {
                     sys::ble_gattc_read_by_uuid(
                         l.connection,
-                        c.start,
-                        c.end,
+                        start,
+                        end,
                         &uuid.u,
                         Some(include_callback),
                         arg,
@@ -2306,38 +2209,38 @@ impl Host {
                 }
                 status
             }
-            CHARACTERISTICS => unsafe {
+            Gatt::Characteristics { start, end } => unsafe {
                 sys::ble_gattc_disc_all_chrs(
                     l.connection,
-                    c.start,
-                    c.end,
+                    start,
+                    end,
                     Some(characteristic_callback),
                     arg,
                 )
             },
-            DESCRIPTORS => unsafe {
+            Gatt::Descriptors { start, end } => unsafe {
                 sys::ble_gattc_disc_all_dscs(
                     l.connection,
-                    c.start.wrapping_sub(1),
-                    c.end,
+                    start.wrapping_sub(1),
+                    end,
                     Some(descriptor_callback),
                     arg,
                 )
             },
-            READ => {
+            Gatt::Read(handle) => {
                 l.read.start(c.request);
                 let status = unsafe {
-                    sys::ble_gattc_read_long(l.connection, c.handle, 0, Some(read_callback), arg)
+                    sys::ble_gattc_read_long(l.connection, handle, 0, Some(read_callback), arg)
                 };
                 if status != 0 {
                     l.read.request = 0;
                 }
                 status
             }
-            READ_UUID => {
+            Gatt::ReadUuid(uuid) => {
                 let uuid = sys::ble_uuid16_t {
                     u: sys::ble_uuid_t { type_: 16 },
-                    value: c.number as u16,
+                    value: uuid,
                 };
                 l.read.start(c.request);
                 let status = unsafe {
@@ -2356,12 +2259,12 @@ impl Host {
                 }
                 return;
             }
-            SUBSCRIBE => {
-                let value = [if c.enabled != 0 { 2u8 } else { 1 }, 0];
+            Gatt::Subscribe { cccd, indications } => {
+                let value = [if indications { 2u8 } else { 1 }, 0];
                 unsafe {
                     sys::ble_gattc_write_flat(
                         l.connection,
-                        c.start,
+                        cccd,
                         value.as_ptr().cast(),
                         2,
                         Some(write_callback),
@@ -2369,16 +2272,36 @@ impl Host {
                     )
                 }
             }
-            WRITE => {
-                if c.response != 0 && c.length > l.mtu - 3 {
-                    l.write_long(c, arg)
-                } else if c.response != 0 {
+            Gatt::Write {
+                handle,
+                ref data,
+                response,
+            } => {
+                let length = data.len() as u16;
+                if response && length > l.mtu - 3 {
+                    let buffer =
+                        unsafe { sys::ble_hs_mbuf_from_flat(data.as_ptr().cast(), length) };
+                    if buffer.is_null() {
+                        sys::BLE_HS_ENOMEM as i32
+                    } else {
+                        unsafe {
+                            sys::ble_gattc_write_long(
+                                l.connection,
+                                handle,
+                                0,
+                                buffer,
+                                Some(write_long_callback),
+                                arg,
+                            )
+                        }
+                    }
+                } else if response {
                     unsafe {
                         sys::ble_gattc_write_flat(
                             l.connection,
-                            c.handle,
-                            c.data.as_ptr().cast(),
-                            c.length,
+                            handle,
+                            data.as_ptr().cast(),
+                            length,
                             Some(write_callback),
                             arg,
                         )
@@ -2387,16 +2310,15 @@ impl Host {
                     let status = unsafe {
                         sys::ble_gattc_write_no_rsp_flat(
                             l.connection,
-                            c.handle,
-                            c.data.as_ptr().cast(),
-                            c.length,
+                            handle,
+                            data.as_ptr().cast(),
+                            length,
                         )
                     };
                     complete(c.request, status, false);
                     return;
                 }
             }
-            _ => sys::BLE_HS_ENOTSUP as i32,
         };
         if status != 0 {
             complete(c.request, status, false);
@@ -2404,59 +2326,23 @@ impl Host {
     }
 }
 
-impl Link {
-    fn write_long(&mut self, c: &Command, arg: *mut c_void) -> i32 {
-        if self.long_write.is_some() {
-            return sys::BLE_HS_EBUSY as i32;
-        }
-        let buffer = unsafe { sys::ble_hs_mbuf_from_flat(c.data.as_ptr().cast(), c.length) };
-        if buffer.is_null() {
-            return sys::BLE_HS_ENOMEM as i32;
-        }
-        let status = unsafe {
-            sys::ble_gattc_write_long(
-                self.connection,
-                c.handle,
-                0,
-                buffer,
-                Some(long_write_callback),
-                arg,
-            )
-        };
-        if status == 0 {
-            self.long_write = Some(LongWrite {
-                request: c.request,
-                revision: c.revision,
-                phase: LongWritePhase::Preparing,
-            });
-        }
-        status
-    }
-}
 unsafe extern "C" fn process_commands(_: *mut sys::ble_npl_event) {
-    COMMAND_BUFFER.with_borrow_mut(process_queued_commands);
-}
-#[inline(never)]
-fn process_queued_commands(c: &mut Command) {
     let reset = native::take_reset_request();
     let mut refused = !native::discarding_commands() && with_host(Host::reconcile);
-    let queue = COMMANDS.load(Ordering::Acquire);
     let mut waiting = false;
-    while unsafe { idf::xQueuePeek(queue, (c as *mut Command).cast(), 0) } == 1 {
-        if native::discards_command(c.kind) {
-            unsafe { idf::xQueueReceive(queue, (c as *mut Command).cast(), 0) };
-            if matches!(u32::from(c.kind), IMPORT | EXPORT | FORGET) {
-                bond_complete(c, sys::BLE_HS_ENOTSYNCED as i32);
-            }
-            continue;
-        }
+    loop {
         let status = with_host(|h| {
-            if h.synced && h.changes_privacy(c) {
+            let changes = {
+                let queue = COMMANDS.lock().unwrap();
+                let c = queue.front()?;
+                h.synced
+                    && native::allow_command(&c.operation).is_ok()
+                    && changes_privacy(&c.operation)
+            };
+            Some(if changes {
                 if h.auto_active {
                     let status = h.cancel_auto();
-                    if status == 0 {
-                        waiting = true;
-                    }
+                    waiting = status == 0;
                     status
                 } else if conn_active() {
                     sys::BLE_HS_EBUSY as i32
@@ -2465,25 +2351,52 @@ fn process_queued_commands(c: &mut Command) {
                 }
             } else {
                 0
-            }
+            })
         });
+        let Some(status) = status else { break };
         if waiting {
             break;
         }
-        unsafe { idf::xQueueReceive(queue, (c as *mut Command).cast(), 0) };
-        if status != 0 {
-            bond_complete(c, status);
+        let c = COMMANDS.lock().unwrap().pop_front().unwrap();
+        ROOM.notify_one();
+        if native::allow_command(&c.operation).is_err() {
+            if matches!(
+                c.operation,
+                Operation::Import(_) | Operation::Export(_) | Operation::Forget(_)
+            ) {
+                bond_complete(&c, sys::BLE_HS_ENOTSYNCED as i32);
+            }
+        } else if status != 0 {
+            bond_complete(&c, status);
         } else {
-            if matches!(u32::from(c.kind), IMPORT | EXPORT) && with_host(|h| h.synced) {
-                Host::bond_command(c);
-            } else if u32::from(c.kind) == FORGET {
-                let status = cordial_esp_platform::privacy::forget(
-                    &mut Privacy,
-                    bonds::address(address(c.peer)),
-                );
-                bond_complete(c, status);
-            } else {
-                with_host(|h| h.command(c));
+            match &c.operation {
+                Operation::Import(record) if with_host(|h| h.synced) => {
+                    let status = cordial_esp_platform::privacy::import(&mut Privacy, record);
+                    bond_complete(&c, status);
+                }
+                Operation::Export(p) if with_host(|h| h.synced) => {
+                    let mut record = [0; cordial_esp_platform::bonds::RECORD_BYTES];
+                    let status = bonds::with(|b| {
+                        bonds::status(b.export(bonds::address(address(*p)), &mut record))
+                    });
+                    let status = if status == 0 && !inventory(None) {
+                        sys::BLE_HS_ESTORE_FAIL as i32
+                    } else {
+                        status
+                    };
+                    receive(Message::BondResult(
+                        c.request,
+                        result(radio::bond_error(status)).map(|()| record.to_vec()),
+                    ));
+                }
+                Operation::Forget(p) => {
+                    let status = cordial_esp_platform::privacy::forget(
+                        &mut Privacy,
+                        bonds::address(address(*p)),
+                    );
+                    bond_complete(&c, status);
+                }
+                _ => with_host(|h| h.command(&c)),
             }
         }
     }
@@ -2552,9 +2465,12 @@ unsafe extern "C" fn create_expired(_: *mut sys::ble_npl_event) {
 unsafe extern "C" fn synced() {
     let ready = unsafe { sys::ble_hs_util_ensure_addr(0) } == 0 && inventory(None);
     with_host(|h| h.synced = ready);
-    emit(Event {
-        code: if ready { 0 } else { Error::Storage as u8 },
-        ..event(if ready { READY } else { FAILED })
+    emit(|| {
+        if ready {
+            Event::Ready
+        } else {
+            Event::Failed(ErrorCode::StorageFailed)
+        }
     });
 }
 unsafe extern "C" fn reset(_: i32) {
@@ -2581,7 +2497,7 @@ unsafe extern "C" fn reset(_: i32) {
         h.clear_retry();
         bonds::with_mut(|b| b.clear());
         let stored = inventory(None);
-        let code = if stored { Error::Radio } else { Error::Storage } as u8;
+        let code = if stored { Error::Radio } else { Error::Storage };
         // NimBLE reports established disconnects before reset_cb. Retire
         // remaining initiations before publishing Restarting.
         for i in 0..CONNECTIONS {
@@ -2589,9 +2505,12 @@ unsafe extern "C" fn reset(_: i32) {
                 h.retire(i, code);
             }
         }
-        emit(Event {
-            code,
-            ..event(if stored { RESTARTING } else { FAILED })
+        emit(|| {
+            if stored {
+                Event::Restarting(ErrorCode::RadioUnavailable)
+            } else {
+                Event::Failed(ErrorCode::StorageFailed)
+            }
         });
         schedule();
     });
@@ -2622,29 +2541,18 @@ pub fn identity(irk: &[u8; 16]) {
     bytes.reverse();
     assert!(IRK.set(bytes).is_ok());
 }
-pub fn bond_capacity() -> u32 {
-    BOND_CAPACITY as u32
+pub(crate) fn bond_capacity() -> usize {
+    BOND_CAPACITY
 }
-pub fn start(callback: Option<unsafe extern "C" fn(*const Event)>) -> i32 {
-    let Some(callback) = callback else {
-        return Error::Radio as i32;
-    };
-    if EMIT.set(callback).is_err() {
-        return Error::Radio as i32;
-    }
-    let queue = unsafe { idf::xQueueGenericCreate(8, size_of::<Command>() as u32, 0) };
-    if queue.is_null() {
-        return Error::Capacity as i32;
-    }
-    COMMANDS.store(queue, Ordering::Release);
+pub(crate) fn start() -> Result<(), ErrorCode> {
     if unsafe { sys::nimble_port_init() } != 0 {
-        return Error::Radio as i32;
+        return Err(ErrorCode::RadioUnavailable);
     }
     unsafe {
         sys::ble_svc_gap_init();
     }
     if unsafe { sys::ble_svc_gap_device_name_set(c"Cordial".as_ptr()) } != 0 {
-        return Error::Radio as i32;
+        return Err(ErrorCode::RadioUnavailable);
     }
     let event = Box::leak(Box::<sys::ble_npl_event>::default());
     unsafe {
@@ -2652,11 +2560,8 @@ pub fn start(callback: Option<unsafe extern "C" fn(*const Event)>) -> i32 {
             .p_ble_npl_event_init
             .unwrap()(event, Some(process_commands), ptr::null_mut());
     }
+    let host = Host::new().map_err(|_| ErrorCode::RadioUnavailable)?;
     COMMAND_EVENT.store(event, Ordering::Release);
-    let host = Host::new();
-    let Ok(host) = host else {
-        return Error::Radio as i32;
-    };
     STARTING.store(Box::into_raw(Box::new(host)), Ordering::Release);
     unsafe {
         let config = ptr::addr_of_mut!(sys::ble_hs_cfg);
@@ -2677,37 +2582,34 @@ pub fn start(callback: Option<unsafe extern "C" fn(*const Event)>) -> i32 {
         sys::ble_att_set_preferred_mtu(517);
         sys::nimble_port_freertos_init(Some(run));
     }
-    0
+    Ok(())
 }
-pub(crate) fn submit(command: &Command) -> i32 {
-    if usize::from(command.length) > command.data.len() {
-        return Error::ReportSize as i32;
+pub(crate) fn submit(command: Command) -> Result<(), ErrorCode> {
+    if COMMAND_EVENT.load(Ordering::Acquire).is_null() {
+        return Err(ErrorCode::RadioUnavailable);
     }
-    let queue = COMMANDS.load(Ordering::Acquire);
-    if queue.is_null()
-        || unsafe { idf::xQueueGenericSend(queue, (command as *const Command).cast(), 0, 0) } != 1
-    {
-        return Error::Capacity as i32;
+    let mut queue = COMMANDS.lock().unwrap();
+    native::allow_command(&command.operation)?;
+    if queue.len() == COMMAND_CAPACITY {
+        return Err(ErrorCode::Capacity);
     }
+    queue.push_back(command);
+    drop(queue);
     schedule();
-    0
+    Ok(())
 }
-// The bond commits before promotion. Wait for space so admission cannot
-// overtake the handoff. Callback backpressure is bounded by the event owner.
-pub fn promote(token: u32) {
-    let command = Command {
-        kind: PROMOTE as u8,
+// Promotion follows the bond commit and must wait for room in the command queue.
+pub(crate) fn promote(token: u32) {
+    let mut queue = ROOM
+        .wait_while(COMMANDS.lock().unwrap(), |q| q.len() == COMMAND_CAPACITY)
+        .unwrap();
+    queue.push_back(Command {
         token,
-        ..Default::default()
-    };
-    unsafe {
-        idf::xQueueGenericSend(
-            COMMANDS.load(Ordering::Acquire),
-            (&command as *const Command).cast(),
-            u32::MAX,
-            0,
-        );
-    }
+        request: 0,
+        revision: 0,
+        operation: Operation::Promote,
+    });
+    drop(queue);
     schedule();
 }
 

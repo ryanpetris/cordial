@@ -1,5 +1,6 @@
 //! NimBLE's in-memory view of the application's portable bond records.
 pub const RECORD_BYTES: usize = 145;
+pub type Record = [u8; RECORD_BYTES];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Address {
@@ -10,7 +11,6 @@ pub struct Address {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    Invalid,
     Capacity,
     Missing,
 }
@@ -93,11 +93,7 @@ impl<const N: usize> Store<N> {
             .or_else(|| self.records.iter().position(|r| r[8] == 0))
             .ok_or(Error::Capacity)
     }
-    pub fn import(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let record: &[u8; RECORD_BYTES] = bytes.try_into().map_err(|_| Error::Invalid)?;
-        if record[8] != 2 || record[9] > 1 {
-            return Err(Error::Invalid);
-        }
+    pub fn import(&mut self, record: &Record) -> Result<(), Error> {
         let slot = self.slot(record_address(record))?;
         self.records[slot] = *record;
         Ok(())
@@ -113,13 +109,7 @@ impl<const N: usize> Store<N> {
             .filter(|r| r[8] != 0)
             .map(record_address)
     }
-    pub fn same_privacy(&self, bytes: &[u8]) -> bool {
-        let Ok(record) = <&[u8; RECORD_BYTES]>::try_from(bytes) else {
-            return false;
-        };
-        if record[8] != 2 {
-            return false;
-        }
+    pub fn same_privacy(&self, record: &Record) -> bool {
         let Some(slot) = self.find(record_address(record)) else {
             return false;
         };
@@ -371,22 +361,5 @@ mod tests {
         no_irk[81] &= !2;
         store.import(&no_irk).unwrap();
         assert_eq!(store.resolve(raw, |_, _| panic!("no identity key")), None);
-    }
-    #[test]
-    fn invalid_import_leaves_existing_record_unchanged() {
-        let mut store = Store::<1>::new();
-        let r = record();
-        store.import(&r).unwrap();
-        for bytes in [&r[..144], &r[..0]] {
-            assert_eq!(store.import(bytes), Err(Error::Invalid));
-        }
-        for (offset, value) in [(8, 1), (9, 2)] {
-            let mut invalid = r;
-            invalid[offset] = value;
-            assert_eq!(store.import(&invalid), Err(Error::Invalid));
-        }
-        let mut out = [0; RECORD_BYTES];
-        store.export(record_address(&r), &mut out).unwrap();
-        assert_eq!(out, r);
     }
 }
