@@ -127,7 +127,10 @@ fn optional_status_length_and_presence_are_validated_and_text_is_bounded() {
     standard(&mut i, 0x2bed, 0, &[8, 0x21, 0x80]);
     assert_eq!(field(&i, K::BatteryCharging, 0).value, V::Bool(true));
     standard(&mut i, 0x2a00, 0, &[b'a'; 512]);
-    assert!(field(&i, K::Name, 0).valid());
+    assert_eq!(
+        field(&i, K::Name, 0).value,
+        V::Text("a".repeat(cordial_core::model::info::MAX_TEXT))
+    );
     standard(&mut i, 0x2a50, 0, &[2, 0x6d, 4, 1, 2, 3, 4]);
     assert_eq!(field(&i, K::VendorId, 0).value, V::Integer(0x046d));
     assert_eq!(
@@ -155,6 +158,8 @@ fn equivalent_providers_produce_identical_wire_snapshots() {
 fn failed_appearance_read_uses_the_device_kind_hint() {
     let mut i = Information::default();
     i.connection(true, false);
+    standard(&mut i, 0x2a01, 0, &[0xc4, 3]);
+    assert_eq!(field(&i, K::Kind, 0).value, V::Text("gamepad".into()));
     i.kind_hint(cordial_core::model::link::DeviceKind::Keyboard);
     standard(&mut i, 0x2a01, 0, &[0xc1, 3]);
     standard(&mut i, 0x2a01, 0, &[]);

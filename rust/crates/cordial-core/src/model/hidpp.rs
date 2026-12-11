@@ -23,20 +23,6 @@ impl ProtocolState {
             _ => 0,
         }
     }
-    pub fn valid(self) -> bool {
-        use crate::model::errors::ErrorCode as C;
-        match self {
-            Self::Detected { major, .. } => major != 0,
-            Self::Error { code } => matches!(
-                code,
-                C::HidppTimeout
-                    | C::HidppTransportError
-                    | C::HidppDeviceError
-                    | C::HidppInvalidResponse
-            ),
-            _ => true,
-        }
-    }
 }
 
 /// Stable protocol feature number, independent of each device's feature table.

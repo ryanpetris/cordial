@@ -2,7 +2,6 @@
 use crate::model::settings::SettingValue;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_FIRMWARE: u8 = 2;
 pub const MAX_TEXT: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -40,12 +39,6 @@ impl InfoKey {
         Self::BatteryPercent,
         Self::BatteryCharging,
     ];
-    pub const fn instances(self) -> u8 {
-        match self {
-            Self::Firmware => MAX_FIRMWARE,
-            _ => 1,
-        }
-    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,29 +57,6 @@ impl InfoField {
             value: SettingValue::Null,
             available: false,
             fresh: false,
-        }
-    }
-    pub fn valid(&self) -> bool {
-        use InfoKey::*;
-        use SettingValue as V;
-        if self.instance >= self.key.instances() {
-            return false;
-        }
-        if !self.available {
-            return self.value == V::Null && !self.fresh;
-        }
-        match (&self.key, &self.value) {
-            (BatteryPercent, V::Integer(n)) => (0..=100).contains(n),
-            (VendorId | ProductId | ProductVersion, V::Integer(n)) => (0..=65535).contains(n),
-            (VendorIdNamespace, V::Text(s)) => ["usb", "bluetooth"].contains(&s.as_str()),
-            (BatteryCharging, V::Bool(_)) => true,
-            (Kind, V::Text(s)) => {
-                ["keyboard", "mouse", "keyboard_mouse", "other"].contains(&s.as_str())
-            }
-            (Name | Manufacturer | Model | Serial | Firmware | Hardware | Software, V::Text(s)) => {
-                !s.is_empty() && s.len() <= MAX_TEXT && !s.chars().any(char::is_control)
-            }
-            _ => false,
         }
     }
 }

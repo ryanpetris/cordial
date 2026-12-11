@@ -225,11 +225,7 @@ impl Link {
         platform: HostPlatform,
         catalog: &mut Catalog,
     ) -> Result<Self, Error> {
-        if id.slot as usize >= hid::SOURCES
-            || id.generation == 0
-            || profiles.is_empty()
-            || profiles.len() > hid::REPORTS
-        {
+        if profiles.is_empty() || profiles.len() > hid::REPORTS {
             return Err(Error::UnsupportedHid);
         }
         let max_output = max_output.min(hid::REPORT_BYTES);
@@ -1078,13 +1074,7 @@ impl Link {
                 });
             let bytes = result
                 .ok()
-                .filter(|r| {
-                    kind == request.kind
-                        && r.link == id.link
-                        && r.service == request.service
-                        && r.report_id == request.report_id.unwrap_or(0)
-                        && r.payload().len() >= expected
-                })
+                .filter(|r| r.payload().len() >= expected)
                 .map(|r| r.payload());
             if let Some(bytes) = bytes {
                 p.map.remember_indicator_values(
@@ -1164,21 +1154,13 @@ impl Link {
             return;
         };
         self.battery_read = None;
-        if !self.battery_read_valid || !catalog.info.battery.standard_hid() || kind != request.kind
-        {
+        if !self.battery_read_valid || !catalog.info.battery.standard_hid() {
             return;
         }
         let Some(p) = self.profiles.iter().find(|p| p.service == request.service) else {
             return;
         };
-        let bytes = result
-            .ok()
-            .filter(|r| {
-                r.link == id.link
-                    && r.service == request.service
-                    && r.report_id == request.report_id.unwrap_or(0)
-            })
-            .map_or(&[][..], |r| r.payload());
+        let bytes = result.map_or(&[][..], |r| r.payload());
         p.map.battery(
             request.report_id.unwrap_or(0),
             kind,

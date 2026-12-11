@@ -323,24 +323,19 @@ fn device_info(fields: &[InfoField], records: &[Record]) -> p::DeviceInformation
     info
 }
 
-/// Decodes the HiResWheel capability response, including revision-one geometry.
 fn wheel_info(record: &Record, info: &mut p::DeviceInformation) {
-    let Observed::Text(hex) = &record.observed else {
+    let Observed::Wheel {
+        multiplier,
+        geometry,
+    } = record.observed
+    else {
         return;
     };
-    let bytes: Vec<u8> = hex
-        .as_bytes()
-        .chunks(2)
-        .filter_map(|pair| u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok())
-        .collect();
-    if bytes.len() * 2 != hex.len() || !matches!(bytes.len(), 2 | 4) {
-        return;
-    }
     let wheel = info.wheel.get_or_insert_default();
-    wheel.resolution_multiplier = Some(bytes[0].into());
-    if bytes.len() == 4 {
-        wheel.ratchets_per_rotation = Some(bytes[2].into());
-        wheel.diameter = Some(bytes[3].into());
+    wheel.resolution_multiplier = Some(multiplier.into());
+    if let Some([ratchets, diameter]) = geometry {
+        wheel.ratchets_per_rotation = Some(ratchets.into());
+        wheel.diameter = Some(diameter.into());
     }
 }
 

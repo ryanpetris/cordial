@@ -15,7 +15,7 @@ use crate::{
     hidpp::{Client, Error as ExchangeError},
     settings::{Catalog, MAX_FEATURES, MAX_RECORDS},
 };
-use alloc::{boxed::Box, format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, vec::Vec};
 
 const JOB_MS: u64 = 90_000;
 fn bit(key: Key) -> u32 {

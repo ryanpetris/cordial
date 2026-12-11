@@ -427,7 +427,7 @@ fn explicit_save_updates_metadata_and_disconnect_invalidates_applied_state() {
 }
 
 #[test]
-fn stored_metadata_and_observations_are_validated_without_device_writes() {
+fn restored_preferences_and_observation_validation_leave_device_writes_pending() {
     embassy_futures::block_on(async {
         let mut catalog = Catalog::default();
         let mut store = Store::default();
@@ -482,30 +482,8 @@ fn stored_metadata_and_observations_are_validated_without_device_writes() {
         assert_eq!(store.writes, 1);
 
         let mut restored = Catalog::default();
-        restored.restore_preferences(saved.clone()).unwrap();
-        let mut invalid_bool = saved.clone();
-        invalid_bool[0].value = 2;
-        assert_eq!(
-            restored.restore_preferences(invalid_bool),
-            Err(Error::SettingsUnavailable)
-        );
+        restored.restore_preferences(saved).unwrap();
         assert_eq!(restored.preferences().next().unwrap().value, 1);
-        let mut wrong_range = saved.clone();
-        wrong_range[0].metadata.range = Some(cordial_core::compact::Range {
-            min: 1,
-            max: 2,
-            step: 1,
-        });
-        assert_eq!(
-            restored.restore_preferences(wrong_range),
-            Err(Error::SettingsUnavailable)
-        );
-        let mut invalid = saved;
-        invalid[0].metadata.key = SettingKey::WheelInfo;
-        assert_eq!(
-            restored.restore_preferences(invalid),
-            Err(Error::SettingsUnavailable)
-        );
         assert_eq!(
             restored.preferences().next().unwrap().metadata.key,
             SettingKey::BacklightEnabled
@@ -521,22 +499,5 @@ fn stored_metadata_and_observations_are_validated_without_device_writes() {
                 .await,
             Err(Error::SettingsUnavailable)
         );
-        let mut incompatible = setting();
-        incompatible.metadata.scope = SettingScope::CurrentHost;
-        let mut fresh = Catalog::default();
-        fresh.connection(true, false);
-        fresh.replace_discovery(vec![incompatible], vec![]).unwrap();
-        let writes = store.writes;
-        assert_eq!(
-            fresh
-                .set(
-                    SettingKey::BacklightEnabled,
-                    SettingValue::Bool(true),
-                    &mut store
-                )
-                .await,
-            Err(Error::UnsupportedSetting)
-        );
-        assert_eq!(store.writes, writes);
     });
 }

@@ -664,11 +664,12 @@ fn display_name(bytes: &[u8]) -> Result<Box<str>, Error> {
     Ok(name.into_boxed_str())
 }
 fn prompt_number(number: u32) -> Result<Box<str>, Error> {
+    if number > 999_999 {
+        return Err(Error::AuthenticationFailed);
+    }
     use core::fmt::Write;
     let mut text = alloc::string::String::new();
-    let length = (number.checked_ilog10().unwrap_or(0) as usize + 1).max(6);
-    text.try_reserve_exact(length)
-        .map_err(|_| Error::Capacity)?;
+    text.try_reserve_exact(6).map_err(|_| Error::Capacity)?;
     write!(&mut text, "{number:06}").map_err(|_| Error::Capacity)?;
     Ok(text.into_boxed_str())
 }

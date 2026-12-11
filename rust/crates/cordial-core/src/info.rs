@@ -72,9 +72,6 @@ impl Information {
             fresh: value != V::Null,
             value,
         };
-        if !field.valid() {
-            return;
-        }
         let fields = if vendor {
             &mut self.vendor
         } else {

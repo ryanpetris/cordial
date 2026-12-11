@@ -282,9 +282,6 @@ impl Forwarder {
         self.mapped_input(source, input)
     }
     fn mapped_input(&mut self, source: usize, mut input: Input) -> Result<(), Error> {
-        if source >= SOURCES {
-            return Err(Error::Invalid);
-        }
         if input
             .position
             .iter()

@@ -14,23 +14,6 @@ fn require(condition: bool) -> Result<(), Error> {
         Err(Error::HidppInvalidResponse)
     }
 }
-fn bytes(c: &mut Catalog, key: Key, f: Feature, p: &[u8], now: u64) -> Result<(), Error> {
-    const HEX: &[u8] = b"0123456789abcdef";
-    let mut s = String::with_capacity(2 * p.len());
-    for b in p {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 15) as usize] as char);
-    }
-    publish(
-        c,
-        metadata(key, f),
-        false,
-        Some(Observed::Text(s.into())),
-        now,
-        ObservationSource::Read,
-    )
-}
-
 impl Engine {
     fn publish_platform(
         &self,
@@ -734,9 +717,20 @@ impl Engine {
             }
             Handler::Hires => {
                 if self.stage == Stage::Initial {
-                    let length = if f.version.0 == 0 { 2 } else { 4 };
+                    let has_geometry = f.version.0 != 0;
+                    let length = if has_geometry { 4 } else { 2 };
                     require(p.len() >= length && p[0] != 0)?;
-                    bytes(c, Key::WheelInfo, f, &p[..length], now)?;
+                    publish(
+                        c,
+                        metadata(Key::WheelInfo, f),
+                        false,
+                        Some(Observed::Wheel {
+                            multiplier: p[0],
+                            geometry: has_geometry.then(|| [p[2], p[3]]),
+                        }),
+                        now,
+                        read,
+                    )?;
                     if p[1] & 8 == 0 {
                         unsupported(c, Key::WheelInvert);
                         return Ok(true);

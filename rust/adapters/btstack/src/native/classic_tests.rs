@@ -1063,6 +1063,12 @@ fn callback_regressions() {
                     .reply(id(i), PromptMethod::ConfirmPasskey, false, None, core),
                 Ok(())
             );
+            request[8..12].copy_from_slice(&1_000_000u32.to_le_bytes());
+            r.classic_hci(&request, core);
+            assert!(r.classic.pop().is_none());
+            let l = r.classic.links[i].as_ref().unwrap();
+            assert_eq!(l.error, Some(Error::AuthenticationFailed));
+            assert!(l.closing.is_some());
             r.classic.finish(i, core);
             assert_eq!(r.classic.pin, [0; 17]);
         }

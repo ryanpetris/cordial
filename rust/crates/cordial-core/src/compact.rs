@@ -153,6 +153,10 @@ pub enum Observed {
     Missing,
     Number(u16),
     Text(Rc<str>),
+    Wheel {
+        multiplier: u8,
+        geometry: Option<[u8; 2]>,
+    },
 }
 impl Observed {
     pub fn from_wire(key: SettingKey, value: &SettingValue) -> Result<Self, Error> {
@@ -171,7 +175,7 @@ impl Observed {
     }
     pub fn wire(&self, key: SettingKey) -> SettingValue {
         match self {
-            Self::Missing => SettingValue::Null,
+            Self::Missing | Self::Wheel { .. } => SettingValue::Null,
             Self::Number(value) => scalar(key, *value),
             Self::Text(text) => SettingValue::Text(text.to_string()),
         }

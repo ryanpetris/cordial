@@ -3290,23 +3290,7 @@ impl Application {
                     return None;
                 }
                 let pair = self.pair.as_ref().unwrap();
-                let numeric = matches!(
-                    method,
-                    PromptMethod::ConfirmPasskey | PromptMethod::DisplayPasskey
-                );
-                let valid = if numeric {
-                    value
-                        .as_ref()
-                        .is_some_and(|v| v.len() == 6 && v.bytes().all(|b| b.is_ascii_digit()))
-                } else {
-                    !value.as_ref().is_some_and(|v| {
-                        v.len() > 16 || !v.bytes().all(|b| (0x20..=0x7e).contains(&b))
-                    })
-                };
-                if now >= pair.deadline
-                    || pair.prompt.as_ref().is_some_and(|p| !p.answered)
-                    || !valid
-                {
+                if now >= pair.deadline || pair.prompt.as_ref().is_some_and(|p| !p.answered) {
                     self.stop_pairing(Error::AuthenticationFailed, radio);
                     return None;
                 }

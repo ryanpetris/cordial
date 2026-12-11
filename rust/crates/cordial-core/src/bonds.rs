@@ -62,14 +62,14 @@ impl Security {
     }
     fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
         let v = Self {
-            flags: r.u8()?,
-            key_size: r.u8()?,
-            ediv: r.u16()?,
-            rand: r.take(8)?.try_into().unwrap(),
-            ltk: r.take(16)?.try_into().unwrap(),
-            irk: r.take(16)?.try_into().unwrap(),
-            csrk: r.take(16)?.try_into().unwrap(),
-            counter: u32::from_le_bytes(r.take(4)?.try_into().unwrap()),
+            flags: r.u8(),
+            key_size: r.u8(),
+            ediv: r.u16(),
+            rand: r.take(),
+            ltk: r.take(),
+            irk: r.take(),
+            csrk: r.take(),
+            counter: u32::from_le_bytes(r.take()),
         };
         if !v.valid() {
             return Err(Error::Corrupt);
@@ -161,24 +161,19 @@ impl Bond {
     /// The bond in the binary form native adapters exchange.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(bytes);
-        let owner = r.u64()?;
-        let identity = r.peer()?;
-        let complete = match r.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(Error::Corrupt),
-        };
+        let owner = r.u64();
+        let identity = r.peer();
+        let complete = r.u8() != 0;
         let keys = match identity.transport {
             Transport::Classic => Keys::Classic {
-                key: r.take(16)?.try_into().unwrap(),
-                kind: r.u8()?,
+                key: r.take(),
+                kind: r.u8(),
             },
             Transport::Ble => Keys::Ble {
                 local: Security::read(&mut r)?,
                 peer: Security::read(&mut r)?,
             },
         };
-        r.finish()?;
         Ok(Self {
             owner,
             identity,

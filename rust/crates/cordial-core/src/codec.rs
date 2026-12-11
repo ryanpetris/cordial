@@ -1,6 +1,6 @@
 //! Byte helpers of the binary bond form native adapters exchange.
+use crate::devices::Peer;
 use crate::model::identifiers::Transport;
-use crate::{devices::Peer, storage::Error};
 use alloc::vec::Vec;
 
 pub struct Reader<'a>(&'a [u8]);
@@ -8,43 +8,31 @@ impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         Self(bytes)
     }
-    pub fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let (head, tail) = self.0.split_at_checked(n).ok_or(Error::Corrupt)?;
+    pub fn take<const N: usize>(&mut self) -> [u8; N] {
+        let (head, tail) = self.0.split_first_chunk().unwrap();
         self.0 = tail;
-        Ok(head)
+        *head
     }
-    pub fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
+    pub fn u8(&mut self) -> u8 {
+        self.take::<1>()[0]
     }
-    pub fn u16(&mut self) -> Result<u16, Error> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    pub fn u16(&mut self) -> u16 {
+        u16::from_le_bytes(self.take())
     }
-    pub fn u64(&mut self) -> Result<u64, Error> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    pub fn u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.take())
     }
-    pub fn finish(self) -> Result<(), Error> {
-        if self.0.is_empty() {
-            Ok(())
+    pub fn peer(&mut self) -> Peer {
+        let transport = if self.u8() == 1 {
+            Transport::Classic
         } else {
-            Err(Error::Corrupt)
-        }
-    }
-    pub fn peer(&mut self) -> Result<Peer, Error> {
-        let transport = match self.u8()? {
-            1 => Transport::Classic,
-            2 => Transport::Ble,
-            _ => return Err(Error::Corrupt),
+            Transport::Ble
         };
-        let random = match self.u8()? {
-            0 => false,
-            1 if transport == Transport::Ble => true,
-            _ => return Err(Error::Corrupt),
-        };
-        Ok(Peer {
+        Peer {
             transport,
-            random,
-            address: self.take(6)?.try_into().unwrap(),
-        })
+            random: self.u8() != 0,
+            address: self.take(),
+        }
     }
 }
 pub fn peer(bytes: &mut Vec<u8>, peer: Peer) {

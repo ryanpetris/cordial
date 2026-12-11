@@ -1,4 +1,4 @@
-use crate::compact::{FeatureEntry, Observed, Preference, Record, number, scalar};
+use crate::compact::{FeatureEntry, Observed, Preference, Record, number};
 use crate::model::errors::ErrorCode;
 use crate::model::{
     hidpp::Feature,
@@ -124,15 +124,6 @@ impl Catalog {
             .try_reserve_exact(saved.len())
             .map_err(|_| Error::Resource)?;
         for pref in saved {
-            if records
-                .iter()
-                .any(|r: &Record| r.metadata.key == pref.metadata.key)
-            {
-                return Err(Error::InvalidValue);
-            }
-            if !pref.valid() {
-                return Err(Error::SettingsUnavailable);
-            }
             let mut record = Record::new(pref.metadata.clone(), true);
             record.available = false;
             record.preference = Some(Rc::new(pref));
@@ -150,21 +141,8 @@ impl Catalog {
         mut records: Vec<Record>,
         features: Vec<Feature>,
     ) -> Result<(), Error> {
-        if records.len() > MAX_RECORDS
-            || features.len() > MAX_FEATURES
-            || records.iter().any(|r| {
-                r.metadata.choices.len() > MAX_CHOICES
-                    || matches!(&r.observed, Observed::Text(s) if s.len() > MAX_TEXT_BYTES)
-            })
-        {
+        if features.len() > MAX_FEATURES {
             return Err(Error::Limit);
-        }
-        if features
-            .iter()
-            .enumerate()
-            .any(|(i, f)| usize::from(f.index.0) != i)
-        {
-            return Err(Error::InvalidValue);
         }
         let mut compact = Vec::new();
         compact
@@ -176,14 +154,6 @@ impl Catalog {
             flags: f.flags,
         }));
         let features = compact;
-        for (i, record) in records.iter().enumerate() {
-            if records[..i]
-                .iter()
-                .any(|r| r.metadata.key == record.metadata.key)
-            {
-                return Err(Error::InvalidValue);
-            }
-        }
         let missing = self
             .records
             .iter()
@@ -303,9 +273,6 @@ impl Catalog {
             metadata: record.metadata.clone(),
             value,
         };
-        if !candidate.metadata.wire().valid(&scalar(key, value)) {
-            return Err(Error::UnsupportedSetting);
-        }
         let unchanged = record.preference.as_deref() == Some(&candidate);
         if !unchanged && record.preference.is_none() && self.preferences().count() >= MAX_SAVED {
             return Err(Error::Limit);
@@ -393,14 +360,13 @@ impl Catalog {
                         return Err(Error::NotFound);
                     }
                     let value = number(change.key, value)?;
-                    let candidate = Preference {
-                        metadata: record.metadata.clone(),
-                        value,
-                    };
-                    if !candidate.valid() {
+                    if !record.metadata.accepts(value) {
                         return Err(Error::InvalidValue);
                     }
-                    Some(Rc::new(candidate))
+                    Some(Rc::new(Preference {
+                        metadata: record.metadata.clone(),
+                        value,
+                    }))
                 }
             };
             updates.push((index, preference));

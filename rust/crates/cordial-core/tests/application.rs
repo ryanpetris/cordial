@@ -1433,60 +1433,58 @@ fn settings_are_saved_and_forgotten_while_disconnected() {
 }
 
 #[test]
-fn read_only_values_are_information_and_wheel_capabilities_are_decoded() {
-    use cordial_core::model::settings::*;
+fn read_only_values_and_wheel_capabilities_are_reported_as_information() {
+    use cordial_core::compact::{Observed, Record};
     let mut t = Test::new(true);
-    let record = |key, kind, observed| {
-        cordial_core::compact::Record::from_wire(&Setting {
-            key,
-            kind,
-            writable: false,
-            feature: FeatureId::HIRES_WHEEL,
-            feature_version: FeatureRevision(1),
-            scope: SettingScope::Device,
-            choices: vec![],
-            min: None,
-            max: None,
-            step: None,
-            managed: false,
-            desired: SettingValue::Null,
-            observed,
-            fresh: true,
-            observed_at_ms: Some(1),
-            observation_source: Some(ObservationSource::Read),
-            state: SettingState::Unmanaged,
-            error: None,
-        })
-        .unwrap()
+    let record = |key, feature, revision, observed| {
+        let mut record = Record::new(
+            Metadata {
+                key,
+                feature,
+                revision: FeatureRevision(revision),
+                scope: SettingScope::Device,
+                choices: Box::new([]),
+                range: None,
+            },
+            false,
+        );
+        record.observed = observed;
+        record
     };
     connect_saved(&mut t, descriptor());
     t.poll();
-    t.live(SAVED)
-        .catalog
-        .replace_discovery(
-            vec![
-                record(
-                    SettingKey::WheelInfo,
-                    SettingType::Text,
-                    SettingValue::Text("080c1832".into()),
-                ),
-                record(
-                    SettingKey::BacklightCurrentLevel,
-                    SettingType::Integer,
-                    SettingValue::Integer(3),
-                ),
-            ],
-            vec![],
-        )
-        .unwrap();
-    assert!(t.settings(SAVED).is_empty());
-    let d = t.device(SAVED);
-    let info = d.information.unwrap();
-    let wheel = info.wheel.unwrap();
-    assert_eq!(wheel.resolution_multiplier, Some(8));
-    assert_eq!(wheel.ratchets_per_rotation, Some(0x18));
-    assert_eq!(wheel.diameter, Some(0x32));
-    assert_eq!(info.backlight.unwrap().current_brightness, Some(3));
+    for geometry in [None, Some([0x18, 0x32])] {
+        t.live(SAVED)
+            .catalog
+            .replace_discovery(
+                vec![
+                    record(
+                        SettingKey::WheelInfo,
+                        FeatureId::HIRES_WHEEL,
+                        u8::from(geometry.is_some()),
+                        Observed::Wheel {
+                            multiplier: 8,
+                            geometry,
+                        },
+                    ),
+                    record(
+                        SettingKey::BacklightCurrentLevel,
+                        FeatureId::BACKLIGHT,
+                        1,
+                        Observed::Number(3),
+                    ),
+                ],
+                vec![],
+            )
+            .unwrap();
+        assert!(t.settings(SAVED).is_empty());
+        let info = t.device(SAVED).information.unwrap();
+        let wheel = info.wheel.unwrap();
+        assert_eq!(wheel.resolution_multiplier, Some(8));
+        assert_eq!(wheel.ratchets_per_rotation, geometry.map(|g| g[0].into()));
+        assert_eq!(wheel.diameter, geometry.map(|g| g[1].into()));
+        assert_eq!(info.backlight.unwrap().current_brightness, Some(3));
+    }
 }
 
 #[test]

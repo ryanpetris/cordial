@@ -475,9 +475,6 @@ impl<S: RecordStore> crate::settings::PreferenceStore for Preferences<'_, S> {
         &mut self,
         preference: &crate::compact::Preference,
     ) -> Result<(), crate::settings::Error> {
-        if !preference.valid() {
-            return Err(crate::settings::Error::InvalidValue);
-        }
         let mut values = self.load_all().await.map_err(preference_error)?;
         if let Some(old) = values
             .iter_mut()
@@ -501,9 +498,6 @@ impl<S: RecordStore> crate::settings::PreferenceStore for Preferences<'_, S> {
         &mut self,
         values: &[crate::compact::Preference],
     ) -> Result<(), crate::settings::Error> {
-        if values.iter().any(|p| !p.valid()) {
-            return Err(crate::settings::Error::InvalidValue);
-        }
         let current = self.load_all().await.map_err(preference_error)?;
         let added = values
             .iter()

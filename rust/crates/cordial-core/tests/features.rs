@@ -7,7 +7,7 @@ use cordial_core::model::{
     },
 };
 use cordial_core::{
-    compact::{Preference, Record},
+    compact::{Observed, Preference, Record},
     features::Engine,
     hid::HIDPP_LONG,
     hidpp::{Client, TIMEOUT_MS},
@@ -22,10 +22,12 @@ struct Store {
 }
 impl PreferenceStore for Store {
     async fn replace(&mut self, values: &[Preference]) -> Result<(), StoreError> {
+        assert!(values.iter().all(Preference::valid));
         self.saved = values.to_vec();
         Ok(())
     }
     async fn save(&mut self, p: &Preference) -> Result<(), StoreError> {
+        assert!(p.valid());
         self.writes += 1;
         self.saved.retain(|v| v.metadata.key != p.metadata.key);
         self.saved.push(p.clone());
@@ -284,7 +286,7 @@ impl Peer {
                 }
                 write = true;
             }
-            (0x2121, 0) => p[..4].copy_from_slice(&[8, 12, 0, 0]),
+            (0x2121, 0) => p[..4].copy_from_slice(&[8, 12, 24, 50]),
             (0x2121, 1) => p[0] = self.hires,
             (0x2121, 2) => {
                 self.hires = a[0];
@@ -493,6 +495,13 @@ fn setters_preserve_unmanaged_fields_and_read_back_all_requested_values() {
     let mut d = Device::new(Peer::default(), true);
     d.run();
     assert!(d.peer.writes.is_empty());
+    assert_eq!(
+        d.get(K::WheelInfo).observed,
+        Observed::Wheel {
+            multiplier: 8,
+            geometry: Some([24, 50]),
+        }
+    );
     for (key, value) in [
         (K::PointerDpi0, V::Integer(1600)),
         (K::PointerDpi1, V::Integer(400)),
