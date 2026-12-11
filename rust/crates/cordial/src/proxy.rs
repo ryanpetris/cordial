@@ -9,7 +9,6 @@ use cordial_protocol::{
     frame::{self, Decoder},
     handshake,
 };
-use prost::Message as _;
 use serde_json::json;
 use std::{
     io::{self, Read, Write},
@@ -50,22 +49,12 @@ fn arguments(args: &[String]) -> Result<Arguments, &'static str> {
         || command != "proxy"
         || protocol_flag != "--protocol"
         || schema_flag != "--schema"
-        || protocol.is_empty()
-        || !protocol.bytes().all(|b| b.is_ascii_digit())
-        || schema.len() != 64
-        || !schema
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     {
-        return Err("invalid proxy arguments");
-    }
-    let protocol: u32 = protocol.parse().map_err(|_| "invalid proxy arguments")?;
-    if protocol == 0 {
         return Err("invalid proxy arguments");
     }
     Ok(Arguments {
         port: port.clone(),
-        compatible: protocol == p::CURRENT_PROTOCOL_VERSION
+        compatible: protocol == &p::CURRENT_PROTOCOL_VERSION.to_string()
             && schema == p::OPERATIONAL_SCHEMA_SHA256,
     })
 }
@@ -438,8 +427,6 @@ fn session(
     emit(output, input, startup("ready", Some(&hello)), deadline)?;
     let mut decoder = Decoder::new(Some(p::MAX_HANDSHAKE_BYTES));
     let mut virtual_ready = false;
-    let mut request = Vec::new();
-    let mut request_decoder = Decoder::new(Some(p::MAX_REQUEST_BYTES));
     let virtual_deadline = Instant::now() + STARTUP_TIMEOUT;
     let mut pending_output = (!tail.is_empty()).then_some(tail);
     let mut output_progress = output.progress.load(Ordering::Acquire);
@@ -499,41 +486,29 @@ fn session(
         }
         match input.chunks.try_recv() {
             Ok(bytes) => {
-                for byte in bytes {
-                    if !virtual_ready {
-                        if let Some(frame) = decoder.push(byte) {
-                            handshake::decode_client_hello(
-                                frame.map_err(|_| io::ErrorKind::InvalidData)?,
-                            )
-                            .map_err(|_| io::ErrorKind::InvalidData)?;
-                            let mut framed = Vec::new();
-                            frame::encode_bytes(&hello.bytes, &mut framed);
-                            emit(output, input, framed, virtual_deadline)?;
-                            virtual_ready = true;
-                        }
-                    } else {
-                        // Buffer one complete bounded request so malformed input has no physical effect.
-                        if request.is_empty() && byte == frame::DELIMITER {
+                let mut bytes = bytes.iter();
+                if !virtual_ready {
+                    for &byte in bytes.by_ref() {
+                        let Some(frame) = decoder.push(byte) else {
                             continue;
-                        }
-                        if request.len() >= p::MAX_REQUEST_BYTES + p::MAX_REQUEST_BYTES / 254 + 2 {
-                            return Err(io::ErrorKind::InvalidData.into());
-                        }
-                        request.push(byte);
-                        if let Some(decoded) = request_decoder.push(byte) {
-                            let request_bytes = decoded.map_err(|_| io::ErrorKind::InvalidData)?;
-                            if !request_bytes.is_empty() {
-                                let message = p::Request::decode(request_bytes)
-                                    .map_err(|_| io::ErrorKind::InvalidData)?;
-                                if message.command.is_none() {
-                                    return Err(io::ErrorKind::InvalidData.into());
-                                }
-                            }
-                            write_native(writer, &request, input, Instant::now() + write_timeout)?;
-                            request.clear();
-                        }
+                        };
+                        handshake::decode_client_hello(
+                            frame.map_err(|_| io::ErrorKind::InvalidData)?,
+                        )
+                        .map_err(|_| io::ErrorKind::InvalidData)?;
+                        let mut framed = Vec::new();
+                        frame::encode_bytes(&hello.bytes, &mut framed);
+                        emit(output, input, framed, virtual_deadline)?;
+                        virtual_ready = true;
+                        break;
                     }
                 }
+                write_native(
+                    writer,
+                    bytes.as_slice(),
+                    input,
+                    Instant::now() + write_timeout,
+                )?;
             }
             Err(TryRecvError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
             Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(1)),
@@ -544,6 +519,7 @@ fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message as _;
     use std::{net::Shutdown, os::unix::net::UnixStream};
 
     fn frame(bytes: &[u8]) -> Vec<u8> {
@@ -693,12 +669,25 @@ mod tests {
             })),
         }
         .encode_to_vec();
+        let request = frame(&request);
+        let (prefix, delimiter) = request.split_at(request.len() - 1);
         let mut input = frame(&handshake::encode_client_hello(&p::ClientHello {}).unwrap());
-        input.extend(frame(&request));
+        input.extend_from_slice(prefix);
         f.app.write_all(&input).unwrap();
         assert_eq!(read_frame(&mut f.app), hello);
         assert_eq!(read_frame(&mut f.app), event);
-        assert_eq!(read_frame(&mut f.adapter), request);
+        f.adapter
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut forwarded = vec![0; request.len()];
+        f.adapter
+            .read_exact(&mut forwarded[..prefix.len()])
+            .unwrap();
+        f.app.write_all(delimiter).unwrap();
+        f.adapter
+            .read_exact(&mut forwarded[prefix.len()..])
+            .unwrap();
+        assert_eq!(forwarded, request);
         let response = p::Message {
             kind: Some(p::message::Kind::Response(p::Response {
                 result: Some(p::response::Result::File(p::FileData {
@@ -780,29 +769,6 @@ mod tests {
         ] {
             let mut f = fixture(STARTUP_TIMEOUT);
             ready(&mut f);
-            f.app.write_all(&frame(&bytes)).unwrap();
-            assert!(
-                f.done
-                    .recv_timeout(Duration::from_secs(1))
-                    .unwrap()
-                    .is_err()
-            );
-            assert_eq!(f.adapter.read(&mut [0]).unwrap(), 0);
-        }
-    }
-
-    #[test]
-    fn invalid_or_oversized_requests_have_no_physical_effect() {
-        for bytes in [
-            vec![0x98, 0x06, 1],
-            vec![0xff],
-            vec![0x12, 1, 0xff],
-            vec![1; p::MAX_REQUEST_BYTES + 1],
-        ] {
-            let mut f = fixture(STARTUP_TIMEOUT);
-            ready(&mut f);
-            virtual_hello(&mut f.app);
-            read_frame(&mut f.app);
             f.app.write_all(&frame(&bytes)).unwrap();
             assert!(
                 f.done

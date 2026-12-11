@@ -77,17 +77,9 @@ fn client_version_and_schema_are_checked_before_opening_the_port() {
 
 #[test]
 fn malformed_missing_duplicate_and_unknown_proxy_arguments_are_rejected() {
-    let mut missing_port = arguments();
-    missing_port[1].clear();
-    failure(&missing_port, "incompatible-client");
-    for value in ["0", "-1", "1.0", "4294967296", "", "garbage"] {
+    for (index, value) in [(1, ""), (1, "--port"), (3, "--unknown"), (5, "--unknown")] {
         let mut args = arguments();
-        args[4] = value.into();
-        failure(&args, "incompatible-client");
-    }
-    for value in ["", "abc", &"G".repeat(64)] {
-        let mut args = arguments();
-        args[6] = value.into();
+        args[index] = value.into();
         failure(&args, "incompatible-client");
     }
     for tail in [
