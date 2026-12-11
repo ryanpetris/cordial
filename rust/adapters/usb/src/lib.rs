@@ -508,12 +508,6 @@ impl<'d, D: Driver<'d>> Usb<'d, D> {
         config.supports_remote_wakeup = true;
         buffers.serial_number.bytes[..16].copy_from_slice(serial.as_bytes());
         buffers.serial_number.bytes[16..].copy_from_slice(configuration::VIAL_SERIAL_SUFFIX);
-        // A malformed startup allocation must still expose the management port.
-        let topology = if topology.fits(io.budget) {
-            topology
-        } else {
-            Topology::default()
-        };
         io.set_topology(topology);
         io.control
             .lock(|state| *state.borrow_mut() = serial::ControlState::new());

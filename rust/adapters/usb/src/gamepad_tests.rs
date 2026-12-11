@@ -1907,7 +1907,7 @@ fn raw_axis_reports_preserve_declarations_when_samples_are_null() {
 }
 
 #[test]
-fn platform_allocations_and_serial_recovery_match_actual_builder_costs() {
+fn platform_allocations_match_actual_builder_costs() {
     use cordial_core::usb::{Demand, allocate};
     for budget in [crate::Budget::PICO, crate::Budget::ESP] {
         for desktop in [false, true] {
@@ -1959,31 +1959,4 @@ fn platform_allocations_and_serial_recovery_match_actual_builder_costs() {
             }
         }
     }
-    let host = Host::default();
-    let io = crate::Io::with_budget(crate::Budget::ESP);
-    let mut buffers = crate::Buffers::new(&io);
-    let invalid = crate::Topology {
-        desktop: true,
-        interfaces: 3,
-        gamepads: cordial_core::outputs::Plan {
-            hid_gamepads: 4,
-            xinput_gamepads: 4,
-        },
-    };
-    let mut usb = crate::Usb::new(
-        MockDriver::new(&host),
-        "0000000000000000",
-        "Test adapter",
-        invalid,
-        &io,
-        &mut buffers,
-    );
-    let mut running = pin!(usb.device.run());
-    let bytes = exchange(&host, running.as_mut(), [0x80, 6, 0, 2, 0, 0, 0xff, 0xff]);
-    assert_eq!(io.topology(), crate::Topology::default());
-    assert_eq!(bytes[4], 2);
-    assert_eq!(
-        bytes.len(),
-        usize::from(crate::Topology::default().cost().config_bytes)
-    );
 }
