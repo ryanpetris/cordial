@@ -2,7 +2,7 @@ use super::*;
 use alloc::vec;
 use cordial_core::{
     bluetooth::{Descriptor, Event as AppEvent, InputReport, Layout, ReportMap, ReportType},
-    devices::{ACTIVE_CONNECTIONS, CLASSIC_CONNECTIONS},
+    devices::CLASSIC_CONNECTIONS,
     link::{LinkId, ServiceId, WriteId},
 };
 
@@ -201,9 +201,6 @@ impl Classic {
         layout: Option<&Layout>,
         core: &Core,
     ) -> Result<usize, Error> {
-        if id.is_some_and(|id| id.generation == 0 || usize::from(id.slot) >= ACTIVE_CONNECTIONS) {
-            return Err(Error::InvalidArgs);
-        }
         if pairing && self.links.iter().flatten().any(|l| l.pairing) {
             return Err(Error::Capacity);
         }
@@ -218,7 +215,7 @@ impl Classic {
         let mut cached = None;
         let mut descriptors = Vec::new();
         let mut numbered = false;
-        if let Some(l) = layout.filter(|l| !pairing && l.valid(Transport::Classic)) {
+        if let Some(l) = layout.filter(|_| !pairing) {
             let data = &l.maps[0].0;
             match Descriptor::from_slice(ServiceId(0), data) {
                 Ok(descriptor) => {
@@ -388,8 +385,8 @@ impl Classic {
                 sys::gap_set_bondable_mode(0);
             }
             // Explicit pairing rejects saved peers before opening, so only this attempt owns its new key.
-            if !l.adopted && forget(l.peer).is_err() {
-                l.error = Some(Error::StorageFailed);
+            if !l.adopted {
+                forget(l.peer);
             }
         }
     }
@@ -555,11 +552,7 @@ impl Classic {
             match method {
                 PromptMethod::EnterPin => {
                     if accept {
-                        let v = value
-                            .filter(|v| {
-                                !v.is_empty() && v.len() <= 16 && !v.as_bytes().contains(&0)
-                            })
-                            .ok_or(Error::InvalidArgs)?;
+                        let v = value.unwrap();
                         if self.pin_pending {
                             self.fail(i, Error::ConnectionFailed, core);
                             return Err(Error::ConnectionFailed);
@@ -580,13 +573,7 @@ impl Classic {
                 }
                 PromptMethod::EnterPasskey => {
                     if accept {
-                        let v = value
-                            .filter(|v| v.len() == 6 && v.bytes().all(|b| b.is_ascii_digit()))
-                            .ok_or(Error::InvalidArgs)?;
-                        sys::gap_ssp_passkey_response(
-                            address,
-                            v.parse().map_err(|_| Error::InvalidArgs)?,
-                        );
+                        sys::gap_ssp_passkey_response(address, value.unwrap().parse().unwrap());
                     } else {
                         sys::gap_ssp_passkey_negative(address);
                     }
@@ -894,14 +881,9 @@ pub(super) fn bonds() -> Result<Vec<Peer>, Error> {
     }
     Ok(peers)
 }
-pub(super) fn forget(mut peer: Peer) -> Result<(), Error> {
+pub(super) fn forget(mut peer: Peer) {
     unsafe {
         sys::gap_drop_link_key_for_bd_addr(peer.address.as_mut_ptr());
-    }
-    if has_key(peer) {
-        Err(Error::StorageFailed)
-    } else {
-        Ok(())
     }
 }
 fn handshake(code: u8) -> Result<(), Error> {

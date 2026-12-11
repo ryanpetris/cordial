@@ -1717,7 +1717,7 @@ fn service_changed_received_while_closing_retires_the_cache() {
 }
 
 #[test]
-fn cache_notices_after_radio_failure_keep_the_peer_and_confirmation() {
+fn native_cache_notices_while_closing_keep_the_peer_and_confirmation() {
     for watched in [true, false] {
         let (mut b, state) = setup(true);
         state.borrow_mut().change_properties = Some(0x20);
@@ -1725,22 +1725,20 @@ fn cache_notices_after_radio_failure_keep_the_peer_and_confirmation() {
         b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
         assert_connected(&drain(&mut b), None);
         let token = state.borrow().token;
-        state.borrow_mut().events.extend([
-            Raw::Failed(Error::ConnectionFailed),
-            if watched {
-                Raw::CacheChanged {
-                    token,
-                    revision: 3,
-                    peer: PEER,
-                    handle: CHANGE,
-                }
-            } else {
-                Raw::CacheCandidate {
-                    peer: PEER,
-                    handle: Some(CHANGE),
-                }
-            },
-        ]);
+        b.disconnect(LINK);
+        state.borrow_mut().events.push_front(if watched {
+            Raw::CacheChanged {
+                token,
+                revision: 3,
+                peer: PEER,
+                handle: CHANGE,
+            }
+        } else {
+            Raw::CacheCandidate {
+                peer: PEER,
+                handle: Some(CHANGE),
+            }
+        });
         let expected = if watched {
             CacheChange::Confirmed
         } else {
@@ -1749,7 +1747,6 @@ fn cache_notices_after_radio_failure_keep_the_peer_and_confirmation() {
         assert!(matches!(
             drain(&mut b).as_slice(),
             [
-                Event::Failed(Error::ConnectionFailed),
                 Event::PeerCacheChange {
                     peer: PEER,
                     change
@@ -2460,50 +2457,16 @@ fn host_report_reference_failure_ends_discovery() {
 }
 
 #[test]
-fn unusable_saved_layouts_use_full_discovery() {
-    let table = layout().table.unwrap();
-    let edit = |keep: fn(u32) -> bool, change_properties: bool| {
-        let rows = table
-            .rows()
-            .iter()
-            .filter_map(|row| {
-                let (handle, _, _, _) = row.stored_parts();
-                if !keep(handle) {
-                    return None;
-                }
-                if change_properties && handle == 14 {
-                    return Some(Attribute::characteristic(14, 2, 15, 0x2a4du16.into()).unwrap());
-                }
-                Some(*row)
-            })
-            .collect();
-        Layout {
-            table: Some(Table::new(rows).unwrap()),
-            ..layout()
-        }
+fn an_unsupported_saved_report_map_uses_full_discovery() {
+    let saved = Layout {
+        maps: vec![ReportMap(vec![0xc0]); 2],
+        ..layout()
     };
-    for invalid in [
-        edit(|h| h != 57, false),
-        edit(|h| !matches!(h, 14..=17 | 54..=57), false),
-        edit(|_| true, true),
-        Layout {
-            table: None,
-            ..layout()
-        },
-        Layout {
-            maps: vec![ReportMap(MAP.to_vec())],
-            ..layout()
-        },
-        Layout {
-            maps: vec![ReportMap(vec![0xc0]); 2],
-            ..layout()
-        },
-    ] {
-        let (mut b, state) = setup(true);
-        b.connect(LINK, PEER.into(), false, Some(&invalid)).unwrap();
-        assert_connected(&drain(&mut b), Some(&layout()));
-        assert_eq!(state.borrow().gatt, DISCOVERY);
-    }
+    assert!(saved.valid(Transport::Ble));
+    let (mut b, state) = setup(true);
+    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
+    assert_connected(&drain(&mut b), Some(&layout()));
+    assert_eq!(state.borrow().gatt, DISCOVERY);
 }
 
 #[test]

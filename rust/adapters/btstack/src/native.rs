@@ -74,7 +74,6 @@ pub struct State {
 pub struct Host {
     state: &'static State,
 }
-type LostChange = (Binding, Option<u16>);
 struct Core {
     inner: RefCell<Radio>,
     packets: RefCell<VecDeque<Packet>>,
@@ -89,7 +88,6 @@ struct Core {
     bindings: [Cell<Binding>; BLE_CONNECTIONS],
     fences: [Cell<ChangeFence>; BLE_CONNECTIONS],
     request_revisions: [Cell<u32>; BLE_CONNECTIONS],
-    lost_changes: [Cell<Option<LostChange>>; BLE_CONNECTIONS],
     waits: [Cell<SecurityWait>; BLE_CONNECTIONS],
     overflow: [Cell<bool>; BLE_CONNECTIONS],
     att_fragments: [Cell<bool>; BLE_CONNECTIONS],
@@ -376,7 +374,6 @@ impl State {
                 bindings: core::array::from_fn(|_| Cell::new(Binding::EMPTY)),
                 fences: core::array::from_fn(|_| Cell::new(ChangeFence::default())),
                 request_revisions: core::array::from_fn(|_| Cell::new(0)),
-                lost_changes: core::array::from_fn(|_| Cell::new(None)),
                 waits: core::array::from_fn(|_| Cell::new(SecurityWait::EMPTY)),
                 overflow: core::array::from_fn(|_| Cell::new(false)),
                 att_fragments: core::array::from_fn(|_| Cell::new(false)),
@@ -485,18 +482,6 @@ impl Core {
         self.receiving_att.set(self.att_fragments[i].get());
     }
     fn drain(&self) {
-        for (i, lost) in self.lost_changes.iter().enumerate() {
-            if let Some((binding, candidate)) = lost.take() {
-                let mut radio = self.inner.borrow_mut();
-                if radio.links[i].as_ref().is_some_and(|link| {
-                    link.handle == binding.handle
-                        && (link.token == binding.token
-                            || binding.attempt.is_some() && link.attempt == binding.attempt)
-                }) {
-                    radio.cold_candidate(i, candidate, self);
-                }
-            }
-        }
         if self.hardware_error.replace(false) {
             let mut radio = self.inner.borrow_mut();
             let native = unsafe { sys::hci_get_state() };
@@ -945,21 +930,15 @@ impl NativeHost for Host {
         if !l.pairing || l.adopted || l.closing.is_some() || l.prompt != Some(method) {
             return Err(Error::AuthenticationFailed);
         }
-        let number = if method == PromptMethod::EnterPasskey && accept {
-            let v = value
-                .filter(|v| v.len() == 6 && v.bytes().all(|b| b.is_ascii_digit()))
-                .ok_or(Error::InvalidArgs)?;
-            v.parse::<u32>().map_err(|_| Error::InvalidArgs)?
-        } else {
-            0
-        };
         unsafe {
             if !accept {
                 sys::sm_bonding_decline(l.handle);
             } else {
                 match method {
                     PromptMethod::ConfirmPasskey => sys::sm_numeric_comparison_confirm(l.handle),
-                    PromptMethod::EnterPasskey => sys::sm_passkey_input(l.handle, number),
+                    PromptMethod::EnterPasskey => {
+                        sys::sm_passkey_input(l.handle, value.unwrap().parse().unwrap());
+                    }
                     _ => return Err(Error::InvalidArgs),
                 }
             }
@@ -1066,11 +1045,6 @@ impl NativeHost for Host {
         unsafe {
             sys::gap_load_resolving_list_from_le_device_db();
         }
-        self.checked()?;
-        if has_key(peer) {
-            Err(Error::StorageFailed)
-        } else {
-            Ok(())
-        }
+        self.checked()
     }
 }

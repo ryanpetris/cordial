@@ -2,10 +2,6 @@ use super::*;
 use cordial_ble_hid::native::ATT_DATABASE_OUT_OF_SYNC;
 use cordial_core::gatt::{DATABASE_HASH, Uuid};
 
-unsafe extern "C" {
-    fn cordial_btstack_cancel_stale(handle: u16);
-}
-
 pub(super) struct Request {
     pub id: u32,
     operation: Operation,
@@ -308,7 +304,7 @@ impl Radio {
                 if packet.secure
                     && let Some(handle) = gap::change_candidate(p)
                 {
-                    self.cold_candidate(i, Some(handle), core);
+                    self.cold_candidate(i, handle, core);
                 }
                 self.buffer_input(i, packet, core);
             }
@@ -340,7 +336,6 @@ impl Radio {
                     },
                     core,
                 );
-                unsafe { cordial_btstack_cancel_stale(packet.binding.handle) };
                 return;
             }
             let candidate = gap::change_candidate(p).filter(|_| !core.fences[i].get().watched());
@@ -349,7 +344,7 @@ impl Radio {
             if link.closing.is_some() || !link.early.is_empty() {
                 let closing = link.closing.is_some();
                 if let Some(handle) = candidate {
-                    self.cold_candidate(i, Some(handle), core);
+                    self.cold_candidate(i, handle, core);
                 }
                 if !closing {
                     self.fail(i, Error::InputOverflow, core);
@@ -374,7 +369,7 @@ impl Radio {
             });
             if let Err(error) = result {
                 if let Some(handle) = candidate {
-                    self.cold_candidate(i, Some(handle), core);
+                    self.cold_candidate(i, handle, core);
                 }
                 self.fail(i, error, core);
             }
@@ -510,10 +505,17 @@ impl Radio {
             }
         }
     }
-    pub(super) fn cold_candidate(&mut self, i: usize, handle: Option<u16>, core: &Core) {
+    fn cold_candidate(&mut self, i: usize, handle: u16, core: &Core) {
         let link = self.links[i].as_ref().unwrap();
         let peer = identity(unsafe { sys::sm_le_device_index(link.handle) }).unwrap_or(link.peer);
-        self.emit(Some(i), Event::CacheCandidate { peer, handle }, core);
+        self.emit(
+            Some(i),
+            Event::CacheCandidate {
+                peer,
+                handle: Some(handle),
+            },
+            core,
+        );
     }
     fn gatt_row(
         &mut self,

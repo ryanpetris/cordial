@@ -52,13 +52,7 @@ impl Backend {
         let classic = None;
         let event = classic.or_else(|| self.ble.next_event())?;
         if self.state.core.inner.borrow().failed
-            && !matches!(
-                event,
-                AppEvent::Failed(_)
-                    | AppEvent::Restarting(_)
-                    | AppEvent::LayoutInvalidated { .. }
-                    | AppEvent::PeerCacheChange { .. }
-            )
+            && !matches!(event, AppEvent::Failed(_) | AppEvent::Restarting(_))
         {
             if let AppEvent::Incoming { attempt, peer } = event {
                 if peer.transport == Transport::Ble {
@@ -114,9 +108,6 @@ impl Backend {
             .ok_or(Error::NotConnected)
     }
     fn available(&self, id: LinkId) -> Result<(), Error> {
-        if id.generation == 0 || usize::from(id.slot) >= self.links.len() {
-            return Err(Error::InvalidArgs);
-        }
         if self.links[usize::from(id.slot)].is_some() {
             return Err(Error::Busy);
         }
@@ -441,7 +432,7 @@ impl Bluetooth for Backend {
             return self.host().forget(peer).await;
         }
         #[cfg(feature = "classic")]
-        classic::forget(peer)?;
+        classic::forget(peer);
         #[cfg(not(feature = "classic"))]
         return Err(Error::UnsupportedTransport);
         #[cfg(feature = "classic")]
@@ -467,7 +458,7 @@ mod tests {
     use alloc::vec;
     use cordial_core::{
         application::{Application, Build},
-        bluetooth::{CacheChange, DatabaseHash, DeviceKind, ReportMap},
+        bluetooth::{DatabaseHash, DeviceKind, ReportMap},
         devices::Policy,
         gatt::{Attribute, Table},
         storage::record_key,
@@ -711,28 +702,22 @@ mod tests {
                 core,
             );
             embassy_futures::block_on(backend.poll());
-            assert!(matches!(
-                backend.next_event(),
-                Some(AppEvent::PeerCacheChange {
-                    peer: PEER,
-                    change: CacheChange::Candidate(Some(9))
-                })
-            ));
+            assert!(backend.next_event().is_none());
         }
         embassy_futures::block_on(backend.poll());
         assert!(backend.ble_offer.is_none());
     }
 
     #[test]
-    fn confirmed_cache_changes_survive_a_radio_fault_in_either_order() {
+    fn confirmed_cache_changes_retire_saved_layouts() {
         let Ok(case) = std::env::var("CORDIAL_COMBINED_CHANGE_CASE") else {
-            let name = "native::combined::tests::confirmed_cache_changes_survive_a_radio_fault_in_either_order";
+            let name = "native::combined::tests::confirmed_cache_changes_retire_saved_layouts";
             for case in [
-                "change-before",
-                "change-after",
-                "att-before",
-                "att-after",
-                "host-after",
+                "change",
+                "att",
+                "host",
+                "change-before-failure",
+                "att-after-failure",
             ] {
                 assert!(
                     std::process::Command::new(std::env::current_exe().unwrap())
@@ -829,7 +814,7 @@ mod tests {
         let key = record_key(5, 1);
         store.fail_load = Some(key);
         let reads = store.reads.len();
-        let (source, order) = case.split_once('-').unwrap();
+        let source = case.split('-').next().unwrap();
         if source != "change" {
             assert_eq!(f.take_att(), [8, 1, 0, 0xff, 0xff, 0x2a, 0x2b]);
         }
@@ -865,38 +850,25 @@ mod tests {
                 .borrow_mut()
                 .failure(Error::ConnectionFailed, core)
         };
-        let before = order == "before";
-        if before {
-            complete();
-            fail();
-        } else {
-            fail();
-            complete();
-            if source != "change" {
+        let failed = case.ends_with("-failure");
+        match case.as_str() {
+            "change-before-failure" => {
+                complete();
+                fail();
+            }
+            "att-after-failure" => {
+                fail();
+                complete();
                 f.disconnected(0x40);
             }
+            _ => complete(),
         }
         block_on(radio.poll());
-        for cache_change in [before, !before] {
-            if cache_change && source == "host" {
-                continue;
-            }
+        let invalidated = !failed && source != "host";
+        if invalidated || failed {
             let event = radio.next_event().unwrap();
-            if cache_change {
-                if before {
-                    assert!(
-                        matches!(event, AppEvent::LayoutInvalidated { link: id } if id == link)
-                    );
-                } else {
-                    assert!(matches!(
-                        event,
-                        AppEvent::PeerCacheChange {
-                            peer: PEER,
-                            change: CacheChange::Confirmed,
-                        }
-                    ));
-                    assert!(app.manager.connection(link).is_none());
-                }
+            if invalidated {
+                assert!(matches!(event, AppEvent::LayoutInvalidated { link: id } if id == link));
             } else {
                 assert!(matches!(event, AppEvent::Failed(Error::ConnectionFailed)));
             }
@@ -904,10 +876,7 @@ mod tests {
         }
         assert!(radio.next_event().is_none());
         assert!(!store.reads[reads..].contains(&key));
-        assert_eq!(
-            store.records.get(&key),
-            (source == "host").then_some(&encoded)
-        );
+        assert_eq!(store.records.get(&key), (!invalidated).then_some(&encoded));
         assert_eq!(store.records.get(&record_key(5, 2)), Some(&encoded));
     }
 }

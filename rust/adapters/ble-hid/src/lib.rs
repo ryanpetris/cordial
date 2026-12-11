@@ -157,9 +157,6 @@ impl<H: Host> Backend<H> {
             return Err(Error::UnsupportedTransport);
         }
         let slot = usize::from(id.slot);
-        if id.generation == 0 || slot >= cordial_core::devices::ACTIVE_CONNECTIONS {
-            return Err(Error::InvalidArgs);
-        }
         if self.links[slot].is_some()
             || self
                 .links
@@ -174,12 +171,7 @@ impl<H: Host> Backend<H> {
             return Err(Error::AuthenticationFailed);
         }
         let cached = layout.filter(|_| !pairing).and_then(|layout| {
-            let handles = layout.table.as_ref()?.interpret().ok()?;
-            if handles.services.len() != layout.maps.len()
-                || layout.maps.iter().any(|map| map.0.is_empty())
-            {
-                return None;
-            }
+            let handles = layout.table.as_ref().unwrap().interpret().ok()?;
             let descriptors = compile(&layout.maps).ok()?;
             Some((layout.clone(), descriptors, handles))
         });

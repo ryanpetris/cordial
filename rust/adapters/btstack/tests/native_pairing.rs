@@ -35,11 +35,6 @@ fn pairing_requests_passkey_and_checks_replies() {
     ));
     assert_eq!(
         f.host
-            .pair_reply(81, PromptMethod::EnterPasskey, true, Some("12")),
-        Err(Error::InvalidArgs)
-    );
-    assert_eq!(
-        f.host
             .pair_reply(81, PromptMethod::ConfirmPasskey, true, None),
         Err(Error::AuthenticationFailed)
     );

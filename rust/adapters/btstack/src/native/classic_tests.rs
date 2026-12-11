@@ -999,21 +999,6 @@ fn callback_regressions() {
             ));
             assert_eq!(
                 r.classic
-                    .reply(id(i), PromptMethod::EnterPin, true, Some(""), core),
-                Err(Error::InvalidArgs)
-            );
-            assert_eq!(
-                r.classic.reply(
-                    id(i),
-                    PromptMethod::EnterPin,
-                    true,
-                    Some("01234567890123456"),
-                    core
-                ),
-                Err(Error::InvalidArgs)
-            );
-            assert_eq!(
-                r.classic
                     .reply(id(i), PromptMethod::EnterPin, true, Some("1234"), core),
                 Ok(())
             );
@@ -1030,16 +1015,6 @@ fn callback_regressions() {
                     ..
                 })
             ));
-            assert_eq!(
-                r.classic.reply(
-                    id(i),
-                    PromptMethod::EnterPasskey,
-                    true,
-                    Some("abc123"),
-                    core
-                ),
-                Err(Error::InvalidArgs)
-            );
             assert_eq!(
                 r.classic.reply(
                     id(i),
@@ -1236,7 +1211,7 @@ fn callback_regressions() {
             }
             assert_eq!(bonds().unwrap().len(), CLASSIC_CONNECTIONS + 1);
             for n in 0..CLASSIC_CONNECTIONS + 1 {
-                forget(peer(n as u8 + 1)).unwrap();
+                forget(peer(n as u8 + 1));
             }
             assert!(bonds().unwrap().is_empty());
             let i = allocate(&mut r, core, 1, true, None);

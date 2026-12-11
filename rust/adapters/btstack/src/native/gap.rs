@@ -77,20 +77,6 @@ pub(super) unsafe extern "C" fn gatt_callback(kind: u8, _: u16, p: *mut u8, len:
         }
     }
 }
-#[unsafe(no_mangle)]
-extern "C" fn cordial_btstack_gatt_stale(handle: u16) -> bool {
-    let owner = OWNER.load(Ordering::Acquire);
-    let Some(core) = (unsafe { owner.as_ref() }) else {
-        return false;
-    };
-    core.bindings.iter().enumerate().any(|(i, b)| {
-        let b = b.get();
-        b.handle == handle
-            && b.request.is_some()
-            && core.request_revisions[i].get() != core.fences[i].get().observed
-    })
-}
-
 pub(super) fn change_candidate(bytes: &[u8]) -> Option<u16> {
     (bytes.len() >= 16
         && matches!(
@@ -220,15 +206,6 @@ unsafe fn enqueue(kind: Kind, pointer: *mut u8, len: u16) {
         // Native control callbacks drain after each dispatch. Each live link can
         // contribute security and teardown, with four radio-wide transitions.
         let Some(mut data) = core.controls.borrow_mut().pop() else {
-            if change_control && let Some(i) = slot {
-                let candidate = change_candidate(bytes);
-                let lost = &core.lost_changes[i];
-                let handle = match lost.get() {
-                    Some((_, previous)) if previous != candidate => None,
-                    _ => candidate,
-                };
-                lost.set(Some((binding, handle)));
-            }
             core.hardware_error.set(true);
             core.changed.signal(());
             return;
