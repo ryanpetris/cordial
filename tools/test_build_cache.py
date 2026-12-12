@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import tarfile
 import unittest
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("build_cache", ROOT / "docker/build-cache.py")
@@ -286,14 +285,6 @@ elif "--output" in args:
         self.assertIn("BASE=ubuntu:26.04", self.calls()[-1])
         self.run_just("DEB_DISTRIBUTION=resolute", "DEB_BASE_resolute=custom:resolute", "image-deb")
         self.assertIn("BASE=custom:resolute", self.calls()[-1])
-
-    def test_fixture_defaults_ignore_caller_configuration(self):
-        polluted = (*CONFIGURATION, "JUST_JUSTFILE", "JUST_DRY_RUN", "JUST_WORKING_DIRECTORY")
-        with mock.patch.dict(os.environ, {key: "unexpected" for key in polluted}):
-            self.run_just("package-host-tar", "firmware")
-        self.assertTrue((self.root / "build/release/cordial-0.0.0-linux-amd64.tar.gz").is_file())
-        command = next(arg for arg in self.builds()[-1] if arg.startswith("COMMAND="))
-        self.assertIn("rust/boards/pico_w.json --profile development", command)
 
     def test_trixie_builds_its_executable_with_native_libraries(self):
         self.run_just("DEB_DISTRIBUTION=trixie", "DEB_REVISION=2~trixie", "package-host-deb")

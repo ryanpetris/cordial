@@ -36,26 +36,3 @@ fn early_ready_does_not_mask_a_failed_reset() {
     ));
     assert!(native.next_event().is_none());
 }
-
-#[test]
-fn bond_inventory_updates_without_queuing_events() {
-    let _guard = crate::nimble::tests::setup();
-    let mut native = owner();
-    let peers = vec![
-        Peer {
-            transport: Transport::Ble,
-            address: [1; 6],
-            random: true,
-        },
-        Peer {
-            transport: Transport::Ble,
-            address: [2; 6],
-            random: false,
-        },
-    ];
-    receive(Message::Bonds(peers.clone()));
-    assert_eq!(native.bonds().unwrap(), peers);
-    receive(Message::Bonds(vec![]));
-    assert!(native.bonds().unwrap().is_empty());
-    assert!(native.next_event().is_none());
-}

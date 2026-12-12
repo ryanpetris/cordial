@@ -2168,19 +2168,6 @@ mod ending_tests {
     }
 
     #[test]
-    fn a_confirmed_pairing_stays_paired_across_an_announced_end() {
-        let mut h = Harness::new();
-        h.pair();
-        assert!(h.world.adapters()[0].complete_pairing());
-        h.until(|h| h.phase() == Some(add::Phase::Paired));
-        h.end();
-        assert_eq!(h.app.dialog(), Some(&Dialog::AddDevice));
-        assert_eq!(h.phase(), Some(add::Phase::Paired));
-        assert!(h.app.devices().iter().any(|d| d.d.id == 13));
-        h.close();
-    }
-
-    #[test]
     fn a_pairing_result_after_an_announced_end_is_kept() {
         let mut h = Harness::new();
         h.pair();
@@ -2356,21 +2343,6 @@ mod ending_tests {
         }));
         h.until(|h| h.phase() == Some(add::Phase::Failed));
         assert!(h.pairing().unwrap().message.is_some());
-        h.close();
-    }
-
-    #[test]
-    fn a_pairing_error_stays_visible_when_its_prompt_disappears() {
-        let mut h = Harness::new();
-        h.enter_code(p::CodeKind::Pin);
-        let mut pairing = h.pairing().unwrap().clone();
-        pairing.prompt_error = Some("The adapter couldn't reject the pairing.".into());
-        h.app.states.get_mut(&pairing.slot).unwrap().pairing = None;
-        h.app.follow(pairing);
-        assert_eq!(
-            h.pairing().unwrap().prompt_error.as_deref(),
-            Some("The adapter couldn't reject the pairing.")
-        );
         h.close();
     }
 

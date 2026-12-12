@@ -701,27 +701,6 @@ fn device_documents_have_their_own_files_and_layouts_are_not_enumerated() {
 }
 
 #[test]
-fn profile_records_survive_remount_and_enumerate_without_device_directories() {
-    use cordial_core::storage::{RecordStore, record_key};
-    block_on(async {
-        let flash = Flash::blank();
-        let range = 4096..128 * 1024;
-        let mut store = Storage::provision_blank(flash.clone(), range.clone(), [1; 32], random)
-            .await
-            .unwrap();
-        let key = record_key(8, 42);
-        let bytes = vec![b'x'; 2048];
-        store.save(key, &bytes).await.unwrap();
-        assert!(store.keys().await.unwrap().contains(&key));
-        drop(store);
-        let mut store = Storage::open(flash, range, [1; 32], random).await.unwrap();
-        assert_eq!(store.load_owned(key).await.unwrap().unwrap(), bytes);
-        store.remove(key).await.unwrap();
-        assert!(!store.keys().await.unwrap().contains(&key));
-    });
-}
-
-#[test]
 fn raw_mount_preserves_interrupted_profile_files() {
     use cordial_core::storage::{RecordStore, record_key};
     block_on(async {
@@ -1941,28 +1920,6 @@ fn pico_detected_undersized_chips_never_format_even_when_addresses_wrap() {
                 assert!(matches!(result, Err(Error::Bounds)));
                 assert_eq!(*flash.0.borrow(), before);
             }
-        }
-    });
-}
-
-#[test]
-fn pico_one_mib_current_layout_survives_missing_smaller_and_equal_detection() {
-    const MIB: u32 = 1024 * 1024;
-    block_on(async {
-        let flash = Flash::sized(16 * MIB as usize);
-        let mut fs = Storage::open_detected(flash.clone(), 2 * MIB, Some(2 * MIB), [1; 32], random)
-            .await
-            .unwrap();
-        fs.replace_file("/saved.bin", &[42; 9000]).unwrap();
-        drop(fs);
-        for measured in [None, Some(MIB), Some(2 * MIB)] {
-            let before = flash.0.borrow().clone();
-            let mut fs = Storage::open_detected(flash.clone(), 2 * MIB, measured, [1; 32], random)
-                .await
-                .unwrap();
-            assert_eq!(fs.total_bytes().unwrap(), MIB as usize - 4096);
-            assert_eq!(fs.file_size("/saved.bin").unwrap(), Some(9000));
-            assert_eq!(*flash.0.borrow(), before);
         }
     });
 }

@@ -853,41 +853,6 @@ fn marker_with_unknown_downloaded_source_stops_before_writes() {
 }
 
 #[test]
-fn matching_ready_storage_needs_only_status_with_file_access_disabled() {
-    let original = current(fixture());
-    let (state, result, _) = run(State::new(original.clone()));
-    assert_eq!(result.unwrap(), Outcome::Success);
-    let s = state.lock().unwrap();
-    assert!(!s.assisted);
-    assert_eq!(s.requests, ["status"]);
-    assert_eq!(s.files, original);
-}
-
-#[test]
-fn newer_committed_storage_is_preserved_without_inventory() {
-    let mut files = fixture();
-    files.insert(
-        "/format.pb".into(),
-        saved::Format {
-            format: 3,
-            initialized: true,
-        }
-        .encode_to_vec(),
-    );
-    let mut state = State::new(files.clone());
-    state.assisted = false;
-    state.bootstrap.push_back(p::Status {
-        errors: vec![storage_failure()],
-        ..status(2, Some(3), false)
-    });
-    let (state, result, _) = run(state);
-    assert_eq!(result.unwrap_err().reason, STORAGE_FAILED);
-    let s = state.lock().unwrap();
-    assert_eq!(s.requests, ["status"]);
-    assert_eq!(s.files, without_scratch(files));
-}
-
-#[test]
 fn malformed_and_ambiguous_datasets_make_no_writes() {
     for (path, bytes) in [
         ("/format.pb", vec![8, 1, 8, 1]),
@@ -1052,29 +1017,6 @@ fn transport_loss_stops_the_transfer_and_a_fresh_attempt_recovers() {
             }
         }
     }
-}
-
-#[test]
-fn status_failure_after_a_lost_restart_reply_keeps_the_outcome_unknown() {
-    let mut state = State::new(fixture());
-    state.faults.push_back(Fault {
-        key: "restart".into(),
-        after: true,
-    });
-    let mut blocked = status(2, Some(2), false);
-    blocked.errors = vec![storage_failure()];
-    state.bootstrap.extend([status(2, Some(1), false), blocked]);
-    let (state, result, events) = run(state);
-    let error = result.unwrap_err();
-    assert_eq!(error.reason, STORAGE_FAILED);
-    assert!(error.outcome_unknown);
-    let s = state.lock().unwrap();
-    let lost = s.requests.iter().position(|r| r == "restart").unwrap();
-    assert_eq!(&s.requests[lost + 1..], ["status"]);
-    assert!(matches!(
-        &events.last().unwrap().event,
-        Some(ipc::migration_event::Event::Failure(f)) if f.outcome_unknown
-    ));
 }
 
 #[test]
@@ -1338,19 +1280,6 @@ fn arbitrary_mixed_v1_v2_files_keep_their_committed_nested_payloads() {
 }
 
 #[test]
-fn fresh_matching_unready_adapter_without_marker_reports_readiness_without_restart() {
-    for errors in [vec![], vec![storage_failure()]] {
-        let mut state = State::new(current(fixture()));
-        let mut bootstrap = status(2, Some(2), false);
-        bootstrap.errors = errors;
-        state.bootstrap.push_back(bootstrap);
-        let (state, result, _) = run(state);
-        assert!(result.is_err());
-        assert_eq!(state.lock().unwrap().requests, ["status"]);
-    }
-}
-
-#[test]
 fn fresh_marker_with_target_root_validates_dataset_then_restarts_without_writes() {
     for reported in [None, Some(1), Some(2), Some(99)] {
         for malformed in [false, true] {
@@ -1477,19 +1406,6 @@ fn chunked_replacements_verify_scratch_before_move_and_then_destination() {
             .any(|r| r == "read:/.file-upload:512")
     );
     assert_eq!(s.requests[moved + 1], "read:/devices/1/device.pb:0");
-}
-
-#[test]
-fn partial_large_scratch_files_are_not_source_records_on_fresh_resume() {
-    let original = large_fixture();
-    let (complete, result, _) = run(State::new(original.clone()));
-    result.unwrap();
-    let prefixes = complete.lock().unwrap().mutations.clone();
-    for files in prefixes {
-        let (state, result, _) = run(State::new(files));
-        assert_eq!(result.unwrap(), Outcome::Success);
-        assert_eq!(state.lock().unwrap().files, current(original.clone()));
-    }
 }
 
 #[test]

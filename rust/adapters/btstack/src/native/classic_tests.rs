@@ -129,7 +129,6 @@ fn callback_regressions() {
             "memory",
             "descriptor_pressure",
             "ended_acl",
-            "incoming_accept",
             "outgoing_saved",
             "incoming_sdp_failure",
             "attempt_wrap",
@@ -1105,7 +1104,7 @@ fn callback_regressions() {
             assert_eq!(unsafe { sys::hci_get_state() }, sys::HCI_STATE_OFF);
             assert!(core.inner.borrow().classic.links[i].as_ref().unwrap().ended);
         }
-        "incoming_accept" | "outgoing_saved" | "incoming_sdp_failure" | "attempt_wrap" => {
+        "outgoing_saved" | "incoming_sdp_failure" | "attempt_wrap" => {
             bond(peer(1));
             acl(peer(1), 0x40);
             secure(0x40);

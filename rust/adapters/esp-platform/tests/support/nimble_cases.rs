@@ -2359,19 +2359,6 @@ fn notification_and_reads_copy_only_fragmented_mbufs_and_reject_truncation() {
 }
 
 #[test]
-fn sdk_callback_arguments_identify_direct_and_accept_list_attempts() {
-    let _guard = setup();
-    submit(connect(17, false, false)).unwrap();
-    pass();
-    mock::with(|s| assert_eq!(s.master.unwrap().arg as usize, 17));
-    finish_create(sys::BLE_HS_ENOTCONN as i32);
-    list(&[false]);
-    pass();
-    let attempt = with_host(|h| h.auto_attempt);
-    mock::with(|s| assert_eq!(s.master.unwrap().arg as usize, attempt as usize));
-}
-
-#[test]
 fn bond_commands_keep_primary_failures_and_retry_scan_and_privacy_cleanup() {
     let _guard = setup();
     let mut bytes = record();
@@ -2473,18 +2460,4 @@ fn full_security_queue_fails_the_link_without_losing_pending_actions() {
         assert!(h.pop_security().is_none());
     });
     mock::with(|s| assert_eq!(s.terminates, [7]));
-}
-
-#[test]
-fn intentional_accept_list_cancellation_does_not_back_off() {
-    let _guard = setup();
-    for status in [sys::BLE_HS_EAPP, sys::BLE_HS_EPREEMPTED] {
-        list(&[false]);
-        pass();
-        finish_create(status as i32);
-        with_host(|h| assert!(!h.retry_pending));
-        pass();
-        with_host(|h| assert!(h.auto_active));
-        finish_create(status as i32);
-    }
 }

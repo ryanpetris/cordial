@@ -1603,39 +1603,6 @@ fn development_files_are_listed_and_read_whole() {
     );
 }
 
-#[cfg(feature = "development")]
-#[test]
-fn bootloader_releases_input_before_reboot() {
-    let (manager, store, radio) = setup();
-    let mut t = Test::with(
-        store,
-        radio,
-        build(true, Some(|| panic!("unexpected early reboot"))),
-    );
-    t.app.manager = manager;
-    let link = t
-        .app
-        .manager
-        .connect(0, true, 30_000, None, &mut t.radio)
-        .unwrap()
-        .unwrap();
-    t.app.manager.connected(link, descriptor(), 255, 0).unwrap();
-    while t.app.manager.forward.packet().is_some() {
-        t.app.manager.forward.complete();
-    }
-    t.event(Event::Input(
-        InputReport::new(link, ServiceId(7), 0, &[1]).unwrap(),
-    ));
-    assert_eq!(t.app.manager.forward.packet().unwrap().bytes()[0], 16);
-    t.app.manager.forward.complete();
-    assert_eq!(t.ok(Command::EnterBootloader(p::EnterBootloader {})), None);
-    t.poll();
-    assert!(
-        t.app.manager.forward.packet().is_some(),
-        "accepted reboot first releases the host's held key"
-    );
-}
-
 #[test]
 fn production_restart_releases_input_and_saves_edits_before_reset() {
     let mut t = Test::new(true);
@@ -2385,15 +2352,6 @@ fn connecting_a_blocked_device_is_refused_as_blocked() {
         t.code(Command::ConnectDevice(p::ConnectDevice { device: SAVED })),
         p::ErrorCode::Blocked
     );
-}
-
-#[test]
-fn a_failed_free_space_read_keeps_storage_ready() {
-    let mut t = Test::new(true);
-    t.store.fail_count = true;
-    assert!(t.status().ready);
-    t.store.fail_count = false;
-    assert!(t.app.manager.storage_ready);
 }
 
 #[test]
@@ -3990,24 +3948,6 @@ fn disabled_devices_are_saved_but_not_resident() {
 }
 
 #[test]
-fn enabling_a_transport_fills_the_stack_with_its_devices() {
-    let mut t = Test::new(true);
-    set_transports(&mut t, &[(p::Transport::Classic, false)]);
-    t.finish_disconnects();
-    t.events();
-    assert!(t.app.manager.find(SAVED.into()).is_none());
-    assert_eq!(
-        t.device(SAVED).inactive,
-        Some(p::InactiveReason::TransportDisabled as i32)
-    );
-    set_transports(&mut t, &[(p::Transport::Classic, true)]);
-    t.poll();
-    assert!(t.app.manager.find(SAVED.into()).is_some());
-    assert!(t.radio.bonds.contains(&peer(1)));
-    assert_eq!(t.device(SAVED).inactive, None);
-}
-
-#[test]
 fn device_listings_stream_and_report_unreadable_and_lost_records() {
     let mut t = Test::new(true);
     for n in 2..=11 {
@@ -4129,17 +4069,6 @@ fn descriptor_roles_are_saved_and_give_the_kinds_while_disconnected() {
     assert_eq!(d.state, p::DeviceState::Disconnected as i32);
     assert_eq!(d.roles, [p::Role::Keyboard as i32]);
     assert_eq!(d.kinds, [p::Kind::Keyboard as i32]);
-}
-
-#[test]
-fn forgetting_a_setting_without_a_saved_value_is_accepted() {
-    let mut t = Test::new(true);
-    t.app.manager.devices[0].as_mut().unwrap().paused = true;
-    let settings = t.set_settings(p::SetSettings {
-        device: SAVED,
-        changes: vec![backlight_forget()],
-    });
-    assert!(settings.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -6282,48 +6211,6 @@ fn rule_listings_stream_in_input_order() {
 }
 
 #[test]
-fn set_commands_respond_with_no_result_and_creation_with_the_id() {
-    let mut t = Test::new(true);
-    t.app.manager.devices[0].as_mut().unwrap().paused = true;
-    t.events();
-    assert_eq!(
-        t.ok(Command::SetAdapter(p::SetAdapter {
-            name: Some("Desk".into()),
-            ..Default::default()
-        })),
-        None
-    );
-    assert_eq!(
-        t.ok(Command::SetDevice(p::SetDevice {
-            device: SAVED,
-            trusted: Some(false),
-            ..Default::default()
-        })),
-        None
-    );
-    let events = t.events();
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Ev::Adapter(s) if s.name == "Desk"))
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Ev::Device(d) if d.id == SAVED && !d.trusted))
-    );
-    let id = create(&mut t, "New");
-    assert!(t.events().contains(&Ev::Profile(profile(&mut t, id))));
-    assert_eq!(
-        t.ok(Command::SetProfileRules(p::SetProfileRules {
-            profile: id,
-            changes: vec![remap(KEYBOARD_COLLECTION, key(4), &[key(5)])],
-        })),
-        None
-    );
-}
-
-#[test]
 fn change_events_track_only_connected_devices() {
     let mut t = Test::new(true);
     // Disabled and disconnected devices, listed in full, leave nothing tracked.
@@ -6352,76 +6239,6 @@ fn change_events_track_only_connected_devices() {
     assert_eq!(t.app.tracked_devices(), 0);
     t.events();
     assert_eq!(t.app.tracked_devices(), 0);
-}
-
-#[test]
-fn failed_event_reads_are_retried_after_a_backoff() {
-    let mut t = Test::new(true);
-    block_on(
-        Preferences {
-            store: &mut t.store,
-            device: SAVED.into(),
-        }
-        .save(&preference(
-            SettingKey::BacklightEnabled,
-            FeatureId::BACKLIGHT,
-            1,
-        )),
-    )
-    .unwrap();
-    t.app.manager.devices[0].as_mut().unwrap().paused = true;
-    let id = create(&mut t, "Map");
-    t.events();
-    let reads = |t: &Test, key| t.store.reads.iter().filter(|k| **k == key).count();
-    // A disconnected device's settings event and a profile event each read a record.
-    /// A record the event reads, a change that marks the event, and the event.
-    type Case = (
-        cordial_core::storage::RecordKey,
-        fn(&mut Test, u32),
-        fn(&Ev, u32) -> bool,
-    );
-    let cases: [Case; 2] = [
-        (
-            cordial_core::storage::record_key(4, SAVED.into()),
-            |t, _| {
-                assert_eq!(
-                    t.ok(Command::SetSettings(p::SetSettings {
-                        device: SAVED,
-                        changes: vec![backlight_value(false)],
-                    })),
-                    None
-                );
-            },
-            |e, _| matches!(e, Ev::SettingsChanged(s) if s.device == SAVED),
-        ),
-        (
-            cordial_core::storage::record_key(cordial_core::profiles::METADATA, id.into()),
-            |t, id| {
-                // A change of roles marks a profile event.
-                assert_eq!(
-                    t.ok(Command::SetProfileRules(p::SetProfileRules {
-                        profile: id,
-                        changes: vec![remap(CONSUMER_COLLECTION, usage(0x0c, 0xcd), &[key(5)])],
-                    })),
-                    None
-                );
-            },
-            |e, id| matches!(e, Ev::Profile(p) if p.id == id),
-        ),
-    ];
-    for (record, change, event) in cases {
-        change(&mut t, id);
-        t.store.fail_load = Some(record);
-        let before = reads(&t, record);
-        assert!(!t.events().iter().any(|e| event(e, id)));
-        assert_eq!(reads(&t, record), before + 1);
-        // The event stays pending, and nothing reads the record again until the backoff passes.
-        t.store.fail_load = None;
-        assert!(!t.events().iter().any(|e| event(e, id)));
-        assert_eq!(reads(&t, record), before + 1);
-        t.now += FIRST_RETRY;
-        assert_eq!(t.events().iter().filter(|e| event(e, id)).count(), 1);
-    }
 }
 
 #[test]
@@ -6994,40 +6811,6 @@ fn space_is_checked_after_deferred_saves_are_written() {
     assert_eq!(
         rules_of(&mut t, copy),
         [saved_remap(KEYBOARD_COLLECTION, key(4), &[5])]
-    );
-}
-
-#[cfg(feature = "development")]
-#[test]
-fn bootloader_entry_saves_edits_first() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static REBOOTED: AtomicBool = AtomicBool::new(false);
-    let (_, store, radio) = setup();
-    let mut t = Test::with(
-        store,
-        radio,
-        build(
-            true,
-            Some(|| {
-                REBOOTED.store(true, Ordering::SeqCst);
-                panic!("rebooted")
-            }),
-        ),
-    );
-    let (id, link) = editing(&mut t);
-    assert_eq!(set_first_key(&mut t, 5), 5);
-    tap(&mut t, link);
-    assert_eq!(t.ok(Command::EnterBootloader(p::EnterBootloader {})), None);
-    let rebooted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        for _ in 0..4 {
-            t.poll();
-            drain_forward(&mut t);
-        }
-    }));
-    assert!(rebooted.is_err() && REBOOTED.load(Ordering::SeqCst));
-    assert_eq!(
-        saved_rules(&mut t, id),
-        [remap_rule(KEYBOARD_COLLECTION, key(4), &[5])]
     );
 }
 

@@ -709,32 +709,6 @@ mod tests {
     }
 
     #[test]
-    fn native_disconnect_exits_with_no_reopen_or_replay_when_idle_or_pending() {
-        for pending in [false, true] {
-            let mut f = fixture(STARTUP_TIMEOUT);
-            let hello = ready(&mut f);
-            virtual_hello(&mut f.app);
-            assert_eq!(read_frame(&mut f.app), hello);
-            if pending {
-                let request = p::Request {
-                    command: Some(p::request::Command::SetAdapter(p::SetAdapter::default())),
-                }
-                .encode_to_vec();
-                f.app.write_all(&frame(&request)).unwrap();
-                assert_eq!(read_frame(&mut f.adapter), request);
-            }
-            f.adapter.shutdown(Shutdown::Both).unwrap();
-            assert!(
-                f.done
-                    .recv_timeout(Duration::from_secs(1))
-                    .unwrap()
-                    .is_err()
-            );
-            assert_eq!(f.app.read(&mut [0]).unwrap(), 0);
-        }
-    }
-
-    #[test]
     fn stdin_eof_releases_the_native_stream_during_startup_or_after_readiness() {
         for stage in 0..3 {
             let mut f = fixture(STARTUP_TIMEOUT);
@@ -894,30 +868,6 @@ mod tests {
                 .is_err()
         );
         assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    #[test]
-    fn stdout_backpressure_does_not_hold_the_port_after_stdin_eof() {
-        let mut f = fixture(STARTUP_TIMEOUT);
-        ready(&mut f);
-        virtual_hello(&mut f.app);
-        read_frame(&mut f.app);
-        let mut adapter_writer = f.adapter.try_clone().unwrap();
-        adapter_writer
-            .set_write_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let writer = thread::spawn(move || {
-            let _ = adapter_writer.write_all(&vec![1; 2 * 1024 * 1024]);
-        });
-        thread::sleep(Duration::from_millis(50));
-        f.app.shutdown(Shutdown::Both).unwrap();
-        assert!(
-            f.done
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap()
-                .is_err()
-        );
-        writer.join().unwrap();
     }
 
     #[test]

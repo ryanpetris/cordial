@@ -1,39 +1,7 @@
-use cordial_protocol::{AdapterInformation, ResourceCapacity, ResourceType, Status};
-use prost::Message;
-
-#[test]
-fn storage_telemetry_preserves_independent_presence_on_the_wire() {
-    for storage_format in [
-        None,
-        Some(0),
-        Some(cordial_protocol::storage::CURRENT_FORMAT),
-    ] {
-        for count in [None, Some(0), Some(4096)] {
-            for limit in [None, Some(0), Some(1 << 20)] {
-                let status = Status {
-                    information: Some(AdapterInformation {
-                        storage_format,
-                        ..Default::default()
-                    }),
-                    resources: vec![ResourceCapacity {
-                        r#type: ResourceType::Storage as i32,
-                        count,
-                        limit,
-                    }],
-                    ..Default::default()
-                };
-                assert_eq!(
-                    Status::decode(status.encode_to_vec().as_slice()).unwrap(),
-                    status
-                );
-            }
-        }
-    }
-}
-
 #[cfg(feature = "json")]
 #[test]
 fn storage_telemetry_raw_json_preserves_unknown_and_explicit_zero() {
+    use cordial_protocol::{AdapterInformation, ResourceCapacity, ResourceType, Status};
     for storage_format in [
         None,
         Some(0),

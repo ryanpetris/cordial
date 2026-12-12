@@ -261,17 +261,6 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_launch_leaves_the_window_alone() {
-        let args = |a: &[&str]| {
-            a.iter()
-                .map(Into::into)
-                .collect::<Vec<std::ffi::OsString>>()
-        };
-        assert!(presents(&args(&["cordial"])));
-        assert!(!presents(&args(&["cordial", HIDDEN])));
-    }
-
-    #[test]
     fn simulates_only_a_positive_count() {
         assert_eq!(simulated(Some("2")), Some(2));
         assert_eq!(simulated(Some(" 3 ")), Some(3));

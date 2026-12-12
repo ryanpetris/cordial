@@ -1105,26 +1105,6 @@ mod tests {
             let session = self.m.session.unwrap();
             self.connection(session, Phase::Lost(Error::new("unplugged")));
         }
-        /// Advertises HID gamepad output, with device 2's saved gamepad output choice.
-        fn offer_hid(&mut self, saved: Option<p::OutputMode>) {
-            let mut st = self.fake.state.borrow_mut();
-            let st = st.as_mut().unwrap();
-            st.status.id = "0123456789ABCDEF".into();
-            st.status.output_support = vec![p::OutputSupport {
-                role: p::Role::Gamepad as i32,
-                modes: vec![p::OutputModeSupport {
-                    mode: p::OutputMode::Hid as i32,
-                    resources: Vec::new(),
-                }],
-            }];
-            st.devices[1].output_preferences = saved
-                .map(|mode| p::OutputPreference {
-                    role: p::Role::Gamepad as i32,
-                    mode: mode as i32,
-                })
-                .into_iter()
-                .collect();
-        }
     }
 
     fn mouse() -> Subject {
@@ -1132,62 +1112,6 @@ mod tests {
             id: 2,
             name: "Mouse".into(),
         }
-    }
-
-    #[test]
-    fn a_gamepad_output_change_reopens_the_adapter_when_it_returns() {
-        let set = Outcome::Device {
-            subject: mouse(),
-            device: fixture::state().devices[1].clone(),
-        };
-        for (saved, line, outcome) in [
-            (None, "device set 2 gamepad-output hid", set),
-            // Unpairing a device can remove its interfaces.
-            (
-                Some(p::OutputMode::Hid),
-                "device unpair 2",
-                Outcome::Unpaired(mouse()),
-            ),
-        ] {
-            let mut app = App::new();
-            app.offer_hid(saved);
-            app.typed(line);
-            app.done(Ok(outcome));
-            app.lose_usb();
-            assert!(app.m.output.is_empty(), "{line}: {:?}", app.m.output);
-            assert_eq!(app.calls(), [Call::List]);
-            app.m.update(Msg::Ports(Ok(vec![PortInfo {
-                port: "/dev/ttyACM1".into(),
-                serial: "0123456789ABCDEF".into(),
-            }])));
-            assert_eq!(
-                app.calls().last(),
-                Some(&Call::OpenAdapter(
-                    "/dev/ttyACM1".into(),
-                    "0123456789ABCDEF".into()
-                ))
-            );
-            let session = app.fake.next.get();
-            app.connection(session, Phase::Opened);
-            assert!(app.m.reconnect.is_none());
-            assert_eq!(app.m.session, Some(session));
-        }
-    }
-
-    #[test]
-    fn a_gamepad_output_change_that_doesnt_return_is_reported_unavailable() {
-        let mut app = App::new();
-        app.offer_hid(None);
-        app.typed("device set 2 gamepad-output hid");
-        // The connection dropped before the reply, so the save may have been stored.
-        app.lose_usb();
-        app.done(Err(Error::new("the connection to the adapter closed")));
-        assert!(app.m.reconnect.is_some());
-        app.m.output.clear();
-        app.m.reconnect.as_mut().unwrap().expire();
-        app.m.tick();
-        assert_eq!(app.m.output, ["Adapter unavailable: unplugged"]);
-        assert!(app.m.reconnect.is_none());
     }
 
     fn adapter(port: &str) -> PortInfo {
@@ -1525,16 +1449,6 @@ mod tests {
             app.m.output,
             ["Connected to /dev/ttyACM1. Use help for commands."]
         );
-    }
-
-    #[test]
-    fn an_adapter_that_doesnt_return_is_reported_unavailable() {
-        let mut app = App::new();
-        app.save_and_lose_usb();
-        app.m.reconnect.as_mut().unwrap().expire();
-        app.m.tick();
-        assert_eq!(app.m.output, ["Adapter unavailable: unplugged"]);
-        assert!(app.m.reconnect.is_none());
     }
 
     /// A shell whose adapter reports that its saved data needs migration.

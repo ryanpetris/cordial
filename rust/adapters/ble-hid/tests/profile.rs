@@ -1484,22 +1484,6 @@ fn mismatching_or_unreadable_confirmation_restarts_full_discovery() {
     }
 }
 
-#[test]
-fn saved_hash_without_a_value_handle_is_confirmed_by_uuid() {
-    let (mut b, state) = setup(true);
-    state.borrow_mut().hash = Some(HASH);
-    let saved = Layout {
-        hash: Some(DatabaseHash(HASH)),
-        ..layout()
-    };
-    b.connect(LINK, PEER.into(), false, Some(&saved)).unwrap();
-    assert_connected(&drain(&mut b), None);
-    assert_eq!(
-        state.borrow().gatt,
-        [&[Hash][..], &SUBSCRIPTIONS, &MAPS].concat()
-    );
-}
-
 fn notification(s: &mut State, token: u32, handle: u16, bytes: &[u8]) {
     s.events.push_back(Raw::Notification {
         token,

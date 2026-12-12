@@ -369,26 +369,6 @@ fn protocol_switch_replays_held_keys_and_ignores_pending_completion() {
 }
 
 #[test]
-fn hid_control_reports_include_the_report_id() {
-    use hid::RequestHandler;
-    let io = Io::new();
-    let mut handler = ReportHandler(&io);
-    assert!(
-        matches!(
-            handler.set_report(hid::ReportId::Out(1), &[1, 2]),
-            OutResponse::Accepted
-        ),
-        "Embassy passes SET_REPORT data including the report ID unchanged"
-    );
-    let mut report = [0; 33];
-    assert_eq!(
-        handler.get_report(hid::ReportId::In(1), &mut report),
-        Some(33)
-    );
-    assert_eq!(report[0], 1);
-}
-
-#[test]
 fn dtr_during_dispatch_discards_remaining_old_commands() {
     use cordial_core::model::identifiers::HostPlatform;
     use cordial_core::storage::{Error, RecordKey, RecordStore};

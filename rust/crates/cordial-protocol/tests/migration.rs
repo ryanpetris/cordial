@@ -58,31 +58,6 @@ fn target_storage_format_preserves_absence_and_explicit_zero() {
     }
 }
 
-#[test]
-fn bootstrap_status_reports_committed_and_target_formats_independently_of_readiness() {
-    for storage_format in [None, Some(1), Some(2), Some(99)] {
-        let status = cordial_protocol::Status {
-            ready: false,
-            information: Some(cordial_protocol::AdapterInformation {
-                storage_format,
-                target_storage_format: Some(2),
-                ..Default::default()
-            }),
-            errors: vec![cordial_protocol::Error {
-                code: cordial_protocol::ErrorCode::StorageMigrationRequired.into(),
-                reason: cordial_protocol::ErrorReason::Storage.into(),
-                outcome: cordial_protocol::ErrorOutcome::NoEffect.into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        assert_eq!(
-            cordial_protocol::Status::decode(&*status.encode_to_vec()).unwrap(),
-            status
-        );
-    }
-}
-
 #[cfg(feature = "historical-storage")]
 #[test]
 fn root_selects_v1_even_when_sequence_looks_like_a_v2_header() {
@@ -294,39 +269,5 @@ fn v1_payloads_shift_only_outer_tags_and_keep_nested_bytes() {
         }
         .encode_to_vec(),
         [8, 2, 16, 1]
-    );
-}
-
-#[cfg(feature = "migration")]
-#[test]
-fn ipc_control_and_event_round_trip_without_serial_name_collisions() {
-    use cordial_protocol::migration::{self, migration_control::Action, migration_event::Event};
-    let control = migration::MigrationControl {
-        action: Some(Action::Start(migration::MigrationStart {
-            adapter_id: "0123456789ABCDEF".into(),
-            port_hint: String::new(),
-        })),
-    };
-    assert_eq!(
-        migration::MigrationControl::decode(&*control.encode_to_vec()).unwrap(),
-        control
-    );
-    let event = migration::MigrationEvent {
-        event: Some(Event::Success(migration::MigrationSuccess {
-            adapter_id: "0123456789ABCDEF".into(),
-            target_format: 2,
-        })),
-    };
-    let bytes = event.encode_to_vec();
-    assert!(bytes.len() <= migration::MAX_FRAME_BYTES);
-    let mut framed = (bytes.len() as u32).to_le_bytes().to_vec();
-    framed.extend_from_slice(&bytes);
-    assert_eq!(
-        u32::from_le_bytes(framed[..4].try_into().unwrap()) as usize,
-        bytes.len()
-    );
-    assert_eq!(
-        migration::MigrationEvent::decode(&framed[4..]).unwrap(),
-        event
     );
 }

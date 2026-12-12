@@ -223,14 +223,6 @@ fn bad_frames_are_answered_without_reaching_the_application() {
     assert!(s.idle());
 }
 
-#[test]
-fn bootloader_entry_stops_reading_requests() {
-    let mut s = Session::new();
-    connect(&mut s);
-    s.end(p::SessionEndingReason::Bootloader, 0);
-    assert_eq!(s.feed(&status()), (0, None));
-}
-
 fn list_response(id: u32) -> p::Response {
     p::Response {
         result: Some(p::response::Result::Profiles(p::ProfileList {

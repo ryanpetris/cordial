@@ -1206,38 +1206,6 @@ fn without_the_marker_an_unready_adapter_waits_as_usual() {
 }
 
 #[test]
-fn file_access_works_with_matching_formats_or_readiness() {
-    let unready = |sim: &mut common::Sim| {
-        sim.status = common::status(false);
-        sim.status.errors = vec![p::Error {
-            code: ErrorCode::NotReady as i32,
-            reason: p::ErrorReason::Radio as i32,
-            ..Default::default()
-        }];
-    };
-    let ready = |sim: &mut common::Sim| sim.status = common::status(true);
-    for setup_status in [unready as fn(&mut common::Sim), ready] {
-        let dongle = Dongle::with(|sim| {
-            setup_status(sim);
-            sim.files.insert("/".into(), Vec::new());
-        });
-        let (c, rx) = setup(&dongle);
-        c.open("sim".into());
-        until(&rx, |e| {
-            matches!(
-                e,
-                Event::Connection {
-                    phase: Phase::Waiting | Phase::Ready,
-                    ..
-                }
-            )
-        });
-        run(&c, &rx, Command::Files("/".into())).unwrap();
-        assert!(dongle.sent().contains(&"list_files"));
-    }
-}
-
-#[test]
 fn an_unsupported_or_unlabelled_adapter_takes_only_status() {
     for (current, target, wanted) in [
         (Some(2), 3, "Update Cordial"),

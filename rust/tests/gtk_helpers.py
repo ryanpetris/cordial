@@ -202,13 +202,6 @@ class Desktop:
             loop.run()
         raise AssertionError(f"Timed out after {timeout}s: {description}. Last AT-SPI error: {error}")
 
-    def application(self):
-        desktop = pyatspi.Registry.getDesktop(0)
-        for app in desktop:
-            if app and app.get_process_id() == self.process.pid:
-                return app
-        return None
-
     def nodes(self, root=None):
         if root is not None:
             return list(walk(root))

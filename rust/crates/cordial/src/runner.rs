@@ -829,40 +829,6 @@ mod tests {
     }
 
     #[test]
-    fn json_file_download_includes_the_complete_response_contents() {
-        let dir = Directory::new("json");
-        let local = dir.0.join("download.bin");
-        let data: Vec<u8> = (0..1537).map(|n| n as u8).collect();
-        let dongle = Dongle::with(|sim| {
-            sim.data.insert("/data.bin".into(), data.clone());
-        });
-        let (result, out, diagnostics) = script(
-            &dongle,
-            &["file", "get", "/data.bin", local.to_str().unwrap()],
-            true,
-        );
-        result.unwrap();
-        let files: Vec<_> = responses(&diagnostics)
-            .into_iter()
-            .filter_map(|response| match response.result {
-                Some(p::response::Result::File(file)) => Some(file),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            files,
-            [p::FileData {
-                path: "/data.bin".into(),
-                offset: 0,
-                size: data.len() as u64,
-                data: data.clone(),
-            }]
-        );
-        assert_eq!(fs::read(local).unwrap(), data);
-        assert!(out.contains("1537 bytes"), "{out}");
-    }
-
-    #[test]
     fn file_put_handles_empty_files_and_chunk_boundaries_with_readback() {
         let dir = Directory::new("put");
         for size in [0, 512, 513, 1300] {

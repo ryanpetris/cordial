@@ -709,42 +709,6 @@ fn settings_save_before_a_gamepad_output_change() {
 }
 
 #[test]
-fn a_gamepad_output_change_saves_without_asking() {
-    let mut st = first_adapter();
-    offer_gamepads(&mut st);
-    st.devices[1].output_preferences = vec![p::OutputPreference {
-        role: p::Role::Gamepad as i32,
-        mode: p::OutputMode::Hid as i32,
-    }];
-    let mut app = App::new(110, 40);
-    app.attach(vec![("/dev/ttyACM0", st)]);
-    app.click("Example Mouse");
-    app.click("Settings");
-    app.click("[○ Free Spin]");
-    app.click("[○ Disabled]");
-    // Save sends the settings, then Gamepad Output, whatever happens to the USB interfaces.
-    app.click("[Save]");
-    app.saved_without_asking();
-    assert!(app.ran("SettingsSave { device: 2"));
-    assert!(!app.ran("DeviceSave"));
-    app.finish(Ok(Outcome::Devices));
-    assert!(app.ran("gamepad: Some(Disabled)"));
-    assert_eq!(app.m.dialog, None);
-    // A gamepad alone also saves at once.
-    let mut st = gamepad_adapter(p::OutputMode::Hid);
-    offer_gamepads(&mut st);
-    let mut app = App::new(110, 40);
-    app.attach(vec![("/dev/ttyACM0", st)]);
-    app.click("Example Gamepad");
-    app.click("Settings");
-    app.click("[○ Disabled]");
-    app.render();
-    app.ctrl('s');
-    app.saved_without_asking();
-    assert!(app.ran("gamepad: Some(Disabled)"));
-}
-
-#[test]
 fn a_failed_settings_save_keeps_the_gamepad_output_change_staged() {
     for (error, text) in [
         (

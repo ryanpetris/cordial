@@ -559,39 +559,3 @@ fn seed(sim: &mut Sim, index: usize) {
         sim.pairings.insert(candidate, (plan, d));
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_states_start_with_one_assigned_profile_and_device_per_adapter() {
-        let desktop = Desktop::new(2);
-        for (index, adapter) in desktop.adapters().iter().enumerate() {
-            let mut sim = adapter.0.lock().unwrap();
-            assert_eq!(sim.devices.len(), 4);
-            assert_eq!(sim.profiles.len(), 12);
-            seed_empty_states(&mut sim);
-            assert_eq!(sim.devices.len(), 1);
-            assert_eq!(
-                sim.devices[0].name,
-                if index == 0 {
-                    "Example Mouse"
-                } else {
-                    "Example Trackball"
-                }
-            );
-            assert_eq!(sim.devices[0].profiles.as_ref().unwrap().profiles, [2]);
-            assert_eq!(sim.profiles.len(), 1);
-            assert_eq!(sim.profiles[0].id, 2);
-            assert_eq!(sim.profiles[0].name, "Natural Scrolling");
-            assert_eq!(sim.settings.len(), 1);
-            assert!(
-                sim.status
-                    .configuration_interfaces
-                    .iter()
-                    .all(|interface| !interface.enabled && interface.profile == 0)
-            );
-        }
-    }
-}

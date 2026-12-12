@@ -26,7 +26,6 @@ pub struct Store {
     /// A record whose reads fail.
     pub fail_load: Option<RecordKey>,
     pub fail_save: Option<(RecordKey, bool)>,
-    pub fail_after_save: Option<RecordKey>,
     pub available: Option<usize>,
     pub fail_count: bool,
     pub capacity: Option<usize>,
@@ -41,8 +40,7 @@ pub struct Store {
     pub writes: Vec<RecordKey>,
     /// Free-space counts so far.
     pub counts: usize,
-    /// Records read a part at a time so far, and the bytes handed out in parts.
-    pub parts: usize,
+    /// Bytes handed out a part at a time so far.
     pub part_bytes: usize,
     /// A record whose saves find the filesystem full.
     pub full: Option<RecordKey>,
@@ -148,7 +146,6 @@ impl RecordStore for Store {
         let Some(bytes) = self.records.get(&key).filter(|bytes| !bytes.is_empty()) else {
             return Ok(false);
         };
-        self.parts += 1;
         for part in bytes.chunks(7) {
             self.part_bytes += part.len();
             if !f(part) {
@@ -173,9 +170,6 @@ impl RecordStore for Store {
         }
         self.generation += 1;
         self.records.insert(key, value.to_vec());
-        if self.fail_after_save == Some(key) {
-            self.fail = true;
-        }
         if self.unknown == Some(key) {
             return Err(storage::Error::Unknown);
         }

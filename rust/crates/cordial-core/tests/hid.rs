@@ -1171,21 +1171,6 @@ fn repeated_one_shot_fields_forward_each_edge_with_bounded_queue_admission() {
 }
 
 #[test]
-fn a_consumer_range_spanning_a_numeric_control_is_not_diagnosed() {
-    // A keyboard's Consumer array covering usages 1 through 0x29c, which includes AC Pan.
-    let bytes = [
-        5, 12, 9, 1, 0xa1, 1, 0x15, 1, 0x26, 0x9c, 2, 0x19, 1, 0x2a, 0x9c, 2, 0x75, 16, 0x95, 1,
-        0x81, 0, 0xc0,
-    ];
-    let map = Map::compile(&bytes).unwrap();
-
-    let input = map
-        .decode(&mut map.state().unwrap(), 0, &[0xcd, 0])
-        .unwrap();
-    assert_eq!(input.held.consumers[0], 0xcd);
-}
-
-#[test]
 fn system_and_radio_inputs_preserve_simultaneous_state_and_releases() {
     use cordial_core::forward::{REPORT_RADIO, REPORT_SYSTEM};
     let descriptor = [

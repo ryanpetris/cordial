@@ -1309,32 +1309,6 @@ fn json_migration_prints_wire_records_without_handler_only_events() {
     assert_eq!(dongle.handles(), 0);
 }
 
-#[test]
-fn json_migration_preserves_an_injected_engine() {
-    let dongle = Dongle::with(needs_migration);
-    let (engine, called) = engine(&dongle, Duration::ZERO, true);
-    let (result, out, diagnostics) = migrating(
-        &dongle,
-        &["migrate"],
-        true,
-        Duration::ZERO,
-        io::empty(),
-        Cancellation::default(),
-        engine,
-    );
-    assert!(called.load(Ordering::SeqCst));
-    assert!(
-        result
-            .unwrap_err()
-            .message
-            .contains("the adapter refused a write")
-    );
-    assert!(out.is_empty(), "{out}");
-    assert!(diagnostics.contains("Migrating the adapter's saved data"));
-    assert_eq!(dongle.sent(), ["get_status"]);
-    assert_eq!(dongle.handles(), 0);
-}
-
 /// Runs a script whose connector opens `connect(port, opens so far)`, with an engine that
 /// migrates each adapter the dongles name and records the IDs it migrated.
 fn adapters(

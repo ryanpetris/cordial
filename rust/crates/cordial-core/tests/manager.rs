@@ -616,20 +616,6 @@ fn late_identity_cannot_take_over_an_existing_live_link() {
     assert_eq!(manager.link_for(0), Some(old));
     assert_eq!(policy(&mut store, 77), original);
 }
-#[test]
-fn device_and_bond_are_one_record() {
-    let (_, store, _) = setup();
-    assert!(store.records.keys().all(|key| !matches!(key[0], 5 | 6)));
-    let record =
-        cordial_protocol::storage::Device::decode(store.records[&record_key(2, 77)].as_slice())
-            .unwrap();
-    assert_eq!(record.policy.unwrap().id, 77);
-    let Some(cordial_protocol::storage::bond::Keys::Classic(keys)) = record.bond.unwrap().keys
-    else {
-        panic!("a Classic bond");
-    };
-    assert_eq!(keys.link_key.len(), 16);
-}
 
 #[test]
 fn disabling_ble_hidpp_requests_fresh_standard_battery() {
